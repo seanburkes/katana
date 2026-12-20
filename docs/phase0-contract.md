@@ -1,0 +1,127 @@
+# Phase 0: Project Contract
+
+Acceptance for Phase 0 is this documented tool inventory and contract, verified by a
+single reproducible command: `just doctor`. It records the versions, paths, decisions,
+and rejected alternatives that the Phase 1 boot milestone depends on. Any change to
+these values is a deliberate contract change, not an incidental upgrade.
+
+## Tool Inventory (reference host: CachyOS, 2026-09-14)
+
+| Tool | Pinned / observed | Source | Notes |
+| :--- | :--- | :--- | :--- |
+| Nim | 2.2.12 | `mise.toml` | Freestanding backend; see recipe below. |
+| Clang | 22.1.8 | system | Freestanding target `x86_64-unknown-none`. |
+| LLD (`ld.lld`) | 22.1.8 | system | Explicit link stage. |
+| binutils | 2.47 | system | `readelf`, `objdump`, `nm` for `just check-elf`. |
+| just | 1.58.0 | system | Command interface. |
+| QEMU | 11.1.1 | system | `q35`, UEFI via OVMF. |
+| GDB | 17.2 | system | `just debug`. |
+| mtools | 4.0.49 | system | `mformat`/`mmd`/`mcopy` for the ESP. |
+| parted | 3.7 | system | GPT creation (see `sgdisk` note). |
+| Limine | 12.7.0 | system package | Bootloader; protocol base revision 6. |
+
+## Pinned Artifacts and Checksums
+
+The distro package provides the bootloader EFI binary and firmware but **not** the
+protocol header, so `limine.h` must be vendored at a commit matching Limine 12.7.0
+before Phase 1.
+
+| Artifact | Path | SHA-256 |
+| :--- | :--- | :--- |
+| Limine UEFI binary | `/usr/share/limine/BOOTX64.EFI` | `17cf42c781afd2d631ca4a06a4f9f6e82af61fc03938180cd1b1d004ecdc7ad2` |
+| OVMF code (4 MiB) | `/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd` | `2febd26c0b4cf95a636a941afa37d64a552723443ed9ac72f763f6840da98cb4` |
+| OVMF vars (4 MiB) | `/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd` | `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e` |
+
+`just doctor` compares these checksums. On a rolling distribution they will drift when
+packages update; when that happens, the versions, paths, and hashes in this table and in
+the `justfile` must be updated together. For a stronger guarantee, vendor the artifacts
+under `third_party/limine/` and check those hashes instead.
+
+## Freestanding Nim Recipe (verified on the reference host)
+
+`--os:standalone` requires a project-supplied `panicoverride.nim`; without it Nim
+refuses to compile. The recipe below produced C with no libc, no TLS, and no unresolved
+symbols when compiled with the freestanding Clang flags.
+
+```sh
+nim c --os:standalone --cpu:amd64 --mm:none --noMain:on --compileOnly:on \
+  -d:nimNoLibc --threads:off --panics:on --cc:clang \
+  --nimcache:build/nimcache src/kernel.nim
+```
+
+`--compileOnly:on` stops after emitting C. `--noLinking:on` is **not** equivalent: it
+also invokes the C compiler, using default (non-freestanding) flags, and would silently
+produce objects that disagree with the kernel's flags.
+
+Then compile each generated C unit (`build/nimcache/*.nim.c`, including `@psystem.nim.c`)
+with:
+
+```sh
+clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
+  -mno-red-zone -mcmodel=kernel -mgeneral-regs-only -fno-stack-protector \
+  -fno-builtin -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections \
+  -O2 -I"$NIMLIB" -c <generated.c> -o <object>
+```
+
+and link with:
+
+```sh
+ld.lld -nostdlib -static -z max-page-size=0x1000 -z noexecstack --gc-sections \
+  -T linker.ld <objects> -o build/kernel.elf
+```
+
+`panicoverride.nim` must define, at minimum, the two procedures Nim includes textually:
+
+```nim
+proc rawoutput(s: string) {.nimcall.} = discard   # route to COM1 in Phase 1
+proc panic(s: string) {.nimcall.} = discard       # report and halt in Phase 1
+```
+
+The flags are load-bearing:
+
+- `--threads:off` removes the standalone default's thread-local `localRaiseHook`, which
+  would otherwise require TLS setup on bare metal.
+- `--panics:on` removes exception machinery; defects become `panic` calls.
+- `-d:nimNoLibc` drops hosted libc dependencies.
+- Do **not** add `-nostdinc`: `nimbase.h` includes `<stdint.h>`, `<stddef.h>`,
+  `<limits.h>`, and `<stdbool.h>`, satisfied by Clang's freestanding headers.
+- `--noMain` still emits `NimMain`/`PreMain`/`NimMainModule`; call `NimMain` from the
+  entry shim once module-level initializers exist.
+
+## Architecture Decisions
+
+- **Boot path:** UEFI first via Limine 12.7.0; BIOS deferred. Protocol base revision 6
+  (0 through 5 are deprecated). The handoff ABI is System V without FP/SIMD.
+- **Entry:** A minimal assembly `_start` shim is the default ELF entry (normalizes ABI
+  state, calls `NimMain` when needed, calls `kmain`, halts on return). Direct entry to a
+  `{.exportc, cdecl.}` `kmain` remains a verified fallback.
+- **Requests:** Placed in `.limine_requests_start`, `.limine_requests`, and
+  `.limine_requests_end` via `{.codegenDecl.}`/`exportc`, `KEEP`-retained, in their own
+  writable loadable segment, and statically initialized so they exist in the loaded
+  image before `NimMainModule` runs. Request variables are `volatile`.
+- **Image:** GPT with a FAT32 ESP, built with `parted -s` + mtools at a fixed partition
+  offset, entirely in disposable image files (no host disk writes).
+- **Firmware:** 4 MiB OVMF pair, CODE read-only, disposable VARS copy, Secure Boot off.
+
+## Rejected Alternatives
+
+- **Distro `limine.h`:** unavailable; the header must be vendored with a checksum.
+- **`-nostdinc` + `freestanding-c-hdrs`:** correct for the pure-C template but breaks
+  Nim's `nimbase.h` unless extra headers are supplied, so it is not used here.
+- **`sgdisk`:** not installed; `parted` + mtools covers GPT/ESP without adding a package.
+- **ISO image:** deferred; the FAT disk image is the smaller, disposable UEFI path.
+- **Vendoring bootloader/firmware now:** deferred in favor of system packages plus
+  checksum checks; revisit if reproduction on another host fails.
+
+## Interface Contract
+
+Only `just doctor` is implemented in Phase 0. The remaining targets are reserved names
+implemented with their milestones, each backed by the exact commands recorded here.
+
+| Target | Phase | Purpose |
+| :--- | :--- | :--- |
+| `just doctor` | 0 | Verify the toolchain, firmware, checksums, and Nim recipe. |
+| `just build` | 1 | Generate C, compile freestanding objects, link `build/kernel.elf`. |
+| `just check-elf` | 1 | ELF/segment/request/symbol inspections. |
+| `just run` | 1 | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
+| `just debug` | 1 | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

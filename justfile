@@ -1,0 +1,145 @@
+# Katana OS build interface.
+#
+# Phase 0 implements only `just doctor`; the remaining targets are reserved names
+# implemented with their milestones. See docs/phase0-contract.md.
+
+# Pinned toolchain and artifact contract (see docs/phase0-contract.md).
+export nim_version       := "2.2.12"
+export clang_version     := "23.1.7"
+export lld_version       := "23.1.7"
+export binutils_version  := "2.47"
+export just_version      := "1.59.0"
+export qemu_version      := "11.1.4"
+export gdb_version       := "18.1"
+export mtools_version    := "4.0.50"
+export parted_version    := "3.8"
+export limine_version    := "12.12.0"
+
+export limine_efi          := "/usr/share/limine/BOOTX64.EFI"
+export limine_efi_sha256   := "b44200c2eea9016fbe4df96b532a2f76dcd46401ea41c381cb9e9b965052b75c"
+export ovmf_code           := "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd"
+export ovmf_code_sha256    := "cbabb20bb33d960f9106e0d76cd0668000ffc5bbcc2de3717eb4db7806532801"
+export ovmf_vars           := "/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd"
+export ovmf_vars_sha256    := "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"
+
+default:
+    @just --list
+
+# Verify the pinned toolchain, firmware/artifact checksums, and Nim recipe.
+doctor:
+    #!/usr/bin/env bash
+    set -uo pipefail
+
+    fail=0
+    ok()   { printf '  ok    %s\n' "$*"; }
+    bad()  { printf '  FAIL  %s\n' "$*"; fail=1; }
+    hdr()  { printf '\n%s\n' "$*"; }
+
+    want() { # label expected command...
+        local label="$1" exp="$2"; shift 2
+        local out
+        out="$("$@" 2>&1)" || { bad "$label not runnable"; return; }
+        if grep -qF -- "$exp" <<<"$out"; then
+            ok "$label $exp"
+        else
+            bad "$label expected $exp, got: $(head -n1 <<<"$out")"
+        fi
+    }
+
+    check_hash() { # path expected label
+        local path="$1" exp="$2" label="$3"
+        if [[ ! -f "$path" ]]; then
+            bad "$label missing: $path"; return
+        fi
+        local got
+        got="$(sha256sum "$path" | cut -d' ' -f1)"
+        if [[ "$got" == "$exp" ]]; then
+            ok "$label sha256"
+        else
+            bad "$label sha256 mismatch: $got"
+        fi
+    }
+
+    hdr "Toolchain"
+    want "Nim"      "$nim_version"      nim --version
+    want "Clang"    "$clang_version"    clang --version
+    want "LLD"      "$lld_version"      ld.lld --version
+    want "binutils" "$binutils_version" readelf --version
+    want "just"     "$just_version"     just --version
+    want "QEMU"     "$qemu_version"     qemu-system-x86_64 --version
+    want "GDB"      "$gdb_version"      gdb --version
+    want "mtools"   "$mtools_version"   mformat --version
+    want "parted"   "$parted_version"   parted --version
+    want "Limine"   "$limine_version"   limine version
+
+    hdr "Pinned artifacts"
+    check_hash "$limine_efi" "$limine_efi_sha256" "Limine BOOTX64.EFI"
+    check_hash "$ovmf_code"  "$ovmf_code_sha256"  "OVMF_CODE.4m.fd"
+    check_hash "$ovmf_vars"  "$ovmf_vars_sha256"  "OVMF_VARS.4m.fd"
+    [[ -f "third_party/limine/limine.h" ]] \
+        && ok "vendored limine.h present" \
+        || printf '  note  vendored limine.h absent (required before Phase 1)\n'
+
+    hdr "Freestanding Nim recipe"
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+
+    nimlib="$(cd "$(dirname "$(command -v nim)")/../lib" && pwd 2>/dev/null || true)"
+    if [[ -n "$nimlib" && -f "$nimlib/nimbase.h" ]]; then
+        ok "Nim lib: $nimlib"
+    else
+        bad "Nim lib/nimbase.h not found (looked under $nimlib)"
+    fi
+
+    cp tools/doctor/panicoverride.nim tools/doctor/probe.nim "$work/"
+
+    if nim c --os:standalone --cpu:amd64 --mm:none --noMain:on --compileOnly:on \
+        -d:nimNoLibc --threads:off --panics:on --cc:clang \
+        --nimcache:"$work/nimcache" "$work/probe.nim" >"$work/nim.log" 2>&1; then
+        ok "Nim generates freestanding C"
+    else
+        bad "Nim freestanding C generation"; sed 's/^/        /' "$work/nim.log"
+    fi
+
+    if grep -rqE 'NIM_THREADVAR|__thread|_Thread_local' "$work/nimcache"/*.nim.c 2>/dev/null; then
+        bad "TLS references in generated C"
+    else
+        ok "no TLS in generated C"
+    fi
+
+    for f in "$work"/nimcache/*.nim.c; do
+        [[ -e "$f" ]] || continue
+        if clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
+            -mno-red-zone -mcmodel=kernel -mgeneral-regs-only -fno-stack-protector \
+            -fno-builtin -fno-asynchronous-unwind-tables -ffunction-sections \
+            -fdata-sections -O2 -I"$nimlib" -I"$work" -c "$f" -o "$f.o" \
+            >"$f.log" 2>&1; then
+            ok "clang compiles $(basename "$f")"
+        else
+            bad "clang failed on $(basename "$f")"; sed 's/^/        /' "$f.log"
+        fi
+    done
+
+    for o in "$work"/nimcache/*.o; do
+        [[ -e "$o" ]] || continue
+        undef="$(nm -u "$o")"
+        if [[ -n "$undef" ]]; then
+            bad "undefined symbols in $(basename "$o"): $undef"
+        else
+            ok "no undefined symbols in $(basename "$o")"
+        fi
+    done
+
+    if nm "$work"/nimcache/@mprobe.nim.c.o 2>/dev/null | grep -q ' T kmain$'; then
+        ok "kmain exported as a global symbol"
+    else
+        bad "kmain not exported as a global symbol"
+    fi
+
+    hdr "Summary"
+    if [[ "$fail" -eq 0 ]]; then
+        printf '  all checks passed\n'
+    else
+        printf '  one or more checks failed\n'
+        exit 1
+    fi
