@@ -18,12 +18,12 @@ these values is a deliberate contract change, not an incidental upgrade.
 | GDB | 17.2 | system | `just debug`. |
 | mtools | 4.0.49 | system | `mformat`/`mmd`/`mcopy` for the ESP. |
 | parted | 3.7 | system | GPT creation (see `sgdisk` note). |
-| Limine | 12.7.0 | system package | Bootloader; protocol base revision 6. |
+| Limine | 12.12.0 | system package | Bootloader; protocol base revision 6. | Commit 877c2
 
 ## Pinned Artifacts and Checksums
 
 The distro package provides the bootloader EFI binary and firmware but **not** the
-protocol header, so `limine.h` must be vendored at a commit matching Limine 12.7.0
+protocol header, so `limine.h` must be vendored at a commit matching Limine 12.12.0
 before Phase 1.
 
 | Artifact | Path | SHA-256 |
