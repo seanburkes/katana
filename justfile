@@ -156,7 +156,7 @@ build:
     nimlib="$(cd "$(dirname "$nim_bin")/../lib" && pwd)"
     [[ -f "$nimlib/nimbase.h" ]] || { echo "build: nimbase.h not found under $nimlib" >&2; exit 1; }
 
-    rm -rf build/nimcache build/start.o build/isr.o build/kernel.elf build/kernel.map build/katana.img
+    rm -rf build/nimcache build/start.o build/isr.o build/paging.o build/kernel.elf build/kernel.map build/katana.img
     mkdir -p build
 
     nim_defs=()
@@ -185,8 +185,12 @@ build:
         -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
         -c src/boot/isr.S -o build/isr.o
 
+    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
+        -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
+        -c src/boot/paging.S -o build/paging.o
+
     ld.lld -nostdlib -static -z max-page-size=0x1000 -z noexecstack --gc-sections \
-        -T linker.ld --Map=build/kernel.map build/start.o build/isr.o \
+        -T linker.ld --Map=build/kernel.map build/start.o build/isr.o build/paging.o \
         build/nimcache/*.o -o build/kernel.elf
 
     tools/boot/mkimage.sh
@@ -206,6 +210,14 @@ test-boot: build
 # Build and boot the deliberate-exception test variants, asserting each line.
 test-exceptions:
     @tools/boot/test-exceptions.sh
+
+# Build and boot the physical-ownership self-test, asserting KATANA: MEM OK once.
+test-memory:
+    @tools/boot/test-memory.sh
+
+# Build and boot paging self-test and expected-#PF variants, asserting each line.
+test-paging:
+    @tools/boot/test-paging.sh
 
 # Run the fast checks before a commit: build, ELF contract, boot smoke.
 check:

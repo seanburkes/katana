@@ -1,35 +1,103 @@
-## Limine protocol request delimiters and base revision tag.
+## Limine protocol requests and base revision tag.
 ##
-## Base revision 6 is requested. All three objects are statically initialised
+## Base revision 6 is requested. All request objects are statically initialised
 ## in the loaded image (not at NimMainModule time) and kept in their own
-## writable loadable segment so the bootloader can update the base revision
-## tag in place.
+## writable loadable segment so the bootloader can update them in place.
+
+const
+  LimineCommonMagic0 = 0xc7b1dd30df4c8b88'u64
+  LimineCommonMagic1 = 0x0a82e883a194f07b'u64
+
+  HhdmRequestId2 = 0x48dcf1cb8ad2b852'u64
+  HhdmRequestId3 = 0x63984e959a98244b'u64
+
+  MemmapRequestId2 = 0x67cf3d9d378a806f'u64
+  MemmapRequestId3 = 0xe304acdfc50c3c62'u64
+
+  ExecutableAddressRequestId2 = 0x71ba76863cc55f63'u64
+  ExecutableAddressRequestId3 = 0xb2644a48c516a487'u64
+
+  LimineRequestDecl =
+    "__attribute__((used, aligned(8), section(\".limine_requests\"))) volatile $# $#"
 
 type
   StartMarker = array[4, uint64]
   BaseRevision = array[3, uint64]
   EndMarker = array[2, uint64]
+  RequestBlock = array[6, uint64]
+
+  LimineHhdmResponse* {.bycopy.} = object
+    revision*: uint64
+    offset*: uint64
+
+  LimineMemmapEntry* {.bycopy.} = object
+    base*: uint64
+    length*: uint64
+    typ*: uint64
+
+  LimineMemmapResponse* {.bycopy.} = object
+    revision*: uint64
+    entryCount*: uint64
+    entries*: ptr UncheckedArray[ptr LimineMemmapEntry]
+
+  LimineExecutableAddressResponse* {.bycopy.} = object
+    revision*: uint64
+    physicalBase*: uint64
+    virtualBase*: uint64
 
 static:
   doAssert sizeof(StartMarker) == 32
   doAssert sizeof(BaseRevision) == 24
   doAssert sizeof(EndMarker) == 16
+  doAssert sizeof(RequestBlock) == 48
+  doAssert sizeof(LimineHhdmResponse) == 16
+  doAssert sizeof(LimineMemmapEntry) == 24
+  doAssert sizeof(LimineMemmapResponse) == 24
+  doAssert sizeof(LimineExecutableAddressResponse) == 24
   doAssert alignof(BaseRevision) == 8
+  doAssert alignof(RequestBlock) == 8
 
-var limineStartMarker* {.exportc, codegenDecl: "__attribute__((used, aligned(8), section(\".limine_requests_start\"))) volatile $# $#".}: StartMarker = [
+var limineStartMarker* {.exportc, codegenDecl: LimineRequestDecl.}: StartMarker = [
   0xf6b8f4b39de7d1ae'u64,
   0xfab91a6940fcb9cf'u64,
   0x785c6ed015d3e316'u64,
   0x181e920a7852b9d9'u64
 ]
 
-var baseRevision* {.exportc, codegenDecl: "__attribute__((used, aligned(8), section(\".limine_requests\"))) volatile $# $#".}: BaseRevision = [
+var baseRevision* {.exportc, codegenDecl: LimineRequestDecl.}: BaseRevision = [
   0xf9562b2d5c95a6c8'u64,
   0x6a7b384944536bdc'u64,
   6'u64
 ]
 
-var limineEndMarker* {.exportc, codegenDecl: "__attribute__((used, aligned(8), section(\".limine_requests_end\"))) volatile $# $#".}: EndMarker = [
+var hhdmRequest* {.exportc, codegenDecl: LimineRequestDecl.}: RequestBlock = [
+  LimineCommonMagic0,
+  LimineCommonMagic1,
+  HhdmRequestId2,
+  HhdmRequestId3,
+  0'u64,
+  0'u64
+]
+
+var memmapRequest* {.exportc, codegenDecl: LimineRequestDecl.}: RequestBlock = [
+  LimineCommonMagic0,
+  LimineCommonMagic1,
+  MemmapRequestId2,
+  MemmapRequestId3,
+  0'u64,
+  0'u64
+]
+
+var executableAddressRequest* {.exportc, codegenDecl: LimineRequestDecl.}: RequestBlock = [
+  LimineCommonMagic0,
+  LimineCommonMagic1,
+  ExecutableAddressRequestId2,
+  ExecutableAddressRequestId3,
+  0'u64,
+  0'u64
+]
+
+var limineEndMarker* {.exportc, codegenDecl: LimineRequestDecl.}: EndMarker = [
   0xadc0e0531bb10d03'u64,
   0x9572709f31764c62'u64
 ]
@@ -39,3 +107,12 @@ proc baseRevisionSupported*(): bool =
   ## when it supports the requested base revision. The declaration is volatile
   ## so this reads memory instead of folding the initial value 6.
   baseRevision[2] == 0'u64
+
+proc hhdmResponse*(): ptr LimineHhdmResponse =
+  cast[ptr LimineHhdmResponse](hhdmRequest[5])
+
+proc memmapResponse*(): ptr LimineMemmapResponse =
+  cast[ptr LimineMemmapResponse](memmapRequest[5])
+
+proc executableAddressResponse*(): ptr LimineExecutableAddressResponse =
+  cast[ptr LimineExecutableAddressResponse](executableAddressRequest[5])

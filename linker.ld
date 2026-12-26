@@ -19,6 +19,7 @@ SECTIONS
     __kernel_start = .;
 
     . = ALIGN(8);
+    __limine_requests_start = .;
 
     .limine_requests : {
         KEEP(*(.limine_requests_start))
@@ -26,21 +27,30 @@ SECTIONS
         KEEP(*(.limine_requests_end))
     } :limine_requests
 
+    __limine_requests_end = .;
+
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __text_start = .;
 
     .text : {
         *(.text .text.*)
     } :text
 
+    __text_end = .;
+
     /* Align to page boundary for Read-Only data */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __rodata_start = .;
 
     .rodata : {
         *(.rodata .rodata.*)
     } :rodata
 
+    __rodata_end = .;
+
     /* Align to page boundary for Writable data */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    __data_start = .;
 
     .data : {
         *(.data .data.*)
@@ -51,6 +61,7 @@ SECTIONS
         *(COMMON)
     } :data
 
+    __data_end = .;
     __kernel_end = .;
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));

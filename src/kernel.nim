@@ -1,10 +1,13 @@
 ## Katana kernel entry: bring up COM1, validate the Limine boot contract,
-## install kernel-owned exception tables, emit the success line exactly once,
-## run any compile-selected exception test, and halt forever.
+## install kernel-owned exception tables, validate physical memory, install
+## kernel-owned page tables, emit the success line exactly once, run any
+## compile-selected self-test, and halt forever.
 
 import ./serial
 import ./boot/limine
 import ./exceptions
+import ./memory
+import ./paging
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -24,11 +27,26 @@ proc kmain() {.exportc, cdecl.} =
 
   exceptionsInit()
 
+  let memoryError = memoryInit()
+  if memoryError != meOk:
+    bootFailMemory(memoryError)
+
+  let pagingError = pagingInit()
+  if pagingError != pgOk:
+    bootFailPaging(pagingError)
+
   if not serial.writeString("KATANA: BOOT OK\n"):
     katanaHalt()
+
+  if memTestRequested():
+    runMemorySelfTest()
 
   let testVector = excTestVector()
   if testVector >= 0:
     runExceptionTest(testVector)
+
+  let pagingTest = pagingTestVariant()
+  if pagingTest >= 0:
+    runPagingTest(pagingTest)
 
   katanaHalt()
