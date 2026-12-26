@@ -2,6 +2,8 @@
 
 Do not default to teaching. When Sean invokes `/teach` or explicitly asks to be taught, load the `teach` skill (`skill_view(name='teach')`) and follow it. Otherwise answer at the depth the question calls for.
 
+See [WORKFLOW.md](WORKFLOW.md) for the feature-worktree flow and local check commands.
+
 ---
 
 ## Project Context & Environment
