@@ -4,7 +4,8 @@ ENTRY(_start)
 
 PHDRS
 {
-    limine_requests PT_LOAD FLAGS((1 << 2));
+    /* Writable: the bootloader updates the base revision tag in place. */
+    limine_requests PT_LOAD FLAGS((1 << 1) | (1 << 2));
     text    PT_LOAD FLAGS((1 << 0) | (1 << 2));
     rodata  PT_LOAD FLAGS((1 << 2));
     data    PT_LOAD FLAGS((1 << 1) | (1 << 2));

@@ -1,7 +1,7 @@
 # Katana OS build interface.
 #
-# Phase 0 implements only `just doctor`; the remaining targets are reserved names
-# implemented with their milestones. See docs/phase0-contract.md.
+# Phase 0 implements `just doctor`; Phase 1 implements `just build`, `just run`
+# and `just debug`. See docs/phase0-contract.md.
 
 # Pinned toolchain and artifact contract (see docs/phase0-contract.md).
 export nim_version       := "2.2.12"
@@ -143,3 +143,50 @@ doctor:
         printf '  one or more checks failed\n'
         exit 1
     fi
+
+# Generate freestanding Nim C, compile with Clang, link kernel.elf, build image.
+build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    nim_bin="$(command -v nim)"
+    if command -v mise >/dev/null 2>&1; then
+        resolved="$(mise which nim 2>/dev/null || true)"
+        [[ -n "$resolved" ]] && nim_bin="$resolved"
+    fi
+    nimlib="$(cd "$(dirname "$nim_bin")/../lib" && pwd)"
+    [[ -f "$nimlib/nimbase.h" ]] || { echo "build: nimbase.h not found under $nimlib" >&2; exit 1; }
+
+    rm -rf build/nimcache build/start.o build/kernel.elf build/kernel.map build/katana.img
+    mkdir -p build
+
+    "$nim_bin" c --os:standalone --cpu:amd64 --mm:none --noMain:on --compileOnly:on \
+        -d:nimNoLibc --threads:off --panics:on --cc:clang \
+        --nimcache:build/nimcache src/kernel.nim
+
+    cflags=(--target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie
+        -mno-red-zone -mcmodel=kernel -mgeneral-regs-only -fno-stack-protector
+        -fno-builtin -fno-asynchronous-unwind-tables -ffunction-sections
+        -fdata-sections -O2 -g -I"$nimlib")
+
+    for src in build/nimcache/*.nim.c; do
+        clang "${cflags[@]}" -c "$src" -o "${src%.c}.o"
+    done
+
+    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
+        -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
+        -c src/boot/start.S -o build/start.o
+
+    ld.lld -nostdlib -static -z max-page-size=0x1000 -z noexecstack --gc-sections \
+        -T linker.ld --Map=build/kernel.map build/start.o build/nimcache/*.o \
+        -o build/kernel.elf
+
+    tools/boot/mkimage.sh
+
+# Boot build/katana.img under QEMU/OVMF with COM1 on stdio.
+run: build
+    @tools/boot/run-qemu.sh
+
+# Boot under QEMU/OVMF paused with a GDB stub on 127.0.0.1:1234.
+debug: build
+    @tools/boot/run-qemu.sh -S -gdb tcp:127.0.0.1:1234
