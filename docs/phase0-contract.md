@@ -23,8 +23,8 @@ these values is a deliberate contract change, not an incidental upgrade.
 ## Pinned Artifacts and Checksums
 
 The distro package provides the bootloader EFI binary and firmware but **not** the
-protocol header, so `limine.h` must be vendored at a commit matching Limine 12.12.0
-before Phase 1.
+protocol header; `limine.h` is vendored under `third_party/limine/` at a commit matching
+Limine 12.12.0.
 
 | Artifact | Path | SHA-256 |
 | :--- | :--- | :--- |
@@ -115,13 +115,13 @@ The flags are load-bearing:
 
 ## Interface Contract
 
-Only `just doctor` is implemented in Phase 0. The remaining targets are reserved names
-implemented with their milestones, each backed by the exact commands recorded here.
+Current targets, each backed by the exact commands recorded here.
 
-| Target | Phase | Purpose |
-| :--- | :--- | :--- |
-| `just doctor` | 0 | Verify the toolchain, firmware, checksums, and Nim recipe. |
-| `just build` | 1 | Generate C, compile freestanding objects, link `build/kernel.elf`. |
-| `just check-elf` | 1 | ELF/segment/request/symbol inspections. |
-| `just run` | 1 | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
-| `just debug` | 1 | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |
+| Target | Purpose |
+| :--- | :--- |
+| `just doctor` | Verify the toolchain, firmware, checksums, and Nim recipe. |
+| `just build` | Generate C, compile freestanding objects, link `build/kernel.elf`. |
+| `just check-elf` | ELF/segment/section/request/symbol/map inspections (`tools/check/check-elf.sh`). |
+| `just test-boot` | Boot the FAT image under QEMU/OVMF and require exactly one `KATANA: BOOT OK\n`. |
+| `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
+| `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Local pre-commit gate: run Katana's fast checks before a commit.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+start_ms="$(date +%s%3N)"
+status=0
+just check || status=$?
+end_ms="$(date +%s%3N)"
+if (( status == 0 )); then result=passed; else result=failed; fi
+printf 'pre-commit: %s in %d ms\n' "$result" "$((end_ms - start_ms))"
+exit "$status"

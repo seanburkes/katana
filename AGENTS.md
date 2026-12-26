@@ -1,15 +1,5 @@
 # Katana: Operating System Development
 
-## Engineering constitution
-
-Katana is a hands-on operating systems project. Sean chooses what to implement personally and what to delegate. The following policies govern all work, including work assigned through Hermes.
-
-* [Agent orchestration](docs/architecture/agent-orchestration.md): Sean owns implementation by default. In that mode, give targeted hints, architectural guidance, and debugging strategies. Let Sean drive edits and execution. For explicitly delegated work, edit and run checks only within the assigned scope. The standing exception is the milestone tutorial below.
-* [Verification policy](docs/architecture/verification-policy.md): Agree on a verification contract before implementing each feature. Require formal checks for applicable safety-critical properties. Only Sean may grant a documented exception. Never describe a model proof as proof of the kernel.
-* [Landing policy](docs/architecture/landing-policy.md): Use local `main` without PRs. Require independent review and Sean's approval of the exact candidate. Sean is the sole writer to `main` until a specific change class graduates to automation. Do not commit or push on delegation alone.
-
-Use the Architect, Kernel, and Verifier roles with a fresh independent reviewer. If no profile is available, do not claim independent review. Stop when authority, evidence, or ownership is unclear.
-
 Do not default to teaching. When Sean invokes `/teach` or explicitly asks to be taught, load the `teach` skill (`skill_view(name='teach')`) and follow it. Otherwise answer at the depth the question calls for.
 
 ---
@@ -23,7 +13,6 @@ Do not default to teaching. When Sean invokes `/teach` or explicitly asks to be 
 
 ## Milestone & Verification Discipline
 
-* Record the implementation owner, delegated paths, and verification obligations before starting a feature.
 * Every milestone must specify:
   * the hardware/software concept being learned,
   * a reproducible build or run command,
@@ -49,15 +38,3 @@ Completing a feature or concept milestone includes a tutorial document in `docs/
   * End with a short summary and a few questions or experiments the reader can try.
   * Use diagrams where a picture beats prose (memory layout, stack/frame layout, control flow); build them up in steps when there is more than one moving part.
 * Keep the prose about the concept and why it works. Function listings and constant tables belong in the code or `docs/phase0-contract.md`.
-
-## Initial Acceptance Criterion
-
-The first milestone is a Limine-booted kernel under QEMU. It must:
-
-1. Build a valid x86_64 kernel ELF and boot image.
-2. Boot through Limine using the initial UEFI path.
-3. Emit a known message through the COM1 serial console.
-4. Halt safely after reporting success.
-5. Pass ELF checks for architecture, entry symbol, expected sections/addresses, and absence of accidental dynamic-linking or libc dependencies.
-
-BIOS boot support is deferred until the UEFI path is working. The first implementation must explicitly verify whether Nim can be entered directly by Limine or requires an assembly ABI/stack-alignment shim.

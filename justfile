@@ -1,7 +1,6 @@
 # Katana OS build interface.
 #
-# Phase 0 implements `just doctor`; Phase 1 implements `just build`, `just run`
-# and `just debug`. See docs/phase0-contract.md.
+# See docs/phase0-contract.md for pinned tools and artifact hashes.
 
 # Pinned toolchain and artifact contract (see docs/phase0-contract.md).
 export nim_version       := "2.2.12"
@@ -78,7 +77,7 @@ doctor:
     check_hash "$ovmf_vars"  "$ovmf_vars_sha256"  "OVMF_VARS.4m.fd"
     [[ -f "third_party/limine/limine.h" ]] \
         && ok "vendored limine.h present" \
-        || printf '  note  vendored limine.h absent (required before Phase 1)\n'
+        || printf '  note  vendored limine.h absent\n'
 
     hdr "Freestanding Nim recipe"
     work="$(mktemp -d)"
@@ -186,6 +185,34 @@ build:
 # Boot build/katana.img under QEMU/OVMF with COM1 on stdio.
 run: build
     @tools/boot/run-qemu.sh
+
+# Validate build/kernel.elf (header, segments, requests, symbols, map).
+check-elf:
+    @tools/check/check-elf.sh
+
+# Boot build/katana.img under QEMU and require KATANA: BOOT OK exactly once.
+test-boot: build
+    @tools/boot/smoke.sh
+
+# Run the fast checks before a commit: build, ELF contract, boot smoke.
+check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    now_ms() { date +%s%3N; }
+    t0="$(now_ms)"
+    just build
+    t1="$(now_ms)"
+    tools/check/check-elf.sh
+    t2="$(now_ms)"
+    tools/boot/smoke.sh
+    t3="$(now_ms)"
+    printf 'check: build %d ms, elf %d ms, boot %d ms, total %d ms\n' \
+        "$((t1 - t0))" "$((t2 - t1))" "$((t3 - t2))" "$((t3 - t0))"
+
+# Install the tracked pre-commit hook into this checkout's .git/hooks.
+install-hooks:
+    @install -m 0755 tools/hooks/pre-commit .git/hooks/pre-commit
+    @echo "installed .git/hooks/pre-commit"
 
 # Boot under QEMU/OVMF paused with a GDB stub on 127.0.0.1:1234.
 debug: build
