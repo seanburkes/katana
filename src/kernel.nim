@@ -1,8 +1,10 @@
-## Katana Phase 1 kernel entry: bring up COM1, validate the Limine boot
-## contract, emit the success line exactly once, and halt forever.
+## Katana kernel entry: bring up COM1, validate the Limine boot contract,
+## install kernel-owned exception tables, emit the success line exactly once,
+## run any compile-selected exception test, and halt forever.
 
 import ./serial
 import ./boot/limine
+import ./exceptions
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -20,7 +22,13 @@ proc kmain() {.exportc, cdecl.} =
   if not baseRevisionSupported():
     fail("unsupported Limine base revision")
 
+  exceptionsInit()
+
   if not serial.writeString("KATANA: BOOT OK\n"):
     katanaHalt()
+
+  let testVector = excTestVector()
+  if testVector >= 0:
+    runExceptionTest(testVector)
 
   katanaHalt()

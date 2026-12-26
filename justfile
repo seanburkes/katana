@@ -156,12 +156,17 @@ build:
     nimlib="$(cd "$(dirname "$nim_bin")/../lib" && pwd)"
     [[ -f "$nimlib/nimbase.h" ]] || { echo "build: nimbase.h not found under $nimlib" >&2; exit 1; }
 
-    rm -rf build/nimcache build/start.o build/kernel.elf build/kernel.map build/katana.img
+    rm -rf build/nimcache build/start.o build/isr.o build/kernel.elf build/kernel.map build/katana.img
     mkdir -p build
+
+    nim_defs=()
+    if [[ -n "${KATANA_NIM_DEFINES:-}" ]]; then
+        read -r -a nim_defs <<<"$KATANA_NIM_DEFINES"
+    fi
 
     "$nim_bin" c --os:standalone --cpu:amd64 --mm:none --noMain:on --compileOnly:on \
         -d:nimNoLibc --threads:off --panics:on --cc:clang \
-        --nimcache:build/nimcache src/kernel.nim
+        --nimcache:build/nimcache "${nim_defs[@]}" src/kernel.nim
 
     cflags=(--target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie
         -mno-red-zone -mcmodel=kernel -mgeneral-regs-only -fno-stack-protector
@@ -176,9 +181,13 @@ build:
         -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
         -c src/boot/start.S -o build/start.o
 
+    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
+        -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
+        -c src/boot/isr.S -o build/isr.o
+
     ld.lld -nostdlib -static -z max-page-size=0x1000 -z noexecstack --gc-sections \
-        -T linker.ld --Map=build/kernel.map build/start.o build/nimcache/*.o \
-        -o build/kernel.elf
+        -T linker.ld --Map=build/kernel.map build/start.o build/isr.o \
+        build/nimcache/*.o -o build/kernel.elf
 
     tools/boot/mkimage.sh
 
@@ -193,6 +202,10 @@ check-elf:
 # Boot build/katana.img under QEMU and require KATANA: BOOT OK exactly once.
 test-boot: build
     @tools/boot/smoke.sh
+
+# Build and boot the deliberate-exception test variants, asserting each line.
+test-exceptions:
+    @tools/boot/test-exceptions.sh
 
 # Run the fast checks before a commit: build, ELF contract, boot smoke.
 check:

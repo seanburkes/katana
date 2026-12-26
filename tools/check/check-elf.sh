@@ -285,7 +285,7 @@ else
     while IFS= read -r inp; do
         [[ -n "$inp" ]] || continue
         case "$inp" in
-            build/start.o|build/nimcache/@*.nim.o) ;;
+            build/start.o|build/isr.o|build/nimcache/@*.nim.o) ;;
             *) bad "unexpected link input in map: $inp"; bad_input=1 ;;
         esac
     done <<<"$map_inputs"

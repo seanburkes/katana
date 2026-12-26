@@ -123,5 +123,6 @@ Current targets, each backed by the exact commands recorded here.
 | `just build` | Generate C, compile freestanding objects, link `build/kernel.elf`. |
 | `just check-elf` | ELF/segment/section/request/symbol/map inspections (`tools/check/check-elf.sh`). |
 | `just test-boot` | Boot the FAT image under QEMU/OVMF and require exactly one `KATANA: BOOT OK\n`. |
+| `just test-exceptions` | Build and boot the deliberate-exception test variants, asserting each normalized diagnostic once. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |
