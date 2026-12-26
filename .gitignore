@@ -1,0 +1,14 @@
+# Build outputs
+build/
+nimcache/
+*.o
+*.a
+*.so
+*.exe
+*.dll
+*.dylib
+
+# Editor and OS noise
+*.swp
+*~
+.DS_Store
