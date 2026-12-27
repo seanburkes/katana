@@ -294,8 +294,8 @@ proc runLiveMode(dev: PciDevice, mode: VirtioBlkMode, budget: uint32,
   else:
     require(blk.irqOwned and blk.msix.mapped,
       "interrupt-capable mode did not claim IRQ/MSI-X")
-  require(dmaLeaseCountInState(dlsQueued) == 3 and
-    dmaLeaseCountInState(dlsLeased) == 2,
+  require(dmaLeaseCountInState(dlsQueued) == VirtioBlkQueuedAtInit and
+    dmaLeaseCountInState(dlsLeased) == VirtioBlkLeasedAtInit,
     "lease authority state mismatch after init")
   var initial = virtioBlkNotifySnapshot(blk)
   require(initial.requestCount == 0'u64 and
@@ -310,8 +310,8 @@ proc runLiveMode(dev: PciDevice, mode: VirtioBlkMode, budget: uint32,
   if mode == vbmPoll or (mode == vbmHybrid and wantPath == npPoll):
     require(snap.interruptCount == 0'u64,
       "poll completion ran the top half")
-  require(dmaLeaseCountInState(dlsQueued) == 3 and
-    dmaLeaseCountInState(dlsLeased) == 2,
+  require(dmaLeaseCountInState(dlsQueued) == VirtioBlkQueuedAtInit and
+    dmaLeaseCountInState(dlsLeased) == VirtioBlkLeasedAtInit,
     "lease state mismatch after read")
 
   var signature: array[VirtioSectorSize, uint8]
@@ -328,8 +328,8 @@ proc runLiveMode(dev: PciDevice, mode: VirtioBlkMode, budget: uint32,
   verifySector(addr verify[0], Magic, "mode sector 1 readback mismatch")
   snap = virtioBlkNotifySnapshot(blk)
   checkSnapshot(snap, mode, wantPath, 3'u64)
-  require(dmaLeaseCountInState(dlsQueued) == 3 and
-    dmaLeaseCountInState(dlsLeased) == 2,
+  require(dmaLeaseCountInState(dlsQueued) == VirtioBlkQueuedAtInit and
+    dmaLeaseCountInState(dlsLeased) == VirtioBlkLeasedAtInit,
     "lease state mismatch after write")
   if mode != vbmPoll and blk.spuriousIrqCount != 0'u64:
     notifyTestFail("mode saw a spurious interrupt")

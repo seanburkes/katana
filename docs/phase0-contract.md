@@ -137,6 +137,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-leases` | Build and boot the DMA lease authority model/allocator self-test, asserting `KATANA: LEASE OK` once. |
 | `just test-irq` | Build and boot the IRQ ownership/deferred-work self-test and the MSI-X virtio-blk completion self-test, asserting `KATANA: IRQ OK` once per variant, and verifying the interrupt-mode test disk and MSI-X entry diagnostics on the host. |
 | `just test-notify` | Build and boot the notification policy/counter model self-test and the live poll/interrupt/hybrid virtio-blk mode tests, asserting `KATANA: NOTIFY OK` once per variant and verifying the mode diagnostics and disposable test disk on the host. |
+| `just test-queue` | Build and boot the multi-entry virtqueue model self-test and live multi-inflight/multi-sector/flush/timeout-recovery virtio-blk tests, asserting `KATANA: QUEUE OK` once per variant and verifying the diagnostics and disposable test disk on the host. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

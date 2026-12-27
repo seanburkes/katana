@@ -314,10 +314,11 @@ proc testVirtioBlk() =
   discard serial.writeString(" qsize=")
   writeDec(uint64(blk.qsize))
   discard serial.writeString("\n")
-  if dmaLeaseCount() != 5:
-    hwTestFail("virtio-blk did not hold five DMA leases")
-  if dmaLeaseCountInState(dlsQueued) != 3 or
-      dmaLeaseCountInState(dlsLeased) != 2:
+  if dmaLeaseCount() !=
+      VirtioBlkQueuedAtInit + VirtioBlkLeasedAtInit:
+    hwTestFail("virtio-blk did not hold the expected DMA leases")
+  if dmaLeaseCountInState(dlsQueued) != VirtioBlkQueuedAtInit or
+      dmaLeaseCountInState(dlsLeased) != VirtioBlkLeasedAtInit:
     hwTestFail("virtio-blk lease authority state mismatch after init")
 
   var sector0: array[VirtioSectorSize, uint8]
@@ -328,8 +329,8 @@ proc testVirtioBlk() =
   for i in 0 ..< VirtioSectorSize:
     if sector0[i] != 0xA5'u8:
       hwTestFail("virtio-blk sector 0 pattern mismatch")
-  if dmaLeaseCountInState(dlsQueued) != 3 or
-      dmaLeaseCountInState(dlsLeased) != 2:
+  if dmaLeaseCountInState(dlsQueued) != VirtioBlkQueuedAtInit or
+      dmaLeaseCountInState(dlsLeased) != VirtioBlkLeasedAtInit:
     hwTestFail("virtio-blk lease authority state mismatch after read")
   readErr = virtioBlkReadSector(blk, 7'u64, addr sector7[0])
   if readErr != vbOk:
@@ -355,8 +356,8 @@ proc testVirtioBlk() =
   for i in 0 ..< VirtioSectorSize:
     if verify[i] != signature[i]:
       hwTestFail("virtio-blk sector 1 readback mismatch")
-  if dmaLeaseCountInState(dlsQueued) != 3 or
-      dmaLeaseCountInState(dlsLeased) != 2:
+  if dmaLeaseCountInState(dlsQueued) != VirtioBlkQueuedAtInit or
+      dmaLeaseCountInState(dlsLeased) != VirtioBlkLeasedAtInit:
     hwTestFail("virtio-blk lease authority state mismatch after write")
 
   readErr = virtioBlkReadSector(blk, 0'u64, addr sector0[0])

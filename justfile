@@ -269,6 +269,10 @@ test-leases:
 test-notify:
     @tools/boot/test-notify.sh
 
+# Build and boot the multi-entry virtqueue, flush, and timeout recovery self-tests.
+test-queue:
+    @tools/boot/test-queue.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

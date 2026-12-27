@@ -444,8 +444,8 @@ proc runHardwareTest() =
     "INTx was not disabled for MSI-X")
   require((command and PciCommandBusMaster) != 0'u16,
     "bus master is not enabled")
-  require(dmaLeaseCountInState(dlsQueued) == 3 and
-    dmaLeaseCountInState(dlsLeased) == 2,
+  require(dmaLeaseCountInState(dlsQueued) == VirtioBlkQueuedAtInit and
+    dmaLeaseCountInState(dlsLeased) == VirtioBlkLeasedAtInit,
     "lease authority state mismatch after interrupt init")
 
   var sector0: array[VirtioSectorSize, uint8]
@@ -467,8 +467,8 @@ proc runHardwareTest() =
     "ownership layer did not record the handler call")
   require(auditAfter.lastTopHalfTsc > 0'u64,
     "ownership layer top-half duration was zero")
-  require(dmaLeaseCountInState(dlsQueued) == 3 and
-    dmaLeaseCountInState(dlsLeased) == 2,
+  require(dmaLeaseCountInState(dlsQueued) == VirtioBlkQueuedAtInit and
+    dmaLeaseCountInState(dlsLeased) == VirtioBlkLeasedAtInit,
     "lease authority state mismatch after interrupt read")
 
   require(virtioBlkReadSector(blk, 7'u64, addr sector7[0]) == vbOk,
@@ -488,8 +488,8 @@ proc runHardwareTest() =
     "interrupt-mode sector 1 readback failed")
   verifySector(addr verify[0], Magic,
     "interrupt-mode sector 1 readback mismatch")
-  require(dmaLeaseCountInState(dlsQueued) == 3 and
-    dmaLeaseCountInState(dlsLeased) == 2,
+  require(dmaLeaseCountInState(dlsQueued) == VirtioBlkQueuedAtInit and
+    dmaLeaseCountInState(dlsLeased) == VirtioBlkLeasedAtInit,
     "lease authority state mismatch after interrupt write")
 
   discard serial.writeString("IRQ: msix entry addr=")

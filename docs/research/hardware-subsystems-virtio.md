@@ -11,11 +11,13 @@ specifications.
 
 ## Current Katana baseline
 
-The completed hardware-subsystems, DMA-authority, IRQ/MSI-X, and notification
-policy milestones (`docs/tutorial/08-hardware-subsystems-and-virtio.md`,
+The completed hardware-subsystems, DMA-authority, IRQ/MSI-X, notification
+policy, and multi-entry virtqueue milestones
+(`docs/tutorial/08-hardware-subsystems-and-virtio.md`,
 `docs/tutorial/09-dma-lease-epochs.md`,
-`docs/tutorial/10-irq-ownership-and-msix.md`, and
-`docs/tutorial/11-notification-policy-and-observability.md`) give us the device
+`docs/tutorial/10-irq-ownership-and-msix.md`,
+`docs/tutorial/11-notification-policy-and-observability.md`, and
+`docs/tutorial/12-multi-entry-virtqueue-and-recovery.md`) give us the device
 path:
 
 - **Framebuffer (`src/framebuffer.nim`).** The Limine framebuffer response is
@@ -33,33 +35,40 @@ path:
   with memory decode temporarily disabled, and walks a bounded capability
   chain. QEMU `q35` exhibits seven devices, including VirtIO block functions at
   `0:3.0` (boot disk) and `0:4.0` (test disk), both `1af4:1001`.
-- **VirtIO transport and block driver (`src/virtio.nim`, `src/virtioblk.nim`).**
-  Modern VirtIO 1.x PCI vendor capabilities (common/notify/ISR/device) and
-  `VIRTIO_F_VERSION_1` are required; legacy I/O-port transport is rejected.
-  BARs are mapped at fixed per-bar VAs (`0x5200000000 + bar * 0x1000000`). One
-  static split virtqueue of size 8 is used with five leased frames (descriptor,
-  available, used, request header/status, data). One 512-byte sector request is
-  in flight at a time. Poll mode remains the default: completion is observed by
-  spinning on `used.idx` with explicit acquire/release helpers and a bounded
-  spin count. Interrupt mode is explicit (`vbmInterrupt`): it claims one IRQ
-  object, programs MSI-X vector 0 for queue 0 (`queue_msix_vector = 0` read
-  back, `msix_config = 0xFFFF`), keeps the vector masked until the handler and
-  queue are ready, and unmasks only after `DRIVER_OK`. The top half reads the
-  virtio ISR status and enqueues a deferred completion item; task context
-  observes the used entry, completes DMA chain references, validates status,
-  and copies data. Hybrid mode (`vbmHybrid`) uses the same submit/complete
-  contract, spins for a bounded configured budget (`DefaultHybridPollBudget`
-  4096 in `src/notifymodel.nim`) and falls back to the owned-IRQ wait when the
-  budget expires. `src/notifymodel.nim` also defines the allocation-free
-  completion counters and fixed latency histogram exposed by
-  `virtioBlkNotifySnapshot()`: submit/completion timestamps, used index, poll
-  spins, interrupt and fallback counts, top-half/IRQ-to-deferred/wake-to-
-  completion durations, and error/timeout counts. Mode selection is fixed at
-  init; there is no dynamic switching. Device reset (status 0) is still
-  performed before releasing frames, and teardown quiesces a pending vector
-  before unregistering its handler. There is still no flush, indirect
-  descriptor, scatter-gather, multiqueue, multi-inflight request, or hot-unplug
-  support.
+- **VirtIO transport and block driver (`src/virtio.nim`, `src/virtioblk.nim`,
+  `src/vqmodel.nim`).** Modern VirtIO 1.x PCI vendor capabilities
+  (common/notify/ISR/device), `VIRTIO_F_VERSION_1`, and `VIRTIO_BLK_F_FLUSH`
+  are required; legacy I/O-port transport is rejected. BARs are mapped at fixed
+  per-bar VAs (`0x5200000000 + bar * 0x1000000`). The static split virtqueue is
+  size 16 with four fixed 3-descriptor chains and eleven leased frames (three
+  ring frames plus request/data frames per chain). `src/vqmodel.nim` holds the
+  pure ring-slot, used-id mapping, sector-span, and generation-tagged in-flight
+  slot model. Up to four requests may be outstanding: `virtioBlkSubmitRead`,
+  `virtioBlkSubmitWrite`, and `virtioBlkSubmitFlush` return handles,
+  `virtioBlkWaitHandle` waits on a handle, `virtioBlkCopyReadData` copies a
+  completed read, and `virtioBlkReleaseHandle` reaps the slot; the old
+  single-request helpers remain wrappers. Requests support 1–8 sectors inside
+  one 4 KiB data frame, and flush uses `VIRTIO_BLK_T_FLUSH` with a two-descriptor
+  chain. Completions are consumed in used-ring order and mapped through the
+  chain head. Poll mode remains the default: completion is observed by spinning
+  on `used.idx` with explicit acquire/release helpers and a bounded spin count.
+  Interrupt mode is explicit (`vbmInterrupt`): it claims one IRQ object,
+  programs MSI-X vector 0 for queue 0 (`queue_msix_vector = 0` read back,
+  `msix_config = 0xFFFF`), keeps the vector masked until the handler and queue
+  are ready, and unmasks only after `DRIVER_OK`. The top half reads the virtio
+  ISR status and enqueues a deferred completion item when any chain is active;
+  task context drains the used entries, completes DMA chain references,
+  validates status, and copies data. Hybrid mode (`vbmHybrid`) uses the same
+  submit/complete contract, spins for a bounded configured budget
+  (`DefaultHybridPollBudget` 4096 in `src/notifymodel.nim`) and falls back to
+  the owned-IRQ wait when the budget expires. `src/notifymodel.nim` defines the
+  allocation-free completion counters and fixed latency histogram exposed by
+  `virtioBlkNotifySnapshot()`. Timeout exhaustion writes `FAILED` and status 0,
+  confirms the reset barrier on every lease, releases/frees frames, and
+  reinitializes the device with fresh epochs while preserving stats and recovery
+  counters; shutdown and recovery are idempotent. There is still no indirect
+  descriptor, scatter-gather beyond the fixed three-descriptor chains,
+  multiqueue, or hot-unplug support.
 - **IRQ ownership, MSI-X, and deferred work (`src/irq.nim`, `src/msix.nim`,
   `src/deferred.nim`, `src/pci.nim`, `src/exceptions.nim`).** A fixed pool of
   external vectors (`0x40-0x5F`) is claimed through IRQ objects with one owner,
@@ -86,11 +95,11 @@ path:
   `dmaLeaseRelease()` refuses queued, retiring, stale-epoch, and double
   releases and does not free the frame itself; `freeFrame()` refuses every
   leased state. Virtio-blk publishes queue ownership for its ring frames and
-  chain-0 references for request/data frames, confirming the reset barrier
-  before teardown. `just test-leases` covers deterministic model and allocator
-  cases; failed init and shutdown paths still prove no leaks. There is no
-  IOMMU, no permission/direction tag, no multi-inflight chain bookkeeping, no
-  automated timeout reset, and no deferral of frees outside the driver's own
+  per-chain-slot references for request/data frames, confirming the reset
+  barrier before teardown or timeout recovery. `just test-leases` covers
+  deterministic model and allocator cases; failed init, timeout recovery, and
+  repeated shutdown paths prove no leaks. There is no IOMMU, no
+  permission/direction tag, and no deferral of frees outside the driver's own
   reset path.
 - **Platform.** Single-CPU x86-64, QEMU `q35`/OVMF, preemptive tasks and SPSC
   message queues, one-shot APIC timer, xAPIC with MSI-X on one virtio-blk queue
