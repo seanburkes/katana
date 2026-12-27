@@ -1,351 +1,855 @@
 # Hardware Subsystems & VirtIO Research Notes
 
-Working research log for device discovery, MMIO ownership, and DMA-based I/O in
-Katana. This is not a roadmap commitment: the near-term targets below are the
-shortlist most relevant now, while the far-horizon entries record work that
-needs a concrete prerequisite first.
+Working research log for device discovery, MMIO ownership, DMA-based I/O, and
+device-side isolation in Katana. This is not a roadmap commitment: the
+near-term targets are the shortlist most relevant now, while later targets
+record work that needs a concrete prerequisite first.
 
-Last prioritized: 2026-12-27.
+Last prioritized: 2026-12-27. Sources include arXiv preprints through December
+2026, FAST '26, USENIX ATC '25, and the primary VirtIO/PCIe/ACPI/Limine
+specifications.
 
 ## Current Katana baseline
 
-The completed milestones leave us with a small single-CPU kernel that has
-memory protection and scheduling, but no device model:
+The completed hardware-subsystems milestone
+(`docs/tutorial/08-hardware-subsystems-and-virtio.md`) gives us the first
+end-to-end device path:
 
-- Limine base revision 6 provides the HHDM, validated memory map, and
-  executable address. `src/memory.nim` tracks frames below 4 GiB with a static
-  bitmap; `src/paging.nim` builds kernel-owned four-level page tables and maps
-  only the kernel image and the HHDM types it recognises. `MemmapFramebuffer`
-  (type 7) is deliberately excluded from `isHhdmMappingType()` and has no
-  mapping in our page tables after `pagingInit()`.
-- `mapMmioRange()` maps non-usable physical ranges into a caller-chosen virtual
-  range with `cpUncacheable` (PWT/PCD bits) and rejects usable RAM. There is no
-  write-combining policy, PAT setup, or general kernel virtual-address allocator
-  yet; callers pick fixed VAs.
-- ACPI support validates RSDP/XSDT/RSDT and parses MADT for the single BSP and
-  local APIC. There is no MCFG parsing, no PCIe ECAM mapping, and no PCI
-  configuration-space access.
-- Local APIC/xAPIC, IDT external vectors, one-shot timer scheduling, and
-  preemptive single-CPU tasks work. The legacy PICs are masked; there is no
-  I/O APIC routing, MSI/MSI-X programming, deferred-work queue, or per-device
-  IRQ ownership.
-- `src/ipc.nim` already has `store_release`/`load_acquire` u32 helpers in
-  assembly, but no general DMA buffer API, no IOMMU ownership, and no way to
-  hand a physical frame to a device with an explicit lifetime.
-- Test boots use QEMU `q35` + OVMF and attach the boot image with
-  `-drive if=virtio`. No other device is probed by the kernel.
+- **Framebuffer (`src/framebuffer.nim`).** The Limine framebuffer response is
+  validated as untrusted HHDM data; mode, pitch, masks, and a type-7 memory-map
+  cross-check are validated. The scanout is mapped explicitly through
+  `mapMmioRange()` at a fixed VA (`0x5000000000`) with `cpUncacheable`
+  (`PWT`/`PCD`). Bounded `putPixel`/`readPixel`/`fillRect` helpers handle
+  32bpp RGB masks. Reported QEMU mode: 1280x800, pitch 5120, 32bpp, physical
+  base `0x80000000`. There is no PAT/write-combining policy, no kernel VA
+  allocator, and no font/console.
+- **ACPI MCFG and PCIe ECAM (`src/acpi.nim`, `src/pci.nim`).** The XSDT/RSDT
+  walk now validates an optional MCFG table and exposes bus allocations.
+  `pciInit()` maps the segment-0 allocation at fixed VA `0x5100000000`
+  uncacheable, bounds-checks every BDF/offset access, probes 32/64-bit BARs
+  with memory decode temporarily disabled, and walks a bounded capability
+  chain. QEMU `q35` exhibits seven devices, including VirtIO block functions at
+  `0:3.0` (boot disk) and `0:4.0` (test disk), both `1af4:1001`.
+- **VirtIO transport and block driver (`src/virtio.nim`, `src/virtioblk.nim`).**
+  Modern VirtIO 1.x PCI vendor capabilities (common/notify/ISR/device) and
+  `VIRTIO_F_VERSION_1` are required; legacy I/O-port transport is rejected.
+  BARs are mapped at fixed per-bar VAs (`0x5200000000 + bar * 0x1000000`). One
+  static split virtqueue of size 8 is used with five leased frames (descriptor,
+  available, used, request header/status, data). One 512-byte sector request is
+  in flight at a time; completion is polled from `used.idx` with explicit
+  acquire/release helpers and a bounded spin count. Device reset (status 0) is
+  performed before releasing frames. No interrupts, flush, indirect
+  descriptors, scatter-gather, multiqueue, or hot-unplug exist.
+- **DMA ownership (`src/memory.nim`).** A static 64-slot lease table marks
+  frames device-owned. `dmaLeaseAlloc()` allocates/zeroes and leases;
+  `freeFrame()` refuses leased frames; `dmaLeaseRelease()` rejects double
+  release and does not free the frame itself. Failed virtio-blk init and
+  shutdown paths are tested to leave no leaks. There is no IOMMU, no
+  permission/direction tag, no epoch tracking across queued descriptors, and no
+  deferral of frees outside the driver's own reset path.
+- **Platform.** Single-CPU x86-64, QEMU `q35`/OVMF, preemptive tasks and SPSC
+  message queues, one-shot APIC timer, xAPIC, no I/O APIC/MSI/MSI-X, no user
+  mode, no address spaces, no SMP, and no capability enforcement. Normal boot
+  remains silent on COM1 (`BOOT OK` once) and does not initialize devices.
 
-Good near-term targets must stay allocation-light, testable under QEMU using
-disposable image files, and explicit about who owns an MMIO window, a DMA
-frame, or a device queue.
+Good targets must stay static/allocated-bounded (or explicitly define frame
+ownership), be testable under QEMU with disposable images, and name the
+hardware or software invariant they teach.
 
 ## Prioritization lens
 
-Rank research against these goals first:
+Rank targets against these goals first:
 
-1. **Explicit ownership & bounds** — every device, MMIO window, DMA buffer, and
-   completion ring has one owner; physical addresses crossing into a device are
-   checked, aligned, and not freed while the device may still touch them.
-2. **Verifiability** — configuration values (device ID, BARs, framebuffer mode,
-   queue addresses, completion status) are observable in serial output and
-   self-tests; host-side scripts can inspect the disposable disk image after a
-   boot.
-3. **Incremental mechanism** — one device at a time, polling completions before
-   enabling interrupts, with small deterministic failure paths.
-4. **Simplicity of the transport** — prefer modern VirtIO 1.x PCI capability
-   layout over legacy I/O-port setup; no dynamic driver loading or framework
-   before one real block device works.
+1. **DMA correctness and ownership** — no device access after a buffer handoff
+   or teardown; explicit authority for queued descriptors, bounce buffers, and
+   asynchronous completions; reset is part of the protocol, not an afterthought.
+2. **Determinism and notification policy** — bounded ISR work, observable
+   completion/wake latency, and a principled choice among polling, interrupts,
+   and hybrid waiting under contention.
+3. **Isolation and least authority** — IOMMU-mediated DMA, per-device MMIO
+   windows, IRQ/vector ownership, and eventually sub-page device-register
+   delegation instead of whole-page kernel-bypass exposure.
+4. **Simplicity and verifiability** — small state machines, testable leases and
+   queues, host-side image checks, and model/proof work that starts from a tiny
+   executable model rather than a Linux-scale framework.
 
-Secondary lenses for later: interrupt coalescing/notification policy, queue
-multiplexing, and IOMMU-backed DMA isolation.
+Secondary lenses for later: virtualized I/O extensions, accelerator/SVA memory
+sharing, cache-policy performance, and formal verification of driver lifecycles.
 
-## Near-term targets (ranked)
+Suitability legend:
 
-| Rank | Target | Horizon | Suitability now | First seam in Katana |
-| ---: | :--- | :--- | :--- | :--- |
-| 1 | Limine framebuffer discovery, MMIO mapping, and validated pixel surface | Next milestone | High | Add framebuffer request/response to `src/boot/limine.nim`; new `src/framebuffer.nim` mapping the scanout through `mapMmioRange()` |
-| 2 | ACPI MCFG parsing and PCIe ECAM configuration access | Next milestone | High | Extend ACPI table walk to expose MCFG; new `src/pci.nim` for ECAM reads/writes and capability walking |
-| 3 | Poll-first modern virtio-blk transport and block read/write | Next milestone | High | New `src/virtio.nim`/`src/virtioblk.nim` over modern PCI capabilities, static virtqueue rings, explicit DMA frame ownership |
-| 4 | Explicit DMA buffer/ownership tokens | With target 3 | Medium–High | Lease frames from `memory.nim` with device-ownership state; require release/reset before free; keep no-IOMMU caveat explicit |
-| 5 | Device interrupts and notification policy (MSI-X, deferred completion) | After poll-first virtio-blk | Medium | Add vector ownership from the IRQ-safety seam; one virtio-blk queue interrupt; then hybrid interrupt/poll policy |
-| 6 | Reusable VirtIO PCI transport for other devices | After blk works | Medium | Split transport setup from virtio-blk; add one second device only when needed (e.g. `virtio-rng`) |
+- **High** — directly useful in the current single-CPU fixed-pool kernel; small
+  testable seam now.
+- **Medium** — needs one adjacent feature (IOMMU, user mode, a second device,
+  or an interrupt ownership seam) to become concrete.
+- **Low** — needs a missing architectural pillar (ring 3/address spaces, SMP,
+  CHERI/IOMMU hardware, coherent interconnects, or formal tooling); keep as a
+  design constraint or watch-list item.
 
-### 1. Limine framebuffer discovery and pixel surface
+## Targets at a glance
 
-**Idea.** Request the Limine framebuffer feature, validate the response as
-untrusted bootloader data, and treat the framebuffer as a device MMIO mapping
-rather than ordinary RAM. At entry Limine maps framebuffer regions through the
-HHDM with write-combining caching, but Katana installs its own page tables and
-currently leaves type 7 unmapped. A driver must recover the physical range,
-map it explicitly with an appropriate cache policy, validate mode/pitch/masks,
-and provide bounded pixel-write primitives.
+| Horizon | Rank | Target | Suitability now | First seam / gate |
+| :--- | ---: | :--- | :--- | :--- |
+| Near | 1 | DMA reclamation finality, epochs, and queued-descriptor authority | High | Extend `memory.nim` leases with epochs + outstanding-descriptor tracking and deterministic lifecycle tests; read Quietus/dmaplane |
+| Near | 2 | IRQ ownership objects, one MSI-X virtio-blk vector, bounded top-half/deferred completion | High | Replace bare vector registration with IRQ descriptors/allocator; enable one queue vector after device reset rules are pinned |
+| Near | 3 | Poll/interrupt/hybrid notification policy with completion/wait observability | High | Add a per-queue mode + latency/first-completion counters and counters around `virtioBlk` polling; read DPAS and Linux I/O-stack analysis |
+| Near | 4 | Multi-entry virtqueue, in-flight requests, flush, indirect/scatter-gather, timeout/reset recovery | High (subset Medium) | Queue depth > 1, descriptor chains, `VIRTIO_BLK_T_FLUSH`, bounded timeout and reset/reinit with host verification |
+| Near | 5 | PAT/write-combining framebuffer, kernel VA allocator, minimal text console | High | Add `cpWriteCombining` verified against PAT layout; replace fixed VAs; keep console testable via screendump/readback |
+| Mid | 6 | IOMMU-backed DMA remapping (VT-d/AMD-Vi) + IOVA map/unmap + DMA frame pools | Medium–High | First map only leased frames for virtio-blk; fault-injection test with an unmapped DMA address; measure IOTLB cost |
+| Mid | 7 | Reusable VirtIO transport + second device (`virtio-rng` then `virtio-net`/`vsock`) | Medium | Extract queue/feature/notification seams; one extra device with separate queues; no shared-queue host frameworks yet |
+| Mid | 8 | Interrupt/vector isolation, budgets, and scheduler-visible latency contracts | Medium | Per-vector budget/mask ownership and ISR latency telemetry; one device IRQ integrated with one-shot scheduler and deferred work |
+| Mid | 9 | Capability-shaped device authority (IRQ, MMIO window, DMA lease tokens) | Medium | Explicit token objects around IRQ/MMIO/DMA; static ownership checks/invariants before any user-mode driver delegation |
+| Far | 10 | Sub-page MMIO capabilities, protected user-space drivers, and kernel-bypass sharing | Low–Medium | Needs user mode/address spaces + capability hardware (CHERI-style) or IOMMU/PKS-like mediation; read CAPIO, Safe Sharing, Lauberhorn |
+| Far | 11 | Verified driver-lifecycle core and driver isolation attack-surface analysis | Low–Medium | Start with Lean/model state-machine for DMA/queue/reset; later map/verify a small NIC/block driver core; read Quietus, Pancake, Theseus, SoK |
+| Far | 12 | Coherent-interconnect/programmed-I/O device model | Low | Needs CXL/coherent accelerator hardware; use as a design lens for MMIO/DMA APIs and measurement methodology |
+| Far | 13 | Accelerator/GPU shared virtual addressing and driver observability | Low | Needs user mode, address spaces, GPU/accelerator device; read Lodger, UMA sharing study, GHOST Driver |
+| Far | 14 | Paravirtual I/O extensions and guest/host device offload (if Katana hosts guests) | Low | Needs a hypervisor/guest model; watch virtio-ndp, EXO, cross-IP coalescing, vsock-net |
 
-**Why Katana.** The roadmap's device sequence starts here because it exercises
-MMIO mapping and bootloader metadata validation without DMA. It also avoids
-inheriting the bootloader's mapping assumptions: the kernel must own the
-mapping it writes through. A geometric, mask-based pixel writer is enough for
-patterns and later text rendering; a full font/terminal or graphical shell is
-not needed yet.
+## Near-term targets
 
-**Concrete probes.**
+### 1. DMA reclamation finality, epochs, and queued-descriptor authority
 
-- Add the framebuffer request ID and response structures in
-  `src/boot/limine.nim`, matching the pinned `limine.h`, including static size
-  assertions.
-- Validate the response pointer, count, each framebuffer pointer, and the mode
-  fields: non-zero width/height, pitch bounds and overflow, RGB memory model,
-  supported bits-per-pixel, and self-consistent channel masks/shifts. Treat the
-  response as living in HHDM-mapped bootloader-reclaimable memory.
-- Derive the physical base by removing `hhdmOffset()` from the Limine-provided
-  pointer; cross-check it against a type-7 memory-map entry only as sanity data
-  (the protocol says the framebuffer feature, not the memory map, is
-  authoritative). Map the scanout with `mapMmioRange()` at a fixed kernel VA,
-  initially `cpUncacheable`, and document PAT/write-combining as a follow-up.
-- Implement bounded clear/fill/put-pixel helpers using the channel masks and
-  pitch. The self-test fills a known rectangle, reads it back through the
-  mapping, verifies edge bounds and one out-of-range refusal, and reports the
-  observed mode/pitch/bpp over COM1.
-- Keep normal boot free of framebuffer drawing and console output; the test
-  variant proves bring-up first, and a later milestone can add a text console.
+**Idea.** The current lease table proves "this frame was leased and not freed",
+but it does not capture *when all operations that could still access the frame
+have retired*. Recent work names the missing property **false finality**:
+requesting a stop or observing one completion does not mean queued descriptors,
+asynchronous callbacks, or deferred copybacks can no longer touch the buffer.
+Quietus formalizes **authority-set finality** in Lean and builds a verified
+checker that analyzes reconstructed driver lifecycles against each DMA
+provider's retirement guarantees; applied to Linux and Zephyr it found 32
+machine-checked violations across 29 drivers. `dmaplane` takes the complementary
+systems view: make buffer orchestration an explicit kernel layer with lifecycle
+management, completion-safe flow control, and teardown under load.
 
-**Reading.**
-
-- **Limine Boot Protocol** — Framebuffer feature, memory-map type 7, and the
-  x86-64 caching section (WB HHDM, WC framebuffer, PAT layout), pinned from the
-  project's Limine revision.
-- **UEFI Specification** — Graphics Output Protocol (GOP) linear framebuffer
-  modes and pixel format concepts behind the firmware handoff.
-- **OSTEP, Chapter 36: I/O Devices** — memory-mapped device registers, device
-  drivers, and why MMIO cache policy and bounds checks are part of the driver
-  contract.
-
-**Gate to promote.** Promote when a framebuffer console or graphical output is
-wanted on normal boot; that later work should add PAT/write-combining and a
-bounded glyph renderer instead of widening this bring-up test.
-
-### 2. ACPI MCFG parsing and PCIe ECAM configuration access
-
-**Idea.** PCI configuration space is a memory-mapped, per-function 4 KiB window
-inside an ECAM region described by the ACPI MCFG table. Extend the existing
-validated ACPI walk to find MCFG, validate its header/checksum and allocation
-entries, map the ECAM window uncacheable, and expose small config read/write
-operations plus a capability-list walker. Enumerate devices and match by
-vendor/device/class rather than hardcoding a BDF.
-
-**Why Katana.** PCIe ECAM is the cleanest way to discover the virtio-blk device
-that later needs MMIO BARs and bus-master DMA. It also turns the existing ACPI
-table validation from MADT-only into a reusable table lookup, while keeping
-hardware addresses behind bounds-checked helpers. QEMU `q35` supplies an MCFG
-table and ECAM, so the path is fully testable with the current UEFI boot.
+**Why Katana.** Our milestone is already explicit about leases and reset-before-
+release for the single in-flight request case, but the moment virtio-blk has
+more than one descriptor or a stop/reset path that can race a completion, the
+"one request at a time" argument disappears. A small epoch/authority state
+machine is the cheap next step, and the Quietus result is a concrete warning
+that "we stopped the queue" is not a reclamation proof.
 
 **Concrete probes.**
 
-- Refactor the ACPI XSDT/RSDT walk minimally so validated tables can be matched
-  by signature; parse MCFG entries (`base_address`, `start_pci_bus`,
-  `end_pci_bus`) with alignment/overflow/bounds checks and reject malformed
-  tables.
-- Map the ECAM allocation with `mapMmioRange()` at a fixed kernel VA, validate
-  `bus`/`device`/`function` bounds and offsets, and implement 8/16/32-bit config
-  reads/writes. Return an explicit "no device" for `0xFFFF` vendor reads.
-- Walk the capability list (status bit 4, bounded chain length, aligned
-  offsets) and decode vendor/device, class/subclass, BARs including 64-bit
-  memory BAR pairs, and command-register memory/bus-master bits. Keep I/O-port
-  BAR legacy configuration out of scope.
-- Self-test prints all discovered devices in compact form, asserts the QEMU
-  boot disk (and later the test data disk) is found with expected vendor/class,
-  rejects out-of-range BDF/offset access, and produces `KATANA: PCI OK`.
+- Add an epoch or generation to each DMA lease and record which descriptor
+  chain(s) may still reference each frame. Release requires either (a) all
+  used entries with that epoch observed and the device reset, or (b) a
+  documented device-reset retirement barrier with a test that proves it.
+- Define a small authority state machine per frame (`Free`, `Leased`,
+  `Queued`, `Retiring`, `Released`) and write deterministic model tests for
+  submit/complete/timeout/reset/handoff sequences, including "stop requested
+  but a used entry arrives later".
+- Add a test that calls `freeFrame()` while a second descriptor is still queued
+  and while a reset is in flight; require refusal until the device stops or the
+  queue is quiesced. Keep the existing partial-init/shutdown leak checks.
+- If multi-inflight requests are introduced (target 4), make completion events
+  and deferred reclamation explicit rather than freeing in the submitter's
+  stack frame.
 
 **Reading.**
 
-- **ACPI Specification** — MCFG table description and PCI Express MMCONFIG/ECAM
-  address layout.
-- **PCI Express Base Specification** — configuration-space header, BAR types,
-  capability list, command register (memory space, bus master), and MSI/MSI-X
-  capabilities as the next step.
-- **OSDev wiki, PCI / PCI Express ECAM** — worked config-space offsets and
-  conventional enumeration flow.
-- **QEMU `q35` machine docs** — default root complex topology and VirtIO PCI
-  device placement under OVMF.
+- **Quietus: Detecting False Finality in DMA Buffer Reclamation** —
+  [arXiv:2612.04862](https://arxiv.org/abs/2612.04862) (Dec 2026). Lean model
+  of authority-set finality, checker for Linux/Zephyr, reproduced violations.
+- **The DMA Streaming Framework: Kernel-Level Buffer Orchestration for
+  High-Performance AI Data Paths** —
+  [arXiv:2603.10030](https://arxiv.org/abs/2603.10030) (v2 Mar 2026).
+  `dmaplane` as an explicit UAPI for ring command channels, DMA buffer
+  lifecycle, cross-device sharing, NUMA placement, flow control, and teardown.
+- **Asterinas: A Linux ABI-Compatible, Rust-Based Framekernel OS with a Small
+  and Sound TCB** —
+  [arXiv:2506.03876](https://arxiv.org/abs/2506.03876) (USENIX ATC 2025).
+  `DmaStream`/`DmaCoherent` only over untyped memory, and a DMA mapping pool to
+  reduce IOTLB churn.
 
-**Gate to promote.** Promote when a device driver needs BAR mapping, MSI/MSI-X,
-or bridge-window traversal; add those behaviors behind the same config-access
-module rather than in a device driver.
+**Gate to promote.** Promote immediately before multi-inflight virtio-blk or
+before any path that can free a buffer without resetting the device; keep the
+first version as executable state tests, not a proof project.
 
-### 3. Poll-first modern virtio-blk over PCI
+### 2. IRQ ownership objects, one MSI-X virtio-blk vector, and bounded completion handling
 
-**Idea.** Bring up one modern VirtIO 1.x PCI block device without interrupts:
-reset the device, negotiate features, configure one virtqueue, hand physically
-addressed descriptor/available/used rings and a request buffer to the device,
-submit a read or write request, and poll the used ring with explicit memory
-barriers. Use a disposable raw disk image with a host-known pattern so the test
-proves both the request path and actual persistence.
+**Idea.** The next device mechanism is asynchronous completion. Rather than
+calling a bare `registerIrqHandler(vector)`, give each device an explicit IRQ
+object: owner, vector, mask/unmask authority, acknowledgement/EOI path,
+lifetime, and a policy for top-half vs deferred completion. For virtio-blk,
+enable one MSI-X vector for queue 0, keep a bounded top half that only
+records/acknowledges completion, and move buffer reclamation or wakeups to a
+deferred task. The hardware-interrupt research note already identifies this as
+the next stage after poll-first VirtIO; recent interrupt-isolation work shows
+why minimizing and isolating interrupt interference matters even on general-
+purpose kernels.
 
-**Why Katana.** A block device is the first real DMA consumer and exercises the
-full chain—ECAM discovery, BAR MMIO mapping, DMA frame ownership, barriers, and
-completion handling—before interrupts complicate the picture. VirtIO 1.x PCI
-capability layout is a small, documented transport and is the natural device
-for QEMU. Polling first gives a deterministic baseline for the later
-interrupt/notification-policy work noted in the hardware-interrupts research
-log.
+**Why Katana.** Polling proved the queue protocol, so an interrupt path can now
+be tested against a known-good polling baseline. Our current IRQ system has
+global vector registration and no per-device ownership or budget, and the
+scheduler is preemptive on a single CPU; a badly bounded ISR directly threatens
+the scheduling latency invariants from milestones 06–07.
 
 **Concrete probes.**
 
-- Pin the modern transport: find the VirtIO PCI vendor capabilities
-  (`common_cfg`, `notify_cfg`, `isr_cfg`, `device_cfg`), map the MMIO BAR(s)
-  uncacheable, and require `VIRTIO_F_VERSION_1`. Document that transitional
-  devices are accepted only when their modern capabilities are present; legacy
-  I/O-port transport is out of scope.
-- Pin device initialization: reset status to 0, set `ACKNOWLEDGE`, `DRIVER`,
-  read/negotiate features, configure one queue (bounded size, static/fixed
-  frame-backed rings), set queue PFN/addresses, set `FEATURES_OK` and verify it
-  sticks, then set `DRIVER_OK`. Keep interrupts disabled and poll/clear the ISR
-  byte or ignore INTx entirely.
-- Pin DMA ownership: allocate each ring and request buffer as physical frames
-  from `memory.nim`, zero them, translate to physical addresses for the device,
-  keep them reserved until completion or device reset, and never free while the
-  device owns them. Because no IOMMU is enabled, state clearly that bounds are
-  a software discipline, not hardware enforcement.
-- Pin request format: 512-byte sectors, one request at a time, 16-byte header +
-  status byte in a frame or page with a separate data buffer, little-endian
-  fields, and explicit `lfence`/`mfence` ordering around avail publication and
-  used consumption.
-- Add a QEMU test disk (1 MiB raw image) attached as a second `-drive if=virtio`
-  and select it by expected capacity rather than by assuming enumeration order.
-  The host script pre-fills known sector patterns; the kernel verifies reads,
-  writes a distinct signature sector, reads it back, and the script checks the
-  file after QEMU exits. Report queue size, capacity, and completion status on
-  COM1 and print `KATANA: VIRTIO OK` only on success.
+- Add an IRQ descriptor/vector allocator that owns one vector per device queue;
+  refuse duplicate claim, unmask only after the handler and device are ready,
+  and require an explicit release/reset sequence before vector reuse.
+- Add MSI-X capability discovery to `src/pci.nim` (table/PBA BARs, vector
+  table entry address/data/vector control), program one entry for the
+  virtio-blk queue, mask INTx, and verify the ISR sees only the expected
+  completion.
+- Keep the top half bounded: acknowledge/clear ISR, record queue state and
+  completion index, and wake a deferred completion path; measure interrupt
+  entry-to-exit and interrupt-to-task-wake latency separately.
+- Test a race where a completion arrives between polling and interrupt
+  enabling, a spurious interrupt after reset, and an interrupt while the
+  vector is masked during teardown.
 
 **Reading.**
 
-- **OASIS Virtual I/O Device (VIRTIO) Specification 1.2** — modern PCI transport
-  (vendor capabilities), device status/feature negotiation, split virtqueue
-  layout, memory ordering requirements, and block request format.
-- **Russell, "Virtio: An I/O virtualization framework for Linux" (IBM, 2009)**
-  — original motivation and design of the virtqueue split-ring interface.
-- **QEMU `hw/virtio/virtio-pci.c` and `hw/block/virtio-blk.c`** — reference
-  transport/device behavior and the exact IDs exposed under QEMU.
-- **OSTEP, Chapter 37: Hard Disk Drives / Chapter 36: I/O Devices** — request
-  setup, DMA transfer, and completion notification basics.
-- **Arrakis (OSDI 2014) and Shenango (NSDI 2019)** — context for polling-based
-  I/O and later notification/CPU trade-offs; not direct implementation targets.
+- **DPAS: A Prompt, Accurate and Safe I/O Completion Method for SSDs** —
+  FAST '26, [USENIX page](https://www.usenix.org/conference/fast26/presentation/seo),
+  DOI [10.69025/fast.2026.279626](https://doi.org/10.69025/fast.2026.279626).
+  Shows polling/interrupt/hybrid trade-offs and CPU-contention failure modes.
+- **Towards Deterministic Sub-0.5 us Response on Linux through Interrupt
+  Isolation** — [arXiv:2509.03855](https://arxiv.org/abs/2509.03855) (v7 Oct
+  2025). Dedicated APIs to reduce timer/IPI interference and jitter.
+- Existing Katana
+  [`docs/research/hardware-interrupts-time.md`](hardware-interrupts-time.md)
+  targets 4 and 6 (vector ownership, ISR telemetry, deferred work, MSI-X).
 
-**Gate to promote.** Promote to target 5 (interrupts/notification policy) only
-after the polling read/write path is deterministic, failures reset the device,
-and DMA ownership rules are checked by tests.
+**Gate to promote.** Promote after target 1's teardown rules are clear and
+poll-first virtio-blk remains green; enable interrupts one queue/device at a
+time, never by default for all devices.
 
-### 4. Explicit DMA buffer ownership
+### 3. Poll/interrupt/hybrid notification policy and completion observability
 
-**Idea.** A deferred-free rule for device-owned physical frames: allocation
-returns a lease with a physical address, length, and direction (device-read,
-device-write, bidirectional); freeing requires the lease to be released or the
-device/queue to be reset. Keep the lease static or count-bounded so no allocator
-is added to DMA paths.
+**Idea.** "Should this queue poll, take interrupts, or sleep-then-poll?" is a
+runtime policy question, not a per-driver constant. DPAS tracks recent I/O
+latency for hybrid polling and dynamically switches among polling, interrupts,
+and a latency-informed sleep-then-poll mode; it reports lower CPU usage than
+Linux hybrid polling and YCSB gains under CPU/I/O interference. `Behind a
+Simple Read` decomposes a Linux buffered read into work, processing time, and
+critical-path wait, showing that device waiting dominates SSD cold reads and
+modeling first-completion wait and completion capacity across layers. For
+Katana, the useful seam is a queue-level notification mode plus explicit
+completion/wait accounting.
 
-**Why Katana.** The seL4-inspired direction in the roadmap wants explicit
-physical-memory authority. Even without an IOMMU, recording ownership prevents
-use-after-free while a virtqueue still references a frame and gives the later
-capability work a concrete object to mediate. Small checks now are cheaper than
-auditing every driver after multiple transports exist.
+**Why Katana.** We have no numbers yet for our polled virtio-blk path: spin
+count, completions per slice, wake-to-run latency, or cost of a false wake.
+Without counters and a policy seam, adding interrupts can only be judged by
+"it works", not by a measurable latency/CPU trade-off. DPAS is a strong
+argument for keeping polling and interrupts on the same queue interface and
+switching based on observed latency/contention rather than choosing once.
 
 **Concrete probes.**
 
-- Add an ownership state to the frame allocator or a small fixed lease table;
-  reject `freeFrame()` on a frame currently leased to a device and reject
-  double-release.
-- Test lifecycle rules: allocate/lease/map to a fake device/poll completion/
-  release/free; reset path releases all queue-owned frames; failed init restores
-  frames before returning an error.
-- Keep the API narrow: no copy-on-write, no scatter-gather abstraction, and no
-  claim of hardware isolation without an IOMMU.
+- Add a `NotificationMode = poll | interrupt | hybrid` field/service at the
+  virtqueue boundary with one shared submit/complete API. Start with explicit
+  boot-time selection and no dynamic switching.
+- Record per request/queue: submit timestamp, first completion, used index,
+  poll spins, interrupt count, ISR entry/exit TSC, completion-to-wake latency,
+  and timeout/error counts. Report max/last/p50-style buckets statically
+  without dynamic allocation.
+- Use the counters to compare polling vs interrupt under idle and CPU
+  contention, then add a simple latency-window heuristic (analogous to PAS) as
+  a later milestone; keep the policy deterministic in self-tests with injected
+  timestamps.
+- Model "device waiting" separately from software queue work in the test
+  harness so a slow path is visible instead of hidden in a single elapsed time.
+- Treat observability as first-class but bounded: GHOST-Driver's kernel-side
+  submission breakdown (ioctl, buffer validation, fence, ring, DMA scheduling,
+  interrupt fence) is a useful checklist for what would be hidden if we only
+  instrumented user-visible completion.
 
 **Reading.**
 
-- **seL4 manual** — capability-shaped physical memory and explicit retyping as a
-  design contrast (Katana is not implementing kernel objects yet).
-- **Theseus (OSDI 2020)** — cell/state ownership boundaries and what spillage to
-  avoid between a driver and allocator.
-- **Limine x86-64 Keep IOMMU feature** — explains the default "IOMMUs disabled"
-  assumption that makes software DMA bounds necessary here.
+- **DPAS** — FAST '26, [USENIX page](https://www.usenix.org/conference/fast26/presentation/seo).
+  PAS uses the two most recent I/Os to adjust hybrid sleep duration; DPAS
+  switches among polling, interrupts, and PAS. Reports 21 percentage-point CPU
+  reduction vs Linux hybrid polling for 4 KB random reads and 9%/5% YCSB gains.
+- **Behind a Simple Read: Understanding Work and Waiting in the Linux I/O
+  Stack** — [arXiv:2610.10137](https://arxiv.org/abs/2610.10137) (v2 Oct 2026).
+  Buffered-read decomposition, folio/bio/request wait chain, first-completion
+  and completion-capacity model (median absolute prediction error <= 7.43%).
+- **GHOST Driver** — [arXiv:2611.03649](https://arxiv.org/abs/2611.03649)
+  (Jul 2026). eBPF-based kernel-side GPU driver latency breakdown across six
+  submission stages; single-author preprint, useful as an instrumentation
+  design checklist rather than a scored result.
+- **Adios to Busy-Waiting for Microsecond-scale Memory Disaggregation** —
+  EuroSys 2025, [DOI:10.1145/3689031.3717475](https://doi.org/10.1145/3689031.3717475).
+  Polling vs yielding/notification tail-latency context.
 
-**Gate to promote.** Promote when a second DMA device or shared device-queue
-ownership exists; revisit with an actual IOMMU/capability design then.
+**Gate to promote.** Promote when target 2's interrupt path exists and the
+polling baseline has counters; do not add dynamic switching before both modes
+share one queue contract and deterministic tests.
 
-### 5. Device interrupts and notification policy (MSI-X, deferred completion)
+### 4. Deeper virtqueue, flush, descriptor chains, and timeout/reset recovery
 
-**Idea.** After polling works, allocate one MSI-X vector/table entry for the
-virtio-blk queue, route it to the local APIC, enable queue interrupt suppression
-via avail-flags, and handle completion by top-half acknowledgement plus a
-bounded deferred completion path rather than doing all work in the ISR. Then
-compare interrupt, polling, and hybrid notification modes with explicit policy.
+**Idea.** Our queue has depth 8 but only one descriptor chain in flight and
+only one 512-byte sector per request. The next protocol milestone is a genuinely
+usable block driver: claim multiple descriptors, use indirect descriptors or
+scatter-gather chains for multi-sector I/O, expose flush semantics for
+durability, and define timeout/reset/reinitialization so a wedged device cannot
+leak leases or leave stale descriptors. Paravirtual storage research (EXO's
+eBPF-extended virtio-blk and host-side vhost paths) explains why the queue and
+notification boundary matters, while Quietus supplies the reclamation rules.
 
-**Why Katana.** The hardware-interrupt research note already identifies device
-interrupt delivery and notification policy as the next stage after poll-first
-VirtIO. Current IRQ registration is a bare vector handler; MSI-X and queue
-ownership make vector lifetime and EOI authority explicit. Deferring full
-completion work avoids extending ISR work unboundedly and protects the
-preemptive scheduler's latency invariants.
+**Why Katana.** A filesystem or shell later needs more than one sector at a
+time and needs to know when a write is durable. Before adding a filesystem,
+the block transport should have a small, tested request lifecycle: multiple
+outstanding requests, ordered completion processing, timeout, and reset that
+returns the device and its leases to a known state. This is also the cheapest
+way to exercise target 1's authority rules with real concurrency.
 
 **Concrete probes.**
 
-- Add an IRQ descriptor/vector-allocation seam before programming MSI-X; record
-  owner, mask, ack/EOI, and lifetime. Mask INTx and use MSI-X only.
-- Keep avail/used notification suppression flags explicit so polling and
-  interrupt modes share queue setup; test a completion racing with a poll.
-- Measure poll latency/completions per slice versus interrupt wakeups; add a
-  minimal notification-mode knob only after both paths pass.
+- Make the virtqueue allocate at least two descriptor chains, track in-flight
+  chains in a fixed table, and complete them in used-ring order; test wraparound
+  of `avail.idx`/`used.idx` and used-slot reuse.
+- Add `VIRTIO_BLK_T_FLUSH` (type 4) with a host-visible test: after writing and
+  flushing, verify the signature survives QEMU termination; compare with a
+  write without flush as observed, not assumed.
+- Support multi-sector requests via chained descriptors (or indirect descriptors
+  only if the feature bit is negotiated), checking physical-frame sizing and
+  bounds; keep a one-sector fast path.
+- Add a bounded timeout path: on spin exhaustion or device error, set status
+  `FAILED`/reset, wait for reset, clear in-flight authority, release leases, and
+  reinitialize; inject a stalled completion in a test mode (e.g. device reset
+  while a descriptor is pending) and verify no leaked lease/frame.
+- Keep device reset and transport close idempotent under repeated calls.
 
 **Reading.**
 
-- **PCI Express Base Specification** — MSI/MSI-X capability and table/PBA
-  programming.
-- **Optimizing Storage Performance with Calibrated Interrupts (OSDI 2021)** —
-  software hints vs device coalescing heuristics.
-- **Adios to Busy-Waiting for Microsecond-scale Memory Disaggregation
-  (EuroSys 2025)** — polling vs yielding/notification tail-latency trade-off.
-- The existing `docs/research/hardware-interrupts-time.md` targets 4 and 6.
+- **VirtIO 1.2 Specification** — split-ring descriptor flags (`NEXT`,
+  `WRITE`, `INDIRECT`), event suppression, notification data, and block flush
+  request semantics.
+- **A Tale of Two Paths: Optimizing Paravirtualized Storage I/O with eBPF** —
+  ACM, [DOI:10.1145/3760404](https://doi.org/10.1145/3760404), 2026. EXO extends
+  virtio-blk for KVM/QEMU storage paravirtualization and compares against
+  virtio-blk/vhost-blk/vhost-user-blk; read as host-side context for the queue
+  contract, not as a required Katana feature.
+- **RosenBridge: A Framework for Enabling Express I/O Paths Across the
+  Virtualization Boundary** — FAST '26,
+  [USENIX page](https://www.usenix.org/conference/fast26/presentation/qiu),
+  pages 425–441. `virtio-ndp` with uBPF offload, guest-host address-translation
+  helpers, bounded access scope, and fairness; shows how virtio device designs
+  grow address-translation and policy helpers.
+- **Quietus** — [arXiv:2612.04862](https://arxiv.org/abs/2612.04862); drives the
+  timeout/reset/reclamation test matrix.
 
-**Gate to promote.** Promote only after poll-first block I/O and the IRQ
-ownership seam are both implemented; keep interrupts disabled in the initial
-virtio-blk milestone.
+**Gate to promote.** Promote a subset (multi-inflight + flush) as soon as a
+filesystem/block consumer exists; keep indirect/scatter-gather behind a feature
+negotiation test and do not add host-side virtualization features to Katana's
+guest driver.
 
-### 6. Reusable VirtIO PCI transport
+### 5. PAT/write-combining framebuffer, VA allocator, and minimal console
 
-**Idea.** Factor the common PCI capability discovery, status/feature
-negotiation, virtqueue ring management, and completion polling out of
-virtio-blk so another virtio device (for example `virtio-rng`) can reuse it.
+**Idea.** The framebuffer currently maps uncacheable at a fixed VA. Limine's
+boot tables mapped framebuffer pages write-combining (`PAT[5]`), and cache
+policy is not a micro-optimization: a 2026 study of CPU-GPU memory sharing
+over unified memory reports that UC memory forces each write to bypass the
+cache and can increase write time by up to 300x compared with cached/coherent
+paths. Add a `cpWriteCombining` page-table policy, verify PAT availability and
+layout, and replace fixed VAs with a small allocator that can reserve windows
+for framebuffer, BARs, ECAM, and DMA mappings. With that, a bounded bitmap-font
+text console becomes practical and testable (QEMU screendump + readback).
 
-**Why Katana.** Avoid building a one-off block driver that duplicates transport
-logic when a second device arrives, but do not invent the abstraction before
-virtio-blk has exercised it. A second device is also a cheap way to test
-transport reuse and queue isolation.
+**Why Katana.** The milestone deliberately chose UC to keep correctness simple
+and isolate device mapping from the bootloader's cache policy. The next gain is
+engineering clean: write-combining makes scanout output usable for a console,
+and a VA allocator removes the hidden collision risk between fixed constants
+(`0x5000000000`, `0x5100000000`, `0x5200000000`, test VAs) as more devices
+arrive. This target has lower research novelty than the others, but high
+practical suitability and a clear acceptance criterion.
 
 **Concrete probes.**
 
-- Extract transport operations behind static dispatch/structs with no heap
-  allocation; keep device-specific config (sector size, capacity, request
-  encoding) in the driver layer.
-- Add at most one second consumer when needed and test that two devices can
-  coexist with separate queues and DMA leases.
+- Add `CachePolicy.cpWriteCombining`; set the PTE PAT bit (bit 7 for 4 KiB
+  pages) after checking CPU PAT support and the PAT MSR layout; keep existing
+  paging self-tests inspecting flags and add an explicit WC mapping test.
+- Verify on QEMU that the framebuffer PTE decodes to WC and that pixel
+  readback/screendump checks still pass; document what was not verified on
+  real display hardware.
+- Add a small static VA-window allocator (bump/free-list with alignment and
+  bounds) and move `FramebufferVa`, `EcamVa`, `VirtioBarVaBase`, and test VAs
+  behind it; test overlap rejection and rollback on failed multi-page maps.
+- Add an 8x8/8x16 font glyph renderer with clip/bounds checks, a serial
+  fallback when no framebuffer response exists, and a `just test-fb` screendump
+  or pixel-hash verification. Keep normal-boot policy explicit.
 
 **Reading.**
 
-- **VIRTIO Specification 1.2** — transport vs device layers and device-specific
-  configuration spaces.
-- **Linux `virtio_ring`/`virtio_pci_modern` sources** — a large-scale reference
-  for split-ring helpers and the costs of a generic abstraction.
+- **Limine Boot Protocol** — x86-64 caching section: WB HHDM, WC framebuffer,
+  PAT layout (`PAT0=WB`, `PAT5=WC`).
+- **Intel SDM Volume 3** — PAT/MSR and page-table PAT bit rules; MTRR
+  interaction caveats.
+- **Characterizing CPU-GPU Memory Sharing over Unified Memory Architecture** —
+  [arXiv:2610.13125](https://arxiv.org/abs/2610.13125) (Oct 2026). Reports UC
+  write-path penalties up to 300x and portability issues across UMA platforms;
+  use as motivation and as a warning that cache policy is device-specific.
+- **Limine Framebuffer / Flanterm FB Init Params** — cursor/font/canvas shape
+  if we later emulate terminal appearance.
 
-**Gate to promote.** Promote with the first concrete second VirtIO device;
-otherwise keep the block-only code readable and small.
+**Gate to promote.** Promote when a graphical console or text shell on the
+framebuffer is actually desired; otherwise keep the framebuffer self-test and
+defer the font/terminal UI.
 
-## Explicitly deferred
+## Mid-term targets
 
-- PAT/write-combining framebuffer policy and a bitmap font/console or shell UI.
-- Legacy VirtIO (I/O-port BAR) transport, PCI bridges/window allocation beyond
-  scanning ECAM buses, and I/O-port configuration access.
-- MSI/MSI-X, I/O APIC routing, interrupt coalescing, and deferred-work queue
-  design (target 5 above).
-- Virtio-net, virtio-rng, multiqueue, indirect descriptors, and scatter-gather.
-- IOMMU setup/ownership, DMA address translation, and capability enforcement.
-- Filesystem/partition parsing on top of the block device; this milestone stops
-  at raw sector read/write and persistence proof.
+### 6. IOMMU-backed DMA remapping and DMA frame pools
+
+**Idea.** With an IOMMU (Intel VT-d or AMD-Vi on Katana's x86-64 target), the
+device receives I/O virtual addresses that map only the frames the driver
+leased, with read/write permissions, instead of raw physical addresses.
+Asterinas demonstrates the shape in its OSTD framework: `DmaStream` and
+`DmaCoherent` mappings can be created only over untyped memory, and a DMA mapping
+pool reduces IOTLB churn. Lodger attacks the opposite overhead in Shared Virtual
+Addressing by giving the host a record of pages the device actually uses; IOMMU
+interference work shows translation contention is measurable, and RISC-V SVA
+evaluation quantifies IOTLB cost on embedded SoCs.
+
+**Why Katana.** Our lease table is explicitly software discipline because
+Limine base revision 6 leaves VT-d/AMD-Vi disabled unless the Keep IOMMU
+request is used. An IOMMU turns the lease model into a hardware-enforced
+boundary and exercises the roadmap's seL4-inspired "physical memory tokens"
+direction. It also raises real performance questions (map/unmap per request vs
+persistent DMA pools, IOTLB invalidation, interference) that are worth learning
+on QEMU before claiming capability isolation.
+
+**Concrete probes.**
+
+- Request the Limine x86-64 Keep IOMMU feature only when the milestone
+  explicitly enables IOMMU setup; discover DMAR/IVRS ACPI tables and validate
+  their bounds/checksums the same way as MCFG.
+- Add an `IommuDomain` with map/unmap of leased frames (read/write direction),
+  invalidation on unmap/remap, and a bounded IOVA allocator; reuse target 1's
+  authority/epoch rules so a device can never retain a stale translation after
+  reset.
+- Give virtio-blk `dmaIova` addresses in its virtqueue descriptors while CPU
+  accesses still use HHDM; add a negative test that submits a descriptor
+  pointing at an unmapped/unauthorized frame and observes a device fault or
+  blocked DMA rather than memory corruption.
+- Compare per-request map/unmap with a pre-mapped pool (Asterinas-style) and
+  record map latency, IOTLB miss effects, and interference under a second
+  device; keep the results tied to QEMU/hardware specifics rather than claiming
+  universal numbers.
+- Do not claim revocation until teardown/invalidation ordering is tested across
+  pending descriptors and reset.
+
+**Reading.**
+
+- **Asterinas** — [arXiv:2506.03876](https://arxiv.org/abs/2506.03876), ATC
+  2025. OSTD DMA mapping types over untyped memory, IOMMU default-on
+  evaluation, and DMA region pooling.
+- **Lodger: Cutting the Memory Management Overhead of Shared Virtual
+  Addressing** — [arXiv:2612.14113](https://arxiv.org/abs/2612.14113) (Dec
+  2026). IOMMU accessed-bit/presence-bit record of device-used pages;
+  invalidations only for used pages; 14.5% (SW, Intel) / 13.4% (HW emulation,
+  GH200) improvement over Linux.
+- **Beyond the Bermuda Triangle of Contention: IOMMU Interference in Mixed
+  Criticality Systems** — [arXiv:2508.19670](https://arxiv.org/abs/2508.19670)
+  (Aug 2025). Shared IOTLB/caching interference on Arm SMMUv2; up to 1.79x
+  DMA delay for small transfers.
+- **Evaluating IOMMU-Based Shared Virtual Addressing for RISC-V Embedded
+  Heterogeneous SoCs** — [arXiv:2502.17398](https://arxiv.org/abs/2502.17398)
+  (Feb 2025). Up to three dependent IOTLB-miss accesses; 4.2–17.6% runtime
+  overhead without LLC, 0.4–0.7% with LLC.
+- **Intel VT-d / AMD-Vi architecture specifications** — actual register,
+  invalidation, and fault-reporting contracts for our x86-64 target.
+
+**Gate to promote.** Promote after target 1's epochs/teardown are stable and
+either a security/isolation goal or a second DMA device justifies the IOTLB
+and setup cost. Keep the Limine Keep-IOMMU request opt-in until the kernel can
+actually configure and validate the IOMMU.
+
+### 7. Reusable VirtIO transport and a second VirtIO device
+
+**Idea.** Factor common PCI capability discovery, status/feature negotiation,
+queue setup, notification, and completion handling out of `virtioblk.nim`, then
+add one small second consumer (for example `virtio-rng` first, then a minimal
+virtio-net/vsock path). Recent paravirtual I/O papers show the broader design
+space: cross-IP request coalescing moves the fan-out point to the
+SPDK/vhost-user backend to reduce per-device guest round trips; Vsock-net uses
+virtio-vsock as a proxy to remove the guest TCP/IP stack from the TCB;
+RosenBridge adds a virtio-ndp device with bounded uBPF offload and guest-host
+translation helpers.
+
+**Why Katana.** We deliberately kept the milestone block-only. Before adding a
+network stack or device multiplexing, test that the transport seam is real and
+that two devices with separate queues/DMA leases do not conflict. The recent
+papers give a "what not to copy yet" list: host-side coalescing/offload and
+virtualization-boundary features are only meaningful once Katana has a guest or
+hypervisor model; the reusable guest-side transport is the right immediate
+step.
+
+**Concrete probes.**
+
+- Define a small `VirtioPciTransport` queued by `virtio.virtq` (queue setup,
+  add descriptor chain, notify, poll/consume used) with static dispatch and no
+  heap; keep `virtioblk` as the first user.
+- Add `virtio-rng` as a second consumer: feature negotiation, one request
+  buffer/used entry, entropy into a bounded test buffer; verify independent
+  BAR mappings, vector/queue ownership, and lease accounting.
+- Only when networking is in scope: design TX/RX queues and a minimal device
+  contract; decide explicitly whether a guest network stack belongs in the TCB
+  (Vsock-net's lesson) and whether zero-copy/scatter-gather is worth the queue
+  complexity.
+- Keep notification mode per queue (target 3) and IRQ ownership per queue
+  (target 2); ensure a device reset releases only that device's frames/vectors.
+
+**Reading.**
+
+- **Cross-IP Request Coalescing: Relocating the Fan-out Point in Virtualized
+  I/O** — [arXiv:2607.02969](https://arxiv.org/abs/2607.02969) (Jul 2026,
+  IEEE CAL submission). Compound multi-device guest request dispatched at the
+  SPDK/vhost-user backend; up to 1.78x lower latency than per-device baseline.
+- **Vsock-net: Safe and Fast Paravirtualized Network I/O for Confidential
+  VMs** — [arXiv:2612.02371](https://arxiv.org/abs/2612.02371) (Dec 2026).
+  Virtio-vsock proxying to remove the guest TCP/IP stack from the TCB;
+  optimized virtio-vsock data path.
+- **RosenBridge** — FAST '26, [USENIX page](https://www.usenix.org/conference/fast26/presentation/qiu).
+  `virtio-ndp`, uBPF offload, address-translation helpers, access-scope
+  limits, and multi-path throttling.
+- **VirtIO 1.2 Specification** — transport vs device layers, feature bits, and
+  device-specific config spaces.
+
+**Gate to promote.** Promote the transport extraction when the second consumer
+is concrete; keep net/vsock/offload in the watch list until Katana has user
+mode/network use cases.
+
+### 8. Interrupt/vector isolation, budgets, and scheduler-visible latency contracts
+
+**Idea.** After one device IRQ works, treat interrupt delivery as a budgeted
+resource: per-vector entry/exit timestamps, max ISR duration, deferred-work
+queue bounds, mask/unmask ownership, and observable interference with the
+one-shot scheduler. The interrupt-isolation paper centralizes and minimizes
+timer/IPI interference on Linux to achieve sub-0.5 us response; our earlier
+hardware-interrupt research note already calls for per-vector telemetry, storm
+accounting, and deferred work.
+
+**Why Katana.** Katana now has a clean preemption timer and IPC blocking
+machinery, but no device ISR exists. The first device IRQ is the moment to
+define an interrupt contract that the scheduler can reason about: a long ISR
+must not turn a 2 ms quantum into an unbounded pause, and a device completion
+must not corrupt the one-shot timer re-arm invariant.
+
+**Concrete probes.**
+
+- Add a per-vector descriptor with `owner`, `ack`, `mask/unmask`,
+  `budgetNs`, `count`, `maxIsrTsc`, `unhandledCount`, and `masked`.
+- Instrument ISR entry/exit and compare preemption timer deadline misses with
+  and without a synthetic storm from a second timer/self-IPI vector.
+- Move completion processing beyond "record used index" into a bounded deferred
+  queue drained by a task; define whether deferred work can run with interrupts
+  masked and which locks/allocations are forbidden.
+- Add a test that verifies masking a device vector during reset prevents a
+  stale interrupt from reaching a freed/reused vector; feed scheduler latency
+  counters into self-test assertions.
+
+**Reading.**
+
+- **Towards Deterministic Sub-0.5 us Response on Linux through Interrupt
+  Isolation** — [arXiv:2509.03855](https://arxiv.org/abs/2509.03855) (2025).
+- **DPAS** — FAST '26, [USENIX page](https://www.usenix.org/conference/fast26/presentation/seo).
+- **SoK: Understanding the Attack Surface in Device Driver Isolation
+  Frameworks** — [arXiv:2412.16754](https://arxiv.org/abs/2412.16754) (Dec
+  2024). Compartment Interface Vulnerabilities (CIVs) remain prevalent even in
+  driver-isolation systems; CFI reduces but does not eliminate them.
+- Existing Katana [`hardware-interrupts-time.md`](hardware-interrupts-time.md)
+  targets 3–4 (IRQ ownership and telemetry/storm defense).
+
+**Gate to promote.** Promote alongside target 2 once one real device IRQ exists;
+do not build an I/O-APIC/priority framework until a second interrupt source or
+measured latency problem requires it.
+
+### 9. Capability-shaped device authority (IRQ, MMIO, DMA tokens)
+
+**Idea.** Give each device driver explicit authority tokens for its MMIO
+window, IRQ vector, and DMA leases, mediated by a small kernel object layer.
+This is the Theseus/seL4 direction in the roadmap and is motivated by recent
+systems: Asterinas isolates drivers behind `DmaStream`/`DmaCoherent` and a
+framekernel boundary; "Trust Nothing" builds an FPGA capability architecture
+where scheduler, allocator, DMA drivers, and peripherals are all untrusted and
+a Zephyr-derived soft RTOS has no run-time software TCB. The driver-isolation
+SoK warns that compartment interfaces themselves have an attack surface (CIVs),
+so token boundaries need explicit invariants, not just an API rename.
+
+**Why Katana.** Our current kernel has explicit typed `PhysAddr`/`VirtAddr`
+helpers, fixed DMA leases, and a kernel-owned page table, but no enforcement
+object: any kernel code can call `mapMmioRange` or `freeFrame` and any
+registered handler can claim a vector. Small kernel objects with checked
+ownership are a natural bridge to the roadmap's capability-inspired direction
+and make later user-mode drivers meaningful.
+
+**Concrete probes.**
+
+- Define static bounded tables for `IrqCap`, `MmioCap`, and `DmaCap` with
+  alloc/transfer/revoke operations and invariant checks; start with one owner
+  per object and explicit handoff only at driver init.
+- Make `framebuffer`, `pci`, `virtio`, and `virtioblk` go through these
+  objects; reject double-map, use-after-revoke at open/closed boundaries, and
+  DMA submission using a frame not leased to that device.
+- Add a model test that shuffles token ownership across simulated devices and
+  checks no unauthorized access path exists; keep revocation rules aligned with
+  target 1's authority-set finality.
+- Treat capabilities as kernel-internal static authority first; only consider
+  user-mode delegation after target 10 prerequisites exist.
+
+**Reading.**
+
+- **Asterinas** — [arXiv:2506.03876](https://arxiv.org/abs/2506.03876) (ATC
+  2025). OSTD frame-kernel design, typed memory/DMA capabilities, minimal TCB.
+- **Trust Nothing: RTOS Security without Run-Time Software TCB (Extended
+  Version)** — [arXiv:2603.08400](https://arxiv.org/abs/2603.08400) (Mar 2026).
+  FPGA capability architecture around legacy peripherals; untrusted scheduler,
+  allocator, DMA drivers, and peripherals.
+- **SoK: Understanding the Attack Surface in Device Driver Isolation
+  Frameworks** — [arXiv:2412.16754](https://arxiv.org/abs/2412.16754) (Dec
+  2024). CIV taxonomy and prevalence across driver-isolation frameworks.
+- **Combining Type Checking and Formal Verification for Lightweight OS
+  Correctness** — [arXiv:2501.00248](https://arxiv.org/abs/2501.00248) (Dec
+  2024). Theseus experience applying type checks + hybrid verification to the
+  memory subsystem and a 10 Gb Ethernet driver.
+
+**Gate to promote.** Promote when there is a second driver or an actual
+isolation boundary to protect; otherwise this becomes API ritual without an
+enforcement test.
+
+## Far-future targets
+
+### 10. Sub-page MMIO capabilities, protected user-space drivers, and kernel-bypass sharing
+
+**Idea.** Standard page-granular MMUs cannot expose only a device's data-plane
+registers without also exposing privileged control registers on the same page.
+CAPIO uses CHERI capabilities to create sub-page "slices" of MMIO on ARM
+Morello, enabling safe kernel-bypass access to a commodity NIC with byte-level
+control. Safe Sharing of Fast Kernel-Bypass I/O tackles mutually distrusting
+applications sharing a kernel-bypass service through protected user-level
+libraries, bounded execution for process reclamation, and defense against a
+buffer-unmapping attack. Lauberhorn takes a different hardware direction: a
+cache-coherent smartNIC integrated with the OS scheduler, reducing RPC dispatch
+to a few instructions while retaining scheduling flexibility. These are the
+"what does a future user-mode driver model need" papers.
+
+**Why Katana.** This is the long-term destination of the capability direction,
+but Katana has no ring 3, address spaces, process model, or capability hardware
+yet. Reading now guides small design choices: keep MMIO windows explicit and
+bounded, keep DMA authority separate from raw pages, and avoid baking
+whole-page assumptions into the IRQ/MMIO APIs. It is not an implementation
+target yet.
+
+**Concrete probes (only after prerequisites).**
+
+- If user mode arrives, start with a driver *process* mapped only its BAR page
+  and an IOMMU domain, then measure the trust gap that CAPIO addresses with
+  sub-page capabilities.
+- Keep a protected-library/protected-server shape in mind for shared device
+  services: bounded request time, no unbounded waits inside trusted library
+  code, and explicit shared-buffer ownership.
+- Do not add CHERI/CXL/smartNIC dependencies to the kernel before the base
+  x86-64 user-mode + IOMMU path exists.
+
+**Reading.**
+
+- **CAPIO: Safe Kernel-Bypass of Commodity Devices using Capabilities** —
+  [arXiv:2512.16957](https://arxiv.org/abs/2512.16957) (Dec 2025). CHERI/ARM
+  Morello sub-page MMIO capability slices; safe-access commodity NIC driver.
+- **Safe Sharing of Fast Kernel-Bypass I/O Among Nontrusting Applications** —
+  [arXiv:2509.02899](https://arxiv.org/abs/2509.02899) (Sep 2025). Protected
+  user-level libraries, bounded-time calls, buffer-unmapping defense, shared
+  NIC latency/throughput prototype.
+- **Lauberhorn: Bypassing kernel bypass for flexible, ultra-low-overhead RPC** —
+  [arXiv:2612.14617](https://arxiv.org/abs/2612.14617) (Dec 2026). Coherent
+  smartNIC + OS scheduler; CPU-FPGA prototype, low-latency RPC with core
+  reassignment.
+- **User Space Network Drivers** — [arXiv:1901.10664](https://arxiv.org/abs/1901.10664)
+  (2019). Classic baseline for user-space NIC drivers over virtio/hardware;
+  useful comparison point.
+
+**Gate to promote.** Promote only after ring 3 + address spaces + IOMMU exist;
+treat sub-page MMIO as a requirement for any kernel-bypass driver delegation.
+
+### 11. Verified driver-lifecycle core and isolation attack-surface analysis
+
+**Idea.** Formal verification is moving from toy drivers to realistic ones:
+Pancake compiles verified imperative driver code via CakeML/Viper and verifies
+a performant Ethernet NIC driver; Theseus combines Rust type checking with
+targeted formal verification for its 10 Gb Ethernet driver; Quietus formalizes
+DMA authority-set finality in Lean and verifies a checker against real driver
+lifecycles. The driver-isolation SoK systematizes why isolation interfaces
+leak attack surface. For Katana, the realistic first step is a tiny executable
+state model of DMA/queue/reset ownership that can be model-checked or refined
+toward Lean proof, not whole-kernel verification.
+
+**Why Katana.** Our freestanding Nim code has no formal verification tooling,
+but the implicit invariants are now explicit enough to model: lease states,
+descriptor generation, used-ring retirement, reset ordering, and IRQ
+mask/unmask lifetimes. Quietus's failure mode is exactly the one our small
+driver can plausibly introduce when it grows queued requests; a model test now
+and a proof later is a better ROI than formalizing page tables first.
+
+**Concrete probes.**
+
+- Extract the pure DMA/queue/reset state machine from `virtioblk.nim` /
+  `memory.nim` into a small, deterministic model with event traces
+  (submit/complete/timeout/reset/shutdown/free) and exhaustive bounded tests;
+  include adversarial schedules (completion after reset request, stale used
+  entry, vector reuse).
+- Encode the same states/transitions as invariants in a Lean or TLA-style
+  document; use it to check target 1's implementation, not to replace tests.
+- Add property tests for PCI capability parsing bounds (malformed cap chains,
+  BAR overflow, BAR overlap with usable RAM) using synthetic config space.
+- When a second driver exists, audit its compartment/API surface against the
+  CIV classes from the SoK (unchecked pointers, length mismatches, lifetime
+  confusion, leaked authority).
+
+**Reading.**
+
+- **Quietus** — [arXiv:2612.04862](https://arxiv.org/abs/2612.04862) (Dec 2026).
+  Lean formalization + verified checker for DMA reclamation finality.
+- **Verifying Device Drivers with Pancake** —
+  [arXiv:2501.08249](https://arxiv.org/abs/2501.08249) (v2 May 2025). Verified
+  compiler/translator pipeline and a performant NIC driver.
+- **Combining Type Checking and Formal Verification for Lightweight OS
+  Correctness** — [arXiv:2501.00248](https://arxiv.org/abs/2501.00248) (Dec
+  2024). Theseus memory + 10 Gb Ethernet driver experience.
+- **SoK: Understanding the Attack Surface in Device Driver Isolation
+  Frameworks** — [arXiv:2412.16754](https://arxiv.org/abs/2412.16754) (Dec 2024).
+- **Asterinas** — [arXiv:2506.03876](https://arxiv.org/abs/2506.03876) (ATC
+  2025). Framekernel/TCB minimization as an alternative to whole-driver proof.
+
+**Gate to promote.** Promote after target 1 for the model state machine; widen
+to proof/verified driver only if Katana adopts a verification-friendly core or
+an isolation boundary with a concrete threat model.
+
+### 12. Coherent interconnect and programmed-I/O device model
+
+**Idea.** Conventional OS device design assumes DMA + descriptor rings +
+interrupts. Rethinking Programmed I/O for Fast Devices, Cheap Cores, and
+Coherent Interconnects challenges that on CXL 3.0/coherent fabrics: CPU
+load/store transfers with an open cache-coherence protocol can beat DMA for
+fine-grained accelerator invocation and RPC-like workloads, and be competitive
+in throughput. A future Katana device interface should not assume every
+interaction is a DMA ring.
+
+**Why Katana.** Katana targets x86-64 QEMU and early virtio devices, so CXL
+and coherent accelerators are not present. Still, the paper is a useful design
+lens: keep MMIO/PIO paths direct and bounded, measure request granularity, and
+separate "device memory" from "DMA buffer" concepts so a future coherent
+mapping can reuse the ownership model without pretending it is a ring buffer.
+
+**Concrete probes.**
+
+- Keep `mapMmioRange`/MMIO access primitives capable of small, ordered
+  load/store transactions independent of DMA ring code; add a synthetic
+  programmed-I/O self-test (e.g. a device register window with a software
+  model) before CXL hardware exists.
+- When evaluating any future accelerator/device, compare descriptor-ring DMA
+  against direct MMIO/PIO for small request sizes; record latency and cache
+  policy assumptions.
+- Do not build CXL support yet.
+
+**Reading.**
+
+- **Rethinking Programmed I/O for Fast Devices, Cheap Cores, and Coherent
+  Interconnects** — [arXiv:2409.08141](https://arxiv.org/abs/2409.08141) (v3
+  Apr 2025). Cache-coherence protocol exposing transitions to a smart device;
+  three accelerator/dataflow/NIC use cases.
+
+**Gate to promote.** Promote only with CXL/coherent-interconnect hardware or an
+accelerator whose request granularity makes ring overhead the measured
+bottleneck.
+
+### 13. Accelerator/GPU shared virtual addressing and driver observability
+
+**Idea.** Accelerators make DMA ownership and address translation much more
+complex: SVA shares process page tables with a device (Lodger), UMA makes CPU
+and GPU share physical memory with subtle cache/coherence and mapping rules
+(2026 UMA study), and GPU driver stacks hide large submission/fence/DMA/
+interrupt costs (GHOST Driver). These are far-future targets for Katana because
+they need user mode, address spaces, and a GPU/accelerator device, but they
+inform how not to overfit today's DMA/MMIO APIs.
+
+**Why Katana.** The roadmap cites Theseus/seL4 inspiration and later userspace
+goals, not accelerators. Following this work keeps the long-term capability
+model honest: "physical frame lease" is not sufficient once devices use shared
+virtual addresses and page aging; revocation/invalidation and device-used page
+tracking become part of the contract.
+
+**Concrete probes (future).**
+
+- Keep IOVA generation behind an interface so SVA can later plug in a process
+  page table; keep invalidation explicit rather than hidden in unmap.
+- Add a per-device submission/fence/completion trace ring (bounded, allocation-
+  free) before bringing up any accelerator so invisible wait time is measurable.
+- Watch UMA/cache-policy findings when choosing framebuffer/accelerator
+  mappings; do not assume CPU and device share all cache attributes.
+
+**Reading.**
+
+- **Lodger** — [arXiv:2612.14113](https://arxiv.org/abs/2612.14113) (Dec 2026).
+- **Characterizing CPU-GPU Memory Sharing over Unified Memory Architecture** —
+  [arXiv:2610.13125](https://arxiv.org/abs/2610.13125) (Oct 2026). Four
+  platforms; correctness/performance of cache policies and shared memory;
+  libumsh reduces data-plane time 16–75% across nine systems.
+- **GHOST Driver** — [arXiv:2611.03649](https://arxiv.org/abs/2611.03649) (Jul
+  2026). Kernel-side GPU driver submission breakdown with eBPF.
+- **SwarmIO: Towards 100 Million IOPS SSD Emulation for Next-generation
+  GPU-centric Storage Systems** — [arXiv:2604.06668](https://arxiv.org/abs/2604.06668)
+  (Apr 2026). Emulation/performance context for GPU-initiated I/O, not a core
+  Katana target.
+
+**Gate to promote.** Promote only when Katana has user-mode address spaces and
+an accelerator device; use the reading list now as a constraint on DMA/IOMMU
+API design.
+
+### 14. Paravirtual I/O extensions and guest/host offload (if Katana hosts guests)
+
+**Idea.** If Katana ever acts as a hypervisor or runs behind a
+VMM/hypervisor boundary, recent paravirtual device work is relevant:
+RosenBridge's `virtio-ndp` offloads near-data-processing operations to the host
+userspace with bounded uBPF programs and translation helpers; EXO extends
+virtio-blk for KVM/QEMU storage I/O; cross-IP coalescing batches multi-device
+guest requests at an SPDK backend; Vsock-net moves the guest network stack out
+of the CVM TCB. Today these are host/VMM-side features, not guest-driver
+requirements.
+
+**Why Katana.** Katana is currently a guest under Limine, not a hypervisor, and
+has no virtualization subsystem. Keeping these papers in the watch list is
+useful: they show how virtio feature bits, notification suppression, address
+translation, and fairness policies evolve once a guest/host boundary exists. It
+also warns against importing host-side complexity (eBPF in the hypervisor
+userspace, compound requests) into a minimal guest driver.
+
+**Concrete probes (only if hosting guests).**
+
+- Define the guest/host boundary and memory translation helpers before adding
+  any offload feature; bound what a guest can ask the host to execute.
+- Keep virtio queue policy/notification seams separate from device-specific
+  offload; test fairness/backpressure across multiple guests.
+- Treat guest TCB reduction as a first-class design axis when choosing guest
+  network/storage devices (Vsock-net lesson).
+
+**Reading.**
+
+- **RosenBridge** — FAST '26, [USENIX page](https://www.usenix.org/conference/fast26/presentation/qiu).
+- **A Tale of Two Paths: Optimizing Paravirtualized Storage I/O with eBPF** —
+  ACM [DOI:10.1145/3760404](https://doi.org/10.1145/3760404) (2026).
+- **Cross-IP Request Coalescing** — [arXiv:2607.02969](https://arxiv.org/abs/2607.02969)
+  (Jul 2026).
+- **Vsock-net** — [arXiv:2612.02371](https://arxiv.org/abs/2612.02371) (Dec
+  2026).
+
+**Gate to promote.** Promote only if Katana adds a VMM/hypervisor or guest
+model; otherwise record as context for virtio feature/queue decisions.
+
+## Watch list / explicitly deferred
+
+- Legacy VirtIO I/O-port transport, PCI bridges/window assignment beyond MCFG
+  bus scanning, and I/O-port configuration access.
+- Full virtio-net TCP/IP stack in the kernel (keep network stack out of TCB
+  until a user-mode/process model exists).
+- CHERI/Morello, CXL, smartNIC, and GPU hardware support (no matching hardware
+  in the QEMU environment).
+- Filesystem/partition parsing and device-mapper abstractions on top of
+  virtio-blk; keep the block-device milestone at raw sectors plus flush/reset.
+- Linux-scale cgroup/load-balancing/notification frameworks; take only small
+  invariant/property ideas that fit Katana's static, no-heap kernel.
+- Full formal proof of drivers before the DMA/queue/reset state machine has
+  stabilized; model testing and checked invariants come first.
