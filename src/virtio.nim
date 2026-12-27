@@ -1,16 +1,15 @@
 ## Modern VirtIO 1.x PCI device transport discovery and BAR mapping.
 ##
 ## Requires the four modern vendor capabilities (common, notify, ISR, device)
-## and maps their memory BARs uncacheable at fixed kernel VAs. Legacy I/O-port
-## transport is intentionally unsupported.
+## and maps their memory BARs uncacheable in allocated kernel VA windows.
+## Legacy I/O-port transport is intentionally unsupported.
 
 import ./pci
 import ./address
 import ./paging
+import ./va
 
 const
-  VirtioBarVaBase* = 0x0000005200000000'u64
-  VirtioBarVaStride* = 0x0000000001000000'u64
   VirtioPciCapIdVendor* = 0x09'u8
   VirtioPciCapCommonCfg* = 1'u8
   VirtioPciCapNotifyCfg* = 2'u8
@@ -62,6 +61,7 @@ type
     barMapped*: array[6, bool]
     barMapSize*: array[6, uint64]
     barSize*: array[6, uint64]
+    barWindow*: array[6, VaWindow]
     originalCommand*: uint16
     commonVa*: uint64
     notifyVa*: uint64
@@ -96,9 +96,11 @@ proc closeOpenBars(t: var VirtioTransport) =
   for bar in 0 ..< 6:
     if t.barMapped[bar]:
       unmapRange(t.barVa[bar], t.barMapSize[bar])
+      discard vaRelease(t.barWindow[bar])
       t.barMapped[bar] = false
       t.barMapSize[bar] = 0'u64
       t.barVa[bar] = 0'u64
+      t.barWindow[bar] = VaWindow()
 
 proc virtioTransportClose*(t: var VirtioTransport) =
   if not t.opened:
@@ -173,14 +175,19 @@ proc virtioTransportOpen*(dev: PciDevice,
       closeOpenBars(outTransport)
       return vtBadBar
     let mapSize = alignUpPage(b.size)
-    let va = VirtioBarVaBase + uint64(bar) * VirtioBarVaStride
-    if mapMmioRange(va, b.address, mapSize) != pgOk:
+    var window: VaWindow
+    if vaAlloc(mapSize, PageSize, window) != vaOk:
+      closeOpenBars(outTransport)
+      return vtBarMapFailed
+    if mapMmioRange(window.base, b.address, mapSize) != pgOk:
+      discard vaRelease(window)
       closeOpenBars(outTransport)
       return vtBarMapFailed
     outTransport.barMapped[bar] = true
-    outTransport.barVa[bar] = va
+    outTransport.barVa[bar] = window.base
     outTransport.barMapSize[bar] = mapSize
     outTransport.barSize[bar] = b.size
+    outTransport.barWindow[bar] = window
 
   outTransport.commonVa = outTransport.barVa[int(caps[0].bar)] +
     uint64(caps[0].capOffset)

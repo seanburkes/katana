@@ -12,22 +12,33 @@ specifications.
 ## Current Katana baseline
 
 The completed hardware-subsystems, DMA-authority, IRQ/MSI-X, notification
-policy, and multi-entry virtqueue milestones
+policy, multi-entry virtqueue, and PAT/VA/console milestones
 (`docs/tutorial/08-hardware-subsystems-and-virtio.md`,
 `docs/tutorial/09-dma-lease-epochs.md`,
 `docs/tutorial/10-irq-ownership-and-msix.md`,
-`docs/tutorial/11-notification-policy-and-observability.md`, and
-`docs/tutorial/12-multi-entry-virtqueue-and-recovery.md`) give us the device
-path:
+`docs/tutorial/11-notification-policy-and-observability.md`,
+`docs/tutorial/12-multi-entry-virtqueue-and-recovery.md`, and
+`docs/tutorial/13-pat-va-console.md`) give us the device path:
 
-- **Framebuffer (`src/framebuffer.nim`).** The Limine framebuffer response is
-  validated as untrusted HHDM data; mode, pitch, masks, and a type-7 memory-map
-  cross-check are validated. The scanout is mapped explicitly through
-  `mapMmioRange()` at a fixed VA (`0x5000000000`) with `cpUncacheable`
-  (`PWT`/`PCD`). Bounded `putPixel`/`readPixel`/`fillRect` helpers handle
-  32bpp RGB masks. Reported QEMU mode: 1280x800, pitch 5120, 32bpp, physical
-  base `0x80000000`. There is no PAT/write-combining policy, no kernel VA
-  allocator, and no font/console.
+- **Framebuffer and console (`src/framebuffer.nim`, `src/console.nim`,
+  `src/font8x16.nim`).** The Limine framebuffer response is validated as
+  untrusted HHDM data; mode, pitch, masks, and a type-7 memory-map cross-check
+  are validated. The scanout is mapped explicitly through an allocated VA
+  window with `cpWriteCombining` (PAT5; PTE flags `0x0088` = PAT+PWT) after
+  checking CPUID PAT support and the observed Limine `IA32_PAT` layout
+  (`0x0000010500070406`: WB/WT/UC-/UC/WP/WC/UC/UC). Bounded
+  `putPixel`/`readPixel`/`fillRect` helpers handle 32bpp RGB masks. Reported QEMU
+  mode: 1280x800, pitch 5120, 32bpp, physical base `0x80000000`, framebuffer VA
+  `0x0000004000001000` after the APIC's page at `0x0000004000000000`. A bounded
+  8x16 ASCII bitmap console renders with clipping, newline/carriage-return/tab,
+  and one text-row scrolling, with serial fallback when no framebuffer is
+  available; normal boot still does not initialize it. There is no keyboard
+  input, ANSI parsing, or rich font support.
+- **Kernel VA windows (`src/va.nim`).** A fixed-capacity (32-window) first-fit
+  allocator owns the 64 GiB arena at `0x0000004000000000` with page-granular
+  aligned reservations, explicit release, generation-tagged handles, and rollback
+  on failed maps. Framebuffer, PCIe ECAM, APIC, VirtIO BARs, MSI-X tables, and
+  paging test mappings all use it; no fixed per-device VA constants remain.
 - **ACPI MCFG and PCIe ECAM (`src/acpi.nim`, `src/pci.nim`).** The XSDT/RSDT
   walk now validates an optional MCFG table and exposes bus allocations.
   `pciInit()` maps the segment-0 allocation at fixed VA `0x5100000000`
@@ -101,7 +112,8 @@ path:
   repeated shutdown paths prove no leaks. There is no IOMMU, no
   permission/direction tag, and no deferral of frees outside the driver's own
   reset path.
-- **Platform.** Single-CPU x86-64, QEMU `q35`/OVMF, preemptive tasks and SPSC
+- **Platform.** Single-CPU x86-64, QEMU `q35`/OVMF, static kernel VA arena,
+  preemptive tasks and SPSC
   message queues, one-shot APIC timer, xAPIC with MSI-X on one virtio-blk queue
   vector, no I/O APIC/MSI, no user mode, no address spaces, no SMP, and no
   capability enforcement. Normal boot remains silent on COM1 (`BOOT OK` once)
@@ -149,7 +161,7 @@ Suitability legend:
 | Near | 2 | IRQ ownership objects, one MSI-X virtio-blk vector, bounded top-half/deferred completion | High | Replace bare vector registration with IRQ descriptors/allocator; enable one queue vector after device reset rules are pinned |
 | Near | 3 | Poll/interrupt/hybrid notification policy with completion/wait observability | High | Add a per-queue mode + latency/first-completion counters and counters around `virtioBlk` polling; read DPAS and Linux I/O-stack analysis |
 | Near | 4 | Multi-entry virtqueue, in-flight requests, flush, indirect/scatter-gather, timeout/reset recovery | High (subset Medium) | Queue depth > 1, descriptor chains, `VIRTIO_BLK_T_FLUSH`, bounded timeout and reset/reinit with host verification |
-| Near | 5 | PAT/write-combining framebuffer, kernel VA allocator, minimal text console | High | Add `cpWriteCombining` verified against PAT layout; replace fixed VAs; keep console testable via screendump/readback |
+| Near | 5 | ~~PAT/write-combining framebuffer, kernel VA allocator, minimal text console~~ (done in milestone 13) | Done | `cpWriteCombining` verified against PAT layout; fixed VAs replaced by `src/va.nim`; console covered by `just test-console` |
 | Mid | 6 | IOMMU-backed DMA remapping (VT-d/AMD-Vi) + IOVA map/unmap + DMA frame pools | Medium–High | First map only leased frames for virtio-blk; fault-injection test with an unmapped DMA address; measure IOTLB cost |
 | Mid | 7 | Reusable VirtIO transport + second device (`virtio-rng` then `virtio-net`/`vsock`) | Medium | Extract queue/feature/notification seams; one extra device with separate queues; no shared-queue host frameworks yet |
 | Mid | 8 | Interrupt/vector isolation, budgets, and scheduler-visible latency contracts | Medium | Per-vector budget/mask ownership and ISR latency telemetry; one device IRQ integrated with one-shot scheduler and deferred work |
@@ -441,9 +453,11 @@ practical suitability and a clear acceptance criterion.
 - **Limine Framebuffer / Flanterm FB Init Params** — cursor/font/canvas shape
   if we later emulate terminal appearance.
 
-**Gate to promote.** Promote when a graphical console or text shell on the
-framebuffer is actually desired; otherwise keep the framebuffer self-test and
-defer the font/terminal UI.
+**Status (milestone 13).** Promoted and implemented as `src/va.nim`,
+`cpWriteCombining` with fail-closed PAT validation, `src/font8x16.nim` /
+`src/console.nim`, and `just test-console`. Remaining UI work (keyboard input,
+line editing, ANSI terminal behavior, and normal-boot console policy) stays out
+of scope until a shell consumer exists.
 
 ## Mid-term targets
 

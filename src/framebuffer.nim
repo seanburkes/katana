@@ -1,16 +1,17 @@
 ## Limine framebuffer discovery, MMIO mapping, and bounded 32bpp RGB surface.
 ##
 ## The framebuffer response and its structures are validated as untrusted
-## HHDM-mapped Limine data. The scanout is mapped explicitly through
-## mapMmioRange() (initially uncacheable); it is not mapped by pagingInit().
+## HHDM-mapped Limine data. The scanout is mapped explicitly through an
+## allocated VA window with a write-combining cache policy; it is not mapped by
+## pagingInit().
 
 import ./boot/limine
 import ./address
 import ./memory
 import ./paging
+import ./va
 
 const
-  FramebufferVa* = 0x0000005000000000'u64
   MaxDimension = 16384'u64
   BytesPerPixel = 4'u64
   RgbMemoryModel = 1'u8
@@ -31,6 +32,7 @@ type
     fbBadAddress,
     fbNotHhdm,
     fbNoMemmapEntry,
+    fbVaAllocFailed,
     fbMapFailed,
     fbNotInitialized
 
@@ -48,11 +50,11 @@ type
 
 proc mmioRead32(address: uint64): uint32
   {.importc: "katana_mmio_read32", cdecl.}
-proc mmioWrite32(address: uint64, value: uint32)
-  {.importc: "katana_mmio_write32", cdecl.}
+proc mfence() {.importc: "katana_mfence", cdecl.}
 
 var
   fbInfo: FramebufferInfo
+  fbWindow: VaWindow
   fbReady = false
 
 proc channelMask(shift, size: uint8): uint32 =
@@ -151,9 +153,15 @@ proc framebufferInit*(): FramebufferError =
   if not inFramebufferEntry:
     return fbNoMemmapEntry
 
-  let mapErr = mapMmioRange(FramebufferVa, phys, mappedBytes)
+  var window: VaWindow
+  if vaAlloc(mappedBytes, PageSize, window) != vaOk:
+    return fbVaAllocFailed
+  let mapErr = mapMmioRangePolicy(window.base, phys, mappedBytes,
+                                  cpWriteCombining)
   if mapErr != pgOk:
+    discard vaRelease(window)
     return fbMapFailed
+  fbWindow = window
 
   fbInfo = FramebufferInfo(
     width: fb.width,
@@ -164,7 +172,7 @@ proc framebufferInit*(): FramebufferError =
     greenShift: fb.greenMaskShift,
     blueShift: fb.blueMaskShift,
     physicalBase: phys,
-    baseVa: FramebufferVa,
+    baseVa: window.base,
     mappedBytes: mappedBytes
   )
   fbReady = true
@@ -193,7 +201,7 @@ proc putPixel*(x, y: uint64, rgb: uint32): bool =
     return false
   if x >= fbInfo.width or y >= fbInfo.height:
     return false
-  mmioWrite32(fbInfo.baseVa + pixelOffset(x, y), encodePixel(rgb))
+  cast[ptr uint32](fbInfo.baseVa + pixelOffset(x, y))[] = encodePixel(rgb)
   true
 
 proc readPixel*(x, y: uint64, outRaw: var uint32): bool =
@@ -202,6 +210,7 @@ proc readPixel*(x, y: uint64, outRaw: var uint32): bool =
     return false
   if x >= fbInfo.width or y >= fbInfo.height:
     return false
+  mfence()
   outRaw = mmioRead32(fbInfo.baseVa + pixelOffset(x, y))
   true
 
@@ -218,8 +227,41 @@ proc fillRect*(x, y, width, height: uint64, rgb: uint32): bool =
   var row = 0'u64
   while row < height:
     var col = 0'u64
+    let rowBase = fbInfo.baseVa + (y + row) * fbInfo.pitch
     while col < width:
-      mmioWrite32(fbInfo.baseVa + pixelOffset(x + col, y + row), pixel)
+      cast[ptr uint32](rowBase + (x + col) * BytesPerPixel)[] = pixel
       col = col + 1'u64
     row = row + 1'u64
+  true
+
+proc fillScreen*(rgb: uint32): bool =
+  if not fbReady:
+    return false
+  fillRect(0'u64, 0'u64, fbInfo.width, fbInfo.height, rgb)
+
+proc scrollUpPixels*(pixels: uint64, rgb: uint32): bool =
+  ## Move the framebuffer image up by `pixels` scanlines and fill the exposed
+  ## bottom rows with `rgb`. Used by the text console's bounded scroll path.
+  if not fbReady or pixels == 0'u64 or pixels >= fbInfo.height:
+    return false
+  let width = fbInfo.width
+  let height = fbInfo.height
+  var y = 0'u64
+  while y < height - pixels:
+    let dst = fbInfo.baseVa + y * fbInfo.pitch
+    let src = fbInfo.baseVa + (y + pixels) * fbInfo.pitch
+    var x = 0'u64
+    while x < width:
+      let value = cast[ptr uint32](src + x * BytesPerPixel)[]
+      cast[ptr uint32](dst + x * BytesPerPixel)[] = value
+      x = x + 1'u64
+    y = y + 1'u64
+  let blank = encodePixel(rgb)
+  while y < height:
+    let dst = fbInfo.baseVa + y * fbInfo.pitch
+    var x = 0'u64
+    while x < width:
+      cast[ptr uint32](dst + x * BytesPerPixel)[] = blank
+      x = x + 1'u64
+    y = y + 1'u64
   true

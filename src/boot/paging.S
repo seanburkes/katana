@@ -71,6 +71,21 @@ katana_invlpg:
     ret
 .size katana_invlpg, .-katana_invlpg
 
+/* uint32_t katana_cpuid_leaf1_edx(void)
+ * CPUID leaf 1 EDX (feature flags, including PAT bit 16).
+ * Preserve callee-saved rbx. */
+.global katana_cpuid_leaf1_edx
+.type katana_cpuid_leaf1_edx, @function
+katana_cpuid_leaf1_edx:
+    pushq %rbx
+    movl $1, %eax
+    xorl %ecx, %ecx
+    cpuid
+    movl %edx, %eax
+    popq %rbx
+    ret
+.size katana_cpuid_leaf1_edx, .-katana_cpuid_leaf1_edx
+
 /* Deliberate paging-fault triggers -------------------------------------- */
 
 /* uint64_t katana_test_read_u64(uint64_t address) ----- */

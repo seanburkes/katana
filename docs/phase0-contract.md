@@ -102,6 +102,16 @@ The flags are load-bearing:
 - **Image:** GPT with a FAT32 ESP, built with `parted -s` + mtools at a fixed partition
   offset, entirely in disposable image files (no host disk writes).
 - **Firmware:** 2 MiB OVMF pair, CODE read-only, disposable VARS copy, Secure Boot off.
+- **Cache policy and kernel VA:** `cpWriteCombining` maps the framebuffer through
+  PAT5 after validating CPUID PAT support and the Limine `IA32_PAT` layout
+  (`PAT0=WB, PAT1=WT, PAT2=UC-, PAT3=UC, PAT4=WP, PAT5=WC, PAT6=UC, PAT7=UC`).
+  Device registers default to `cpUncacheable` (PAT2). All dynamic kernel MMIO and
+  test windows come from a fixed-capacity first-fit allocator (`src/va.nim`) in the
+  64 GiB arena at `0x0000004000000000`; no fixed per-device VA constants remain.
+- **Console:** ASCII 8x16 bitmap font over the framebuffer with newline/carriage-
+  return/tab, bounded clipping, and row scrolling; serial fallback when the
+  framebuffer is unavailable. Console initialization is explicit and task-context
+  only; normal boot stays unchanged.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -139,6 +149,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-irq` | Build and boot the IRQ ownership/deferred-work self-test and the MSI-X virtio-blk completion self-test, asserting `KATANA: IRQ OK` once per variant, and verifying the interrupt-mode test disk and MSI-X entry diagnostics on the host. |
 | `just test-notify` | Build and boot the notification policy/counter model self-test and the live poll/interrupt/hybrid virtio-blk mode tests, asserting `KATANA: NOTIFY OK` once per variant and verifying the mode diagnostics and disposable test disk on the host. |
 | `just test-queue` | Build and boot the multi-entry virtqueue model self-test and live multi-inflight/multi-sector/flush/timeout-recovery virtio-blk tests, asserting `KATANA: QUEUE OK` once per variant and verifying the diagnostics and disposable test disk on the host. |
+| `just test-console` | Build and boot the VA-allocator/PAT/console model, live write-combining framebuffer console, and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

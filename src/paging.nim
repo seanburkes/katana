@@ -8,6 +8,7 @@
 import ./address
 import ./memory
 import ./serial
+import ./va
 
 const
   PageTableEntries = 512
@@ -20,13 +21,24 @@ const
   FlagPcd* = 1'u64 shl 4
   FlagAccessed* = 1'u64 shl 5
   FlagDirty* = 1'u64 shl 6
-  FlagHuge* = 1'u64 shl 7
+  FlagPat* = 1'u64 shl 7
+  FlagHuge* = 1'u64 shl 7 # PDE bit 7; 4 KiB PTE bit 7 is PAT.
   FlagGlobal* = 1'u64 shl 8
   FlagNx* = 1'u64 shl 63
 
   PhysAddrMask* = 0x000FFFFFFFFF000'u64
   LeafFlagMask = FlagPresent or FlagWritable or FlagUser or FlagPwt or
-    FlagPcd or FlagHuge or FlagNx
+    FlagPcd or FlagPat or FlagNx
+
+  MsrPat = 0x277'u32
+  CpuidPatBit = 1'u32 shl 16
+
+  PatUc = 0x00'u8
+  PatWc = 0x01'u8
+  PatWt = 0x04'u8
+  PatWp = 0x05'u8
+  PatWb = 0x06'u8
+  PatUcMinus = 0x07'u8
 
   Cr0Wp = 1'u64 shl 16
   Cr0Pg = 1'u64 shl 31
@@ -36,10 +48,6 @@ const
 
   MaxU64 = 0xFFFFFFFFFFFFFFFF'u64
 
-  TestMapVa* = 0x0000004000000000'u64
-  TestMmioVa* = 0x0000004000002000'u64
-  TestUnmappedVa* = 0x0000004000003000'u64
-  TestNxVa* = 0x0000004000004000'u64
   TestNonCanonicalVa* = 0x0000800000000000'u64
 
   KatanaPagingTest {.intdefine.} = -1
@@ -48,6 +56,7 @@ type
   CachePolicy* = enum
     cpWriteBack
     cpUncacheable
+    cpWriteCombining
 
   PagePerms* = object
     writable*: bool
@@ -74,6 +83,8 @@ type
     pgPagingDisabled,
     pgNoNxe,
     pgNoWriteProtect,
+    pgNoPat,
+    pgBadPat,
     pgCr3Switch
 
   PageTable = array[PageTableEntries, uint64]
@@ -107,6 +118,25 @@ proc testWriteU64(address: uint64)
   {.importc: "katana_test_write_u64", cdecl.}
 proc testCallAddr(address: uint64)
   {.importc: "katana_test_call_addr", cdecl.}
+proc cpuidLeaf1Edx(): uint32 {.importc: "katana_cpuid_leaf1_edx", cdecl.}
+proc readMsr(msr: uint32): uint64 {.importc: "katana_read_msr", cdecl.}
+
+proc patEntry*(patValue: uint64, index: int): uint8 =
+  if index < 0 or index >= 8:
+    return 0'u8
+  uint8((patValue shr (index * 8)) and 0xFF'u64)
+
+proc patLayoutMatchesLimine*(patValue: uint64): bool =
+  ## Limine's x86-64 boot protocol fixes this PAT layout for the kernel:
+  ## PAT0=WB, PAT1=WT, PAT2=UC-, PAT3=UC, PAT4=WP, PAT5=WC, PAT6=UC, PAT7=UC.
+  patEntry(patValue, 0) == PatWb and
+    patEntry(patValue, 1) == PatWt and
+    patEntry(patValue, 2) == PatUcMinus and
+    patEntry(patValue, 3) == PatUc and
+    patEntry(patValue, 4) == PatWp and
+    patEntry(patValue, 5) == PatWc and
+    patEntry(patValue, 6) == PatUc and
+    patEntry(patValue, 7) == PatUc
 
 proc pml4Index(va: uint64): int {.inline.} =
   int((va shr 39) and 0x1FF'u64)
@@ -132,9 +162,20 @@ proc validatePerms(perms: PagePerms): PagingError =
   if perms.user:
     return pgUserUnsupported
   case perms.cache
-  of cpWriteBack, cpUncacheable:
+  of cpWriteBack, cpUncacheable, cpWriteCombining:
     discard
   pgOk
+
+proc leafCacheFlags*(cache: CachePolicy): uint64 =
+  case cache
+  of cpWriteBack:
+    0'u64
+  of cpUncacheable:
+    # PCD=1, PWT=0, PAT=0 selects PAT2 (UC-) under the Limine PAT layout.
+    FlagPcd
+  of cpWriteCombining:
+    # PCD=0, PWT=1, PAT=1 selects PAT5 (WC) under the Limine PAT layout.
+    FlagPat or FlagPwt
 
 proc leafFlags(perms: PagePerms): uint64 =
   result = FlagPresent
@@ -142,9 +183,10 @@ proc leafFlags(perms: PagePerms): uint64 =
     result = result or FlagWritable
   if not perms.executable:
     result = result or FlagNx
-  if perms.cache == cpUncacheable:
-    # PCD=1, PWT=0 selects PAT2 (UC-) under the Limine PAT layout.
-    result = result or FlagPcd
+  result = result or leafCacheFlags(perms.cache)
+
+proc currentPatValue*(): uint64 =
+  readMsr(MsrPat)
 
 proc validateAddress(va, pa: uint64, checkPhysical: bool): PagingError =
   if not isPageAligned(va):
@@ -328,6 +370,10 @@ proc bootFailPaging*(err: PagingError) {.noreturn.} =
     discard serial.writeString("failed to enable EFER.NXE")
   of pgNoWriteProtect:
     discard serial.writeString("failed to enable CR0.WP")
+  of pgNoPat:
+    discard serial.writeString("CPU lacks page-attribute-table support")
+  of pgBadPat:
+    discard serial.writeString("unexpected IA32_PAT layout")
   of pgCr3Switch:
     discard serial.writeString("CR3 switch did not load kernel PML4")
   discard serial.writeString("\n")
@@ -453,6 +499,13 @@ proc pagingInit*(): PagingError =
   if (readCr0() and Cr0Wp) == 0'u64:
     return pgNoWriteProtect
 
+  if (cpuidLeaf1Edx() and CpuidPatBit) == 0'u32:
+    return pgNoPat
+  if not patLayoutMatchesLimine(readMsr(MsrPat)):
+    return pgBadPat
+
+  vaInit()
+
   let root = allocFrame()
   if root == 0'u64:
     return pgOutOfMemory
@@ -471,9 +524,12 @@ proc pagingInit*(): PagingError =
   pagingReady = true
   pgOk
 
-proc mapMmioRange*(va, phys, size: uint64): PagingError =
+proc mapMmioRangePolicy*(va, phys, size: uint64,
+                         cache: CachePolicy): PagingError =
   if not pagingReady:
     return pgNotInitialized
+  if cache != cpUncacheable and cache != cpWriteCombining:
+    return pgInvalidFlags
   if size == 0'u64 or not isPageAligned(size):
     return pgInvalidSize
   if not isPageAligned(va) or not isPageAligned(phys):
@@ -493,7 +549,7 @@ proc mapMmioRange*(va, phys, size: uint64): PagingError =
     offset += PageSize
 
   let perms = PagePerms(writable: true, executable: false, user: false,
-                        cache: cpUncacheable)
+                        cache: cache)
   offset = 0'u64
   while offset < size:
     let err = mapPageInternal(va + offset, phys + offset, perms, false)
@@ -505,6 +561,9 @@ proc mapMmioRange*(va, phys, size: uint64): PagingError =
       return err
     offset += PageSize
   pgOk
+
+proc mapMmioRange*(va, phys, size: uint64): PagingError =
+  mapMmioRangePolicy(va, phys, size, cpUncacheable)
 
 # --- Paging self-test -----------------------------------------------------
 
@@ -526,8 +585,13 @@ proc expectMapping(va, expectedPhys: uint64, writable, executable: bool,
     expected = expected or FlagWritable
   if not executable:
     expected = expected or FlagNx
-  if cache == cpUncacheable:
+  case cache
+  of cpWriteBack:
+    discard
+  of cpUncacheable:
     expected = expected or FlagPcd
+  of cpWriteCombining:
+    expected = expected or FlagPat or FlagPwt
   if (gotFlags and LeafFlagMask) != expected:
     pagingTestFail(label)
 
@@ -536,6 +600,14 @@ proc setFrameWord(phys, value: uint64, label: string) =
   if not physToVirt(phys, PageSize, virt):
     pagingTestFail(label)
   cast[ptr uint64](virt)[] = value
+
+proc allocTestWindow(pages: uint64, label: string): VaWindow =
+  if vaAllocPages(pages, result) != vaOk:
+    pagingTestFail(label)
+
+proc releaseTestWindow(window: VaWindow, label: string) =
+  if vaRelease(window) != vaOk:
+    pagingTestFail(label)
 
 proc findMmioTestPage(outPhys: var uint64): bool =
   for i in 0 ..< memmapEntryCount():
@@ -590,54 +662,58 @@ proc runPagingSelfTest() =
 
   let rw = PagePerms(writable: true, executable: false, user: false,
                      cache: cpWriteBack)
+  let mapWindow = allocTestWindow(2'u64, "paging test VA window exhausted")
+  let mapVa = mapWindow.base
+  let unmappedWindow = allocTestWindow(1'u64, "unmapped test VA window exhausted")
+  let unmappedVa = unmappedWindow.base
   let frameA = allocFrame()
   let frameB = allocFrame()
   if frameA == 0'u64 or frameB == 0'u64:
     pagingTestFail("could not allocate test frames")
 
-  if mapPage(TestMapVa, frameA, rw) != pgOk:
+  if mapPage(mapVa, frameA, rw) != pgOk:
     pagingTestFail("fresh map failed")
-  let mapped = cast[ptr uint64](TestMapVa)
+  let mapped = cast[ptr uint64](mapVa)
   mapped[] = 0x1122334455667788'u64
   if mapped[] != 0x1122334455667788'u64:
     pagingTestFail("fresh mapping readback mismatch")
-  expectMapping(TestMapVa, frameA, true, false, cpWriteBack,
+  expectMapping(mapVa, frameA, true, false, cpWriteBack,
                 "fresh mapping flags")
 
   setFrameWord(frameB, 0x8877665544332211'u64, "frame B write failed")
-  if remapPage(TestMapVa, frameB, rw) != pgOk:
+  if remapPage(mapVa, frameB, rw) != pgOk:
     pagingTestFail("remap failed")
   if mapped[] != 0x8877665544332211'u64:
     pagingTestFail("TLB did not observe remapped frame")
-  expectMapping(TestMapVa, frameB, true, false, cpWriteBack,
+  expectMapping(mapVa, frameB, true, false, cpWriteBack,
                 "remapped mapping flags")
 
-  if mapPage(TestMapVa, frameA, rw) != pgAlreadyMapped:
+  if mapPage(mapVa, frameA, rw) != pgAlreadyMapped:
     pagingTestFail("remap target accepted as fresh map")
-  if mapPage(TestMapVa + 1'u64, frameA, rw) != pgUnaligned:
+  if mapPage(mapVa + 1'u64, frameA, rw) != pgUnaligned:
     pagingTestFail("unaligned virtual map accepted")
   if mapPage(TestNonCanonicalVa, frameA, rw) != pgNonCanonical:
     pagingTestFail("non-canonical virtual map accepted")
   let badWx = PagePerms(writable: true, executable: true, user: false,
                         cache: cpWriteBack)
-  if mapPage(TestMapVa + PageSize, frameA, badWx) != pgInvalidFlags:
+  if mapPage(mapVa + PageSize, frameA, badWx) != pgInvalidFlags:
     pagingTestFail("writable+executable mapping accepted")
   let badUser = PagePerms(writable: true, executable: false, user: true,
                           cache: cpWriteBack)
-  if mapPage(TestMapVa + PageSize, frameA, badUser) != pgUserUnsupported:
+  if mapPage(mapVa + PageSize, frameA, badUser) != pgUserUnsupported:
     pagingTestFail("user mapping accepted")
-  if mapPage(TestMapVa + PageSize, 0x0010000000000000'u64,
+  if mapPage(mapVa + PageSize, 0x0010000000000000'u64,
              rw) != pgBadPhysical:
     pagingTestFail("out-of-range physical map accepted")
-  if unmapPage(TestUnmappedVa) != pgNotMapped:
+  if unmapPage(unmappedVa) != pgNotMapped:
     pagingTestFail("unmap of unmapped page succeeded")
-  if remapPage(TestUnmappedVa, frameA, rw) != pgNotMapped:
+  if remapPage(unmappedVa, frameA, rw) != pgNotMapped:
     pagingTestFail("remap of unmapped page succeeded")
 
-  if unmapPage(TestMapVa) != pgOk:
+  if unmapPage(mapVa) != pgOk:
     pagingTestFail("unmap failed")
   var gonePhys, goneFlags: uint64
-  if lookupPage(TestMapVa, gonePhys, goneFlags):
+  if lookupPage(mapVa, gonePhys, goneFlags):
     pagingTestFail("unmapped page still present")
   if not freeFrame(frameA) or not freeFrame(frameB):
     pagingTestFail("could not free test frames")
@@ -645,25 +721,42 @@ proc runPagingSelfTest() =
   var mmioPhys = 0'u64
   if not findMmioTestPage(mmioPhys):
     pagingTestFail("no reserved MMIO test page found")
-  if mapMmioRange(TestMmioVa, mmioPhys, PageSize) != pgOk:
+  let mmioWindow = allocTestWindow(1'u64, "MMIO test VA window exhausted")
+  let mmioVa = mmioWindow.base
+  if mapMmioRange(mmioVa, mmioPhys, PageSize) != pgOk:
     pagingTestFail("MMIO mapping failed")
-  expectMapping(TestMmioVa, mmioPhys, true, false, cpUncacheable,
+  expectMapping(mmioVa, mmioPhys, true, false, cpUncacheable,
                 "MMIO cache-policy flags")
-  if unmapPage(TestMmioVa) != pgOk:
+  if unmapPage(mmioVa) != pgOk:
     pagingTestFail("MMIO unmap failed")
 
-  if mapMmioRange(TestMmioVa, usableBase, PageSize) != pgUsableRam:
+  if mapMmioRangePolicy(mmioVa, mmioPhys, PageSize,
+                        cpWriteCombining) != pgOk:
+    pagingTestFail("WC MMIO mapping failed")
+  expectMapping(mmioVa, mmioPhys, true, false, cpWriteCombining,
+                "WC MMIO cache-policy flags")
+  if mapMmioRangePolicy(mmioVa, mmioPhys, PageSize,
+                        cpWriteBack) != pgInvalidFlags:
+    pagingTestFail("write-back MMIO mapping accepted")
+  if unmapPage(mmioVa) != pgOk:
+    pagingTestFail("WC MMIO unmap failed")
+
+  if mapMmioRange(mmioVa, usableBase, PageSize) != pgUsableRam:
     pagingTestFail("MMIO mapping of usable RAM accepted")
-  if mapMmioRange(TestMmioVa + 1'u64, mmioPhys, PageSize) != pgUnaligned:
+  if mapMmioRange(mmioVa + 1'u64, mmioPhys, PageSize) != pgUnaligned:
     pagingTestFail("unaligned MMIO mapping accepted")
-  if mapMmioRange(TestMmioVa, mmioPhys + 1'u64, PageSize) != pgUnaligned:
+  if mapMmioRange(mmioVa, mmioPhys + 1'u64, PageSize) != pgUnaligned:
     pagingTestFail("unaligned MMIO physical address accepted")
-  if mapMmioRange(TestMmioVa, mmioPhys, 0'u64) != pgInvalidSize:
+  if mapMmioRange(mmioVa, mmioPhys, 0'u64) != pgInvalidSize:
     pagingTestFail("zero-size MMIO mapping accepted")
-  if mapMmioRange(TestMmioVa, mmioPhys, PageSize + 1'u64) != pgInvalidSize:
+  if mapMmioRange(mmioVa, mmioPhys, PageSize + 1'u64) != pgInvalidSize:
     pagingTestFail("unaligned MMIO size accepted")
-  if lookupPage(TestMmioVa, gonePhys, goneFlags):
+  if lookupPage(mmioVa, gonePhys, goneFlags):
     pagingTestFail("rejected MMIO mapping left a PTE")
+
+  releaseTestWindow(mmioWindow, "MMIO test VA release failed")
+  releaseTestWindow(unmappedWindow, "unmapped test VA release failed")
+  releaseTestWindow(mapWindow, "paging test VA release failed")
 
   discard serial.writeString("KATANA: PAGING OK\n")
   katanaHalt()
@@ -679,12 +772,14 @@ proc runPagingTest*(which: int) =
   of 1:
     runPagingSelfTest()
   of 10:
-    discard testReadU64(TestUnmappedVa)
+    let window = allocTestWindow(1'u64, "unmapped test VA window exhausted")
+    discard testReadU64(window.base)
     pagingTestFail("expected unmapped-read #PF")
   of 11:
     testWriteU64(cast[uint64](addr textStartSymbol))
     pagingTestFail("expected read-only-write #PF")
   of 12:
+    let window = allocTestWindow(1'u64, "NX test VA window exhausted")
     let frame = allocFrame()
     if frame == 0'u64:
       pagingTestFail("could not allocate NX test frame")
@@ -694,25 +789,26 @@ proc runPagingTest*(which: int) =
     cast[ptr uint8](virt)[] = 0xC3'u8 # ret
     let perms = PagePerms(writable: true, executable: false, user: false,
                           cache: cpWriteBack)
-    if mapPage(TestNxVa, frame, perms) != pgOk:
+    if mapPage(window.base, frame, perms) != pgOk:
       pagingTestFail("could not map NX test page")
-    testCallAddr(TestNxVa)
+    testCallAddr(window.base)
     pagingTestFail("expected NX-execute #PF")
   of 13:
+    let window = allocTestWindow(1'u64, "unmap test VA window exhausted")
     let frame = allocFrame()
     if frame == 0'u64:
       pagingTestFail("could not allocate unmap test frame")
     let perms = PagePerms(writable: true, executable: false, user: false,
                           cache: cpWriteBack)
-    if mapPage(TestMapVa, frame, perms) != pgOk:
+    if mapPage(window.base, frame, perms) != pgOk:
       pagingTestFail("could not map unmap test page")
-    let mapped = cast[ptr uint64](TestMapVa)
+    let mapped = cast[ptr uint64](window.base)
     mapped[] = 0xCAFEBABE12345678'u64
     if mapped[] != 0xCAFEBABE12345678'u64:
       pagingTestFail("unmap test mapping readback failed")
-    if unmapPage(TestMapVa) != pgOk:
+    if unmapPage(window.base) != pgOk:
       pagingTestFail("unmap test unmap failed")
-    discard testReadU64(TestMapVa)
+    discard testReadU64(window.base)
     pagingTestFail("expected stale-unmap #PF")
   else:
     pagingTestFail("bad paging test variant")

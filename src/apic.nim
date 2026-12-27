@@ -6,9 +6,9 @@ import ./exceptions
 import ./paging
 import ./serial
 import ./acpi
+import ./va
 
 const
-  ApicMmioVa* = 0xFFFFF00000000000'u64
   PageSizeConst = PageSize
 
   PicMasterData = 0x21'u16
@@ -68,6 +68,7 @@ type
     apSelfIpiFailed
 
 var
+  apicWindow: VaWindow
   lapicBaseVa = 0'u64
   lapicPhysValue = 0'u64
   lapicVersionValue = 0'u32
@@ -131,9 +132,14 @@ proc apicInit*(lapicPhys: uint64, expectedLapicId: uint8): ApicError =
     return apBadLapicBase
   if not picMaskAll():
     return apPicMaskFailed
-  if mapMmioRange(ApicMmioVa, lapicPhys, PageSizeConst) != pgOk:
+  var window: VaWindow
+  if vaAlloc(PageSizeConst, PageSizeConst, window) != vaOk:
     return apMmioMapFailed
-  lapicBaseVa = ApicMmioVa
+  if mapMmioRange(window.base, lapicPhys, PageSizeConst) != pgOk:
+    discard vaRelease(window)
+    return apMmioMapFailed
+  apicWindow = window
+  lapicBaseVa = window.base
   lapicPhysValue = lapicPhys
 
   let msr = readMsr(MsrApicBase)
@@ -302,12 +308,12 @@ proc runInterruptSelfTest() =
     intrTestFail("legacy 8259 PIC is not fully masked")
 
   var mappedPhys, mappedFlags: uint64
-  if not lookupPage(ApicMmioVa, mappedPhys, mappedFlags):
+  if not lookupPage(lapicBaseVa, mappedPhys, mappedFlags):
     intrTestFail("Local APIC MMIO page is not mapped")
   if mappedPhys != apicLapicPhys():
     intrTestFail("Local APIC MMIO page maps the wrong frame")
   let flagMask = FlagPresent or FlagWritable or FlagUser or FlagNx or
-    FlagPcd or FlagPwt
+    FlagPat or FlagPcd or FlagPwt
   let expectedFlags = FlagPresent or FlagWritable or FlagNx or FlagPcd
   if (mappedFlags and flagMask) != expectedFlags:
     intrTestFail("Local APIC MMIO permissions are wrong")

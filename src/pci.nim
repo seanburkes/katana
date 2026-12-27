@@ -1,16 +1,16 @@
 ## PCIe ECAM configuration access over the ACPI MCFG allocation.
 ##
-## ECAM is mapped uncacheable at a fixed kernel VA. Every config access checks
-## the bus/device/function/offset against the validated MCFG window before
-## touching MMIO. BAR probing and capability walking are bounded and restore
-## the original command register when finished.
+## ECAM is mapped uncacheable through an allocated kernel VA window. Every
+## config access checks the bus/device/function/offset against the validated
+## MCFG window before touching MMIO. BAR probing and capability walking are
+## bounded and restore the original command register when finished.
 
 import ./acpi
 import ./address
 import ./paging
+import ./va
 
 const
-  EcamVa* = 0x0000005100000000'u64
   MaxPciDevices* = 64
   MaxPciCaps* = 32
   PciCapIdVendor = 0x09'u8
@@ -89,6 +89,7 @@ proc mmioWrite32(address: uint64, value: uint32)
 
 var
   pciReady = false
+  ecamWindow: VaWindow
   ecamBaseVa = 0'u64
   ecamStartBus = 0'u8
   ecamEndBus = 0'u8
@@ -123,9 +124,14 @@ proc pciInit*(): PciError =
   if alloc.baseAddress == 0'u64 or not isPageAligned(alloc.baseAddress) or
       alloc.baseAddress > 0xFFFFFFFFFFFFFFFF'u64 - size:
     return pcBadAllocation
-  if mapMmioRange(EcamVa, alloc.baseAddress, size) != pgOk:
+  var window: VaWindow
+  if vaAlloc(size, PageSize, window) != vaOk:
     return pcEcamMapFailed
-  ecamBaseVa = EcamVa
+  if mapMmioRange(window.base, alloc.baseAddress, size) != pgOk:
+    discard vaRelease(window)
+    return pcEcamMapFailed
+  ecamWindow = window
+  ecamBaseVa = window.base
   ecamStartBus = alloc.startBus
   ecamEndBus = alloc.endBus
   pciReady = true

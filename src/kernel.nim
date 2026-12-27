@@ -21,6 +21,7 @@ import ./leasetest
 import ./irqtest
 import ./notifytest
 import ./queuetest
+import ./consoletest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -116,6 +117,11 @@ proc kmain() {.exportc, cdecl.} =
   let queueTest = queueTestVariant()
   if queueTest >= 0:
     runQueueTest(queueTest)
+    katanaHalt()
+
+  let consoleTest = consoleTestVariant()
+  if consoleTest >= 0:
+    runConsoleTest(consoleTest)
     katanaHalt()
 
   if memTestRequested():

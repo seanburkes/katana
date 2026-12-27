@@ -284,6 +284,10 @@ test-notify:
 test-queue:
     @tools/boot/test-queue.sh
 
+# Build and boot PAT/VA allocator/console self-tests, asserting CONSOLE OK once.
+test-console:
+    @tools/boot/test-console.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

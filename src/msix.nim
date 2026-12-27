@@ -2,17 +2,16 @@
 ##
 ## The MSI-X table lives in a BAR window supplied by the PCI capability. This
 ## module validates the capability against the probed BAR, maps only the pages
-## covering the table at a per-BDF fixed kernel VA, and exposes per-vector
+## covering the table in an allocated kernel VA window, and exposes per-vector
 ## mask/unmask, message programming, and function enable/disable with readback
 ## checks. Interrupt delivery itself is owned by src/irq.nim.
 
 import ./address
 import ./paging
 import ./pci
+import ./va
 
 const
-  MsixVaBase* = 0x0000005400000000'u64
-  MsixVaStride = 0x10000'u64
   MsixControlEnable* = 1'u16 shl 15
   MsixControlFunctionMask* = 1'u16 shl 14
   MsixVectorControlMask* = 1'u32 shl 0
@@ -37,6 +36,7 @@ type
     tableVa*: uint64
     mapVa*: uint64
     mapSize*: uint64
+    mapWindow*: VaWindow
     barIndex*: uint8
     mapped*: bool
 
@@ -50,9 +50,6 @@ proc unmapRange(va, size: uint64) =
   while offset < size:
     discard unmapPage(va + offset)
     offset += PageSize
-
-proc bdfSlot(dev: PciDevice): uint64 {.inline.} =
-  (uint64(dev.bus) shl 8) or (uint64(dev.dev) shl 3) or uint64(dev.fn)
 
 proc msixOpen*(dev: PciDevice, outTable: var MsixTable): MsixError =
   outTable = MsixTable(dev: dev)
@@ -89,16 +86,20 @@ proc msixOpen*(dev: PciDevice, outTable: var MsixTable): MsixError =
   if mapSize == 0'u64 or pageOffset > 0xFFFFFFFFFFFFFFFF'u64 - bar.address or
       mapSize > 0xFFFFFFFFFFFFFFFF'u64 - (bar.address + pageOffset):
     return msixBadBar
-  let mapVa = MsixVaBase + bdfSlot(dev) * MsixVaStride
-  if mapMmioRange(mapVa, bar.address + pageOffset, mapSize) != pgOk:
+  var window: VaWindow
+  if vaAlloc(mapSize, PageSize, window) != vaOk:
+    return msixMapFailed
+  if mapMmioRange(window.base, bar.address + pageOffset, mapSize) != pgOk:
+    discard vaRelease(window)
     return msixMapFailed
 
   outTable = MsixTable(
     dev: dev,
     cap: cap,
-    tableVa: mapVa + offsetInPage,
-    mapVa: mapVa,
+    tableVa: window.base + offsetInPage,
+    mapVa: window.base,
     mapSize: mapSize,
+    mapWindow: window,
     barIndex: cap.tableBir,
     mapped: true)
   msixOk
@@ -107,6 +108,7 @@ proc msixClose*(m: var MsixTable) =
   if not m.mapped:
     return
   unmapRange(m.mapVa, m.mapSize)
+  discard vaRelease(m.mapWindow)
   m = MsixTable()
 
 proc msixSetVectorMasked*(m: MsixTable, index: uint16,
