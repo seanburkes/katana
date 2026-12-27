@@ -13,6 +13,20 @@ See [WORKFLOW.md](WORKFLOW.md) for the feature-worktree flow and local check com
 * **Tooling:** QEMU, GDB, Linker scripts (`linker.ld`), Bootloaders (Multiboot2 / Limine / UEFI)
 * **Freestanding Nim:** `--os:standalone`, `--mm:none`, `--threads:off`, `--panics:on`, `-d:nimNoLibc`. The verified flags, freestanding Clang invocation, and `panicoverride.nim` contract live in `docs/phase0-contract.md`.
 
+## Freestanding Nim gotchas
+
+* Do not return or assemble `string` values at runtime: under `--mm:none` and
+  `-d:nimNoLibc`, Nim emits a dependency on `system.copyString` and fails to
+  build. Use enum error codes and print string literals with
+  `serial.writeString`; string parameters for literals are fine.
+* Nim identifiers cannot start with `_` or use keywords such as `end`. Bind
+  assembly symbols with `{.importc: "__kernel_start".}` instead of naming a
+  variable `__kernel_start`.
+* Nim global symbols get module/counter suffixes (for example
+  `timerIrqCountValue__timer_u58`). Look them up with
+  `nm build/kernel.elf | grep <name>` before using them in GDB, or mark
+  verification-visible globals with `{.exportc.}`.
+
 ## Milestone & Verification Discipline
 
 * Every milestone must specify:

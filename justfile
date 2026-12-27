@@ -7,8 +7,8 @@ export nim_version       := "2.2.12"
 export clang_version     := "23.1.7"
 export lld_version       := "23.1.7"
 export binutils_version  := "2.47"
-export just_version      := "1.59.0"
-export qemu_version      := "11.1.4"
+export just_min_version    := "1.59.0"
+export qemu_min_version    := "11.1.4"
 export gdb_version       := "18.1"
 export mtools_version    := "4.0.50"
 export parted_version    := "3.8"
@@ -45,6 +45,18 @@ doctor:
         fi
     }
 
+    want_ge() { # label minimum command...
+        local label="$1" min="$2"; shift 2
+        local out got
+        out="$("$@" 2>&1)" || { bad "$label not runnable"; return; }
+        got="$(grep -oE '[0-9]+(\.[0-9]+)+' <<<"$out" | head -n1)"
+        if [[ -n "$got" ]] && printf '%s\n%s\n' "$min" "$got" | sort -V -C; then
+            ok "$label $got (>= $min)"
+        else
+            bad "$label expected >= $min, got: $(head -n1 <<<"$out")"
+        fi
+    }
+
     check_hash() { # path expected label
         local path="$1" exp="$2" label="$3"
         if [[ ! -f "$path" ]]; then
@@ -64,8 +76,8 @@ doctor:
     want "Clang"    "$clang_version"    clang --version
     want "LLD"      "$lld_version"      ld.lld --version
     want "binutils" "$binutils_version" readelf --version
-    want "just"     "$just_version"     just --version
-    want "QEMU"     "$qemu_version"     qemu-system-x86_64 --version
+    want_ge "just"   "$just_min_version" just --version
+    want_ge "QEMU"   "$qemu_min_version" qemu-system-x86_64 --version
     want "GDB"      "$gdb_version"      gdb --version
     want "mtools"   "$mtools_version"   mformat --version
     want "parted"   "$parted_version"   parted --version
@@ -156,7 +168,7 @@ build:
     nimlib="$(cd "$(dirname "$nim_bin")/../lib" && pwd)"
     [[ -f "$nimlib/nimbase.h" ]] || { echo "build: nimbase.h not found under $nimlib" >&2; exit 1; }
 
-    rm -rf build/nimcache build/start.o build/isr.o build/paging.o build/apic.o build/kernel.elf build/kernel.map build/katana.img
+    rm -rf build/nimcache build/*.o build/kernel.elf build/kernel.map build/katana.img
     mkdir -p build
 
     nim_defs=()
@@ -177,25 +189,23 @@ build:
         clang "${cflags[@]}" -c "$src" -o "${src%.c}.o"
     done
 
-    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
-        -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
-        -c src/boot/start.S -o build/start.o
-
-    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
-        -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
-        -c src/boot/isr.S -o build/isr.o
-
-    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
-        -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
-        -c src/boot/paging.S -o build/paging.o
-
-    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
-        -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
-        -c src/boot/apic.S -o build/apic.o
+    asm_sources=(src/boot/start.S)
+    for src in src/boot/*.S; do
+        [[ "$src" == "src/boot/start.S" ]] && continue
+        asm_sources+=("$src")
+    done
+    asm_objs=()
+    for src in "${asm_sources[@]}"; do
+        obj="build/$(basename "${src%.S}").o"
+        clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
+            -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
+            -c "$src" -o "$obj"
+        asm_objs+=("$obj")
+    done
 
     ld.lld -nostdlib -static -z max-page-size=0x1000 -z noexecstack --gc-sections \
-        -T linker.ld --Map=build/kernel.map build/start.o build/isr.o build/paging.o \
-        build/apic.o build/nimcache/*.o -o build/kernel.elf
+        -T linker.ld --Map=build/kernel.map "${asm_objs[@]}" \
+        build/nimcache/*.o -o build/kernel.elf
 
     tools/boot/mkimage.sh
 
@@ -234,6 +244,15 @@ test-time:
 # Build and boot interrupt-safety/telemetry self-test, asserting IRQSAFE OK once.
 test-irqsafety:
     @tools/boot/test-irqsafety.sh
+
+# Run every tools/boot/test-*.sh self-test suite.
+test-all:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for test_script in tools/boot/test-*.sh; do
+        printf '\n== %s ==\n' "$test_script"
+        "$test_script"
+    done
 
 # Run the fast checks before a commit: build, ELF contract, boot smoke.
 check:

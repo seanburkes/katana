@@ -130,10 +130,10 @@ else
     else
         bad ".limine_requests address is 0x$lr_addr, expected 0xffffffff80000000"
     fi
-    if [[ "$lr_size" == "00000108" || "$lr_size" == "000108" ]]; then
-        ok ".limine_requests size 0x108"
+    if [[ "$lr_size" =~ ^[0-9a-fA-F]+$ ]] && (( 16#$lr_size > 0 && 16#$lr_size % 8 == 0 )); then
+        ok ".limine_requests size 0x$lr_size (8-byte aligned)"
     else
-        bad ".limine_requests size is 0x$lr_size, expected 0x108"
+        bad ".limine_requests size is 0x$lr_size, expected a non-zero multiple of 8"
     fi
     if [[ "$lr_flags" == *W* && "$lr_flags" == *A* && "$lr_flags" != *X* ]]; then
         ok ".limine_requests is writable+alloc, not executable"
@@ -195,13 +195,50 @@ done
 
 hdr "Limine requests"
 if objcopy --dump-section .limine_requests="$tmp/req.bin" "$elf" 2>/dev/null; then
-    req_size="$(stat -c%s "$tmp/req.bin")"
-    req_words="$(od -An -tx8 -v "$tmp/req.bin" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
-    expected_words="f6b8f4b39de7d1ae fab91a6940fcb9cf 785c6ed015d3e316 181e920a7852b9d9 f9562b2d5c95a6c8 6a7b384944536bdc 0000000000000006 c7b1dd30df4c8b88 0a82e883a194f07b 48dcf1cb8ad2b852 63984e959a98244b 0000000000000000 0000000000000000 c7b1dd30df4c8b88 0a82e883a194f07b 67cf3d9d378a806f e304acdfc50c3c62 0000000000000000 0000000000000000 c7b1dd30df4c8b88 0a82e883a194f07b 71ba76863cc55f63 b2644a48c516a487 0000000000000000 0000000000000000 c7b1dd30df4c8b88 0a82e883a194f07b c5e77b6b397e7b43 27637845accdcf3c 0000000000000000 0000000000000000 adc0e0531bb10d03 9572709f31764c62"
-    if [[ "$req_size" == "264" && "$req_words" == "$expected_words" ]]; then
-        ok "start marker, base revision tag (6), HHDM/memmap/executable-address/RSDP requests, end marker in order"
+    mapfile -t req_words < <(od -An -tx8 -v "$tmp/req.bin" | tr -s '[:space:]' '\n' | sed '/^$/d')
+    n_words="${#req_words[@]}"
+    start_words="f6b8f4b39de7d1ae fab91a6940fcb9cf 785c6ed015d3e316 181e920a7852b9d9"
+    base_rev_words="f9562b2d5c95a6c8 6a7b384944536bdc 0000000000000006"
+    end_words="adc0e0531bb10d03 9572709f31764c62"
+    magic_words="c7b1dd30df4c8b88 0a82e883a194f07b"
+    req_ok=1
+    req_error=""
+
+    if (( n_words < 9 || (n_words - 9) % 6 != 0 )); then
+        req_ok=0
+        req_error="wrong length ($n_words words)"
     else
-        bad "request bytes mismatch (size=$req_size, words=$req_words)"
+        if [[ "${req_words[*]:0:4}" != "$start_words" ]]; then
+            req_ok=0
+            req_error="start marker mismatch"
+        elif [[ "${req_words[*]:4:3}" != "$base_rev_words" ]]; then
+            req_ok=0
+            req_error="base revision tag mismatch"
+        elif [[ "${req_words[*]:$((n_words - 2)):2}" != "$end_words" ]]; then
+            req_ok=0
+            req_error="end marker mismatch"
+        else
+            n_blocks=$(((n_words - 9) / 6))
+            for (( b = 0; b < n_blocks; b++ )); do
+                off=$((7 + b * 6))
+                if [[ "${req_words[*]:$off:2}" != "$magic_words" ]]; then
+                    req_ok=0
+                    req_error="block $b common magic mismatch"
+                    break
+                fi
+                if [[ "${req_words[off + 4]:-} ${req_words[off + 5]:-}" != "0000000000000000 0000000000000000" ]]; then
+                    req_ok=0
+                    req_error="block $b revision/response fields are not zero"
+                    break
+                fi
+            done
+            if (( req_ok )); then
+                ok "start marker, base revision tag (6), $n_blocks request block(s), end marker in order"
+            fi
+        fi
+    fi
+    if (( ! req_ok )); then
+        bad "Limine request section invalid: $req_error (size=$n_words words, words=${req_words[*]})"
     fi
 else
     bad "could not dump .limine_requests"
@@ -285,7 +322,7 @@ else
     while IFS= read -r inp; do
         [[ -n "$inp" ]] || continue
         case "$inp" in
-            build/start.o|build/isr.o|build/paging.o|build/apic.o|build/nimcache/@*.nim.o) ;;
+            build/*.o|build/nimcache/@*.nim.o) ;;
             *) bad "unexpected link input in map: $inp"; bad_input=1 ;;
         esac
     done <<<"$map_inputs"

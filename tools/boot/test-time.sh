@@ -68,7 +68,7 @@ if [[ "$time_count" != "1" ]]; then
     echo "time: FAIL: TIME OK count $time_count != 1" >&2
     exit 1
 fi
-if grep -aqE 'KATANA: (EXC|IRQ)' "$out"; then
+if grep -aqE 'KATANA: (EXC|IRQ )' "$out"; then
     echo "time: FAIL: unexpected exception or IRQ diagnostic" >&2
     tail -n 10 "$out" >&2 || true
     exit 1

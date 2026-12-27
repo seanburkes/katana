@@ -5,20 +5,20 @@ single reproducible command: `just doctor`. It records the versions, paths, deci
 and rejected alternatives that the Phase 1 boot milestone depends on. Any change to
 these values is a deliberate contract change, not an incidental upgrade.
 
-## Tool Inventory (reference host: CachyOS, 2026-09-14)
+## Tool Inventory (reference host: CachyOS, 2026-12-26)
 
 | Tool | Pinned / observed | Source | Notes |
 | :--- | :--- | :--- | :--- |
 | Nim | 2.2.12 | `mise.toml` | Freestanding backend; see recipe below. |
-| Clang | 22.1.8 | system | Freestanding target `x86_64-unknown-none`. |
-| LLD (`ld.lld`) | 22.1.8 | system | Explicit link stage. |
+| Clang | 23.1.7 | system | Freestanding target `x86_64-unknown-none`. |
+| LLD (`ld.lld`) | 23.1.7 | system | Explicit link stage. |
 | binutils | 2.47 | system | `readelf`, `objdump`, `nm` for `just check-elf`. |
-| just | 1.58.0 | system | Command interface. |
-| QEMU | 11.1.1 | system | `q35`, UEFI via OVMF. |
-| GDB | 17.2 | system | `just debug`. |
-| mtools | 4.0.49 | system | `mformat`/`mmd`/`mcopy` for the ESP. |
-| parted | 3.7 | system | GPT creation (see `sgdisk` note). |
-| Limine | 12.12.0 | system package | Bootloader; protocol base revision 6. | Commit 877c2
+| just | >= 1.59.0 | system | Command interface; minimum version. |
+| QEMU | >= 11.1.4 | system | `q35`, UEFI via OVMF; minimum version. |
+| GDB | 18.1 | system | `just debug`. |
+| mtools | 4.0.50 | system | `mformat`/`mmd`/`mcopy` for the ESP. |
+| parted | 3.8 | system | GPT creation (see `sgdisk` note). |
+| Limine | 12.12.0 | system package | Bootloader; protocol base revision 6. |
 
 ## Pinned Artifacts and Checksums
 
@@ -28,8 +28,8 @@ Limine 12.12.0.
 
 | Artifact | Path | SHA-256 |
 | :--- | :--- | :--- |
-| Limine UEFI binary | `/usr/share/limine/BOOTX64.EFI` | `17cf42c781afd2d631ca4a06a4f9f6e82af61fc03938180cd1b1d004ecdc7ad2` |
-| OVMF code (4 MiB) | `/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd` | `2febd26c0b4cf95a636a941afa37d64a552723443ed9ac72f763f6840da98cb4` |
+| Limine UEFI binary | `/usr/share/limine/BOOTX64.EFI` | `b44200c2eea9016fbe4df96b532a2f76dcd46401ea41c381cb9e9b965052b75c` |
+| OVMF code (4 MiB) | `/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd` | `cbabb20bb33d960f9106e0d76cd0668000ffc5bbcc2de3717eb4db7806532801` |
 | OVMF vars (4 MiB) | `/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd` | `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e` |
 
 `just doctor` compares these checksums. On a rolling distribution they will drift when
@@ -90,7 +90,7 @@ The flags are load-bearing:
 
 ## Architecture Decisions
 
-- **Boot path:** UEFI first via Limine 12.7.0; BIOS deferred. Protocol base revision 6
+- **Boot path:** UEFI first via Limine 12.12.0; BIOS deferred. Protocol base revision 6
   (0 through 5 are deprecated). The handoff ABI is System V without FP/SIMD.
 - **Entry:** A minimal assembly `_start` shim is the default ELF entry (normalizes ABI
   state, calls `NimMain` when needed, calls `kmain`, halts on return). Direct entry to a
@@ -129,5 +129,6 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-interrupts` | Build and boot ACPI/APIC interrupt self-test and unhandled-vector variant, asserting each diagnostic once. |
 | `just test-time` | Build and boot the TSC/one-shot deadline, tickless-idle, and overrun self-test, asserting `KATANA: TIME OK` once. |
 | `just test-irqsafety` | Build and boot the interrupt-guard/audit and telemetry self-test, asserting `KATANA: IRQSAFE OK` once. |
+| `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |
