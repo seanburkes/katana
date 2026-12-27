@@ -245,6 +245,10 @@ test-time:
 test-irqsafety:
     @tools/boot/test-irqsafety.sh
 
+# Build and boot concurrency/IPC self-test, asserting TASK OK once.
+test-tasks:
+    @tools/boot/test-tasks.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

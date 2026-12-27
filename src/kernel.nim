@@ -13,6 +13,8 @@ import ./acpi
 import ./apic
 import ./timer
 import ./irqsafety
+import ./tasks
+import ./concurrency
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -60,6 +62,8 @@ proc kmain() {.exportc, cdecl.} =
   if timerError != teOk:
     bootFailTimer(timerError)
 
+  tasksInit()
+
   if not serial.writeString("KATANA: BOOT OK\n"):
     katanaHalt()
 
@@ -71,6 +75,11 @@ proc kmain() {.exportc, cdecl.} =
   let irqSafetyTest = irqSafetyTestVariant()
   if irqSafetyTest >= 0:
     runIrqSafetyTest(irqSafetyTest)
+    katanaHalt()
+
+  let taskTest = taskTestVariant()
+  if taskTest >= 0:
+    runTaskTest(taskTest)
     katanaHalt()
 
   if memTestRequested():

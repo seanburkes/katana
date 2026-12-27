@@ -129,6 +129,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-interrupts` | Build and boot ACPI/APIC interrupt self-test and unhandled-vector variant, asserting each diagnostic once. |
 | `just test-time` | Build and boot the TSC/one-shot deadline, tickless-idle, and overrun self-test, asserting `KATANA: TIME OK` once. |
 | `just test-irqsafety` | Build and boot the interrupt-guard/audit and telemetry self-test, asserting `KATANA: IRQSAFE OK` once. |
+| `just test-tasks` | Build and boot cooperative/preemptive task and SPSC IPC self-test, asserting `KATANA: TASK OK` once. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

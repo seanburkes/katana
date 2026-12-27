@@ -29,6 +29,7 @@ const
 
   TimerVector* = 0x20'u8
   SelfIpiVector* = 0x21'u8
+  YieldVector* = 0x22'u8
   SpuriousVector* = 0xFF'u8
 
   RflagsInterruptEnable = 1'u64 shl 9
@@ -37,8 +38,8 @@ const
 
 type
   ExceptionFrame* = object
-    r15, r14, r13, r12, r11, r10, r9, r8: uint64
-    rbp, rdi, rsi, rdx, rcx, rbx, rax: uint64
+    r15*, r14*, r13*, r12*, r11*, r10*, r9*, r8*: uint64
+    rbp*, rdi*, rsi*, rdx*, rcx*, rbx*, rax*: uint64
     vector*: uint64
     errorCode*: uint64
     rip*: uint64
@@ -46,6 +47,8 @@ type
     rflags*: uint64
 
   IrqHandler* = proc(frame: ptr ExceptionFrame) {.nimcall.}
+  TrapReturnHook* = proc(frame: ptr ExceptionFrame,
+    vector: int): ptr ExceptionFrame {.nimcall.}
 
   IrqGuard* = object
     active*: bool
@@ -64,6 +67,7 @@ type
     exceptionRegistrations*: uint64
     nestedIrqEntries*: uint64
     irqWhileLockedEntries*: uint64
+    yieldVectorRegistrations*: uint64
 
 static:
   doAssert sizeof(ExceptionFrame) == 160
@@ -73,6 +77,7 @@ var
   katanaTss {.align: 16.}: array[TssSize, uint8]
   katanaIdt {.align: 16.}: array[256, array[2, uint64]]
   irqHandlers: array[256, IrqHandler]
+  trapReturnHook: TrapReturnHook
 
   irqDepthValue {.volatile.}: uint32 = 0
   irqSavedFlagsValue {.volatile.}: uint64 = 0
@@ -87,6 +92,7 @@ var
   irqExceptionRegistrations {.volatile.}: uint64 = 0
   irqNestedIrqEntries {.volatile.}: uint64 = 0
   irqWhileLockedEntries {.volatile.}: uint64 = 0
+  irqYieldVectorRegistrations {.volatile.}: uint64 = 0
   irqContextDepthValue {.volatile.}: uint32 = 0
   irqCurrentVectorValue {.volatile.}: int32 = -1
 
@@ -154,7 +160,23 @@ proc irqAuditSnapshot*(): IrqAudit =
   result.exceptionRegistrations = irqExceptionRegistrations
   result.nestedIrqEntries = irqNestedIrqEntries
   result.irqWhileLockedEntries = irqWhileLockedEntries
+  result.yieldVectorRegistrations = irqYieldVectorRegistrations
   irqUnlock(guard)
+
+proc irqRawDepth*(): uint32 {.inline.} =
+  ## Scheduler-internal access to the current task's IRQ guard depth.
+  irqDepthValue
+
+proc irqRawSavedFlags*(): uint64 {.inline.} =
+  irqSavedFlagsValue
+
+proc irqSetRawState*(depth: uint32, flags: uint64) =
+  ## Scheduler-internal restore of a parked task's IRQ bookkeeping.
+  irqDepthValue = depth
+  irqSavedFlagsValue = flags
+
+proc setTrapReturnHook*(hook: TrapReturnHook) =
+  trapReturnHook = hook
 
 proc irqInInterruptContext*(): bool {.inline.} =
   irqContextDepthValue != 0'u32
@@ -293,6 +315,9 @@ proc registerIrqHandler*(vector: int, handler: IrqHandler): bool =
   if vector < 32:
     irqExceptionRegistrations = irqExceptionRegistrations + 1'u64
     return false
+  if vector == int(YieldVector):
+    irqYieldVectorRegistrations = irqYieldVectorRegistrations + 1'u64
+    return false
   if not irqHandlers[vector].isNil:
     irqDuplicateRegistrations = irqDuplicateRegistrations + 1'u64
     return false
@@ -304,19 +329,34 @@ proc idtGatePresent*(vector: int): bool =
     return false
   katanaIdt[vector][0] != 0'u64 or katanaIdt[vector][1] != 0'u64
 
-proc katanaExceptionDispatch(frame: ptr ExceptionFrame)
+proc finishDispatch(frame: ptr ExceptionFrame, vector: int, entryTsc: uint64,
+    previousContext: uint32, previousVector: int32): ptr ExceptionFrame =
+  if vector >= 32 and vector != int(YieldVector):
+    telemetryRecord(vector, entryTsc, readTsc())
+  irqCurrentVectorValue = previousVector
+  irqContextDepthValue = previousContext
+  if trapReturnHook.isNil:
+    return frame
+  trapReturnHook(frame, vector)
+
+proc katanaExceptionDispatch(frame: ptr ExceptionFrame): ptr ExceptionFrame
     {.exportc: "katanaExceptionDispatch", cdecl.} =
   let entryTsc = katanaIsrEntryTsc
   let vector = int(frame.vector)
   let previousContext = irqContextDepthValue
   let previousVector = irqCurrentVectorValue
-  if vector >= 32:
+  if vector >= 32 and vector != int(YieldVector):
     if previousContext != 0'u32:
       irqNestedIrqEntries = irqNestedIrqEntries + 1'u64
     if irqDepthValue != 0'u32:
       irqWhileLockedEntries = irqWhileLockedEntries + 1'u64
   irqContextDepthValue = irqContextDepthValue + 1'u32
   irqCurrentVectorValue = int32(vector)
+
+  if vector == int(YieldVector):
+    # Software yield trap: no handler, no APIC EOI, no telemetry sample.
+    return finishDispatch(frame, vector, entryTsc,
+      previousContext, previousVector)
 
   if vector >= 32:
     let handler = irqHandlers[vector]
@@ -326,11 +366,8 @@ proc katanaExceptionDispatch(frame: ptr ExceptionFrame)
       discard serial.writeString(" UNHANDLED\n")
       katanaHalt()
     handler(frame)
-    let exitTsc = readTsc()
-    telemetryRecord(vector, entryTsc, exitTsc)
-    irqCurrentVectorValue = previousVector
-    irqContextDepthValue = previousContext
-    return
+    return finishDispatch(frame, vector, entryTsc,
+      previousContext, previousVector)
 
   discard serial.writeString("KATANA: EXC ")
   writeDec(uint32(vector))
@@ -342,9 +379,9 @@ proc katanaExceptionDispatch(frame: ptr ExceptionFrame)
   discard serial.writeString("\n")
 
   if vector == 3:
-    irqCurrentVectorValue = previousVector
-    irqContextDepthValue = previousContext
-    return                    # #BP is a trap: return through iretq
+    # #BP is a trap: return through iretq.
+    return finishDispatch(frame, vector, entryTsc,
+      previousContext, previousVector)
   katanaHalt()
 
 proc runExceptionTest*(which: int) =

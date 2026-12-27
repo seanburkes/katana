@@ -446,7 +446,9 @@ katana_isr_common:
     movq %r12, %rdi
     call katanaExceptionDispatch
 
-    movq %r12, %rsp
+    /* The dispatcher returns the frame pointer to resume; it may belong to
+     * another task after a scheduler switch at interrupt return. */
+    movq %rax, %rsp
     popq %r15
     popq %r14
     popq %r13

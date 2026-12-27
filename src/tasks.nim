@@ -1,0 +1,330 @@
+## Fixed-pool kernel tasks, cooperative yielding, timer preemption, and the
+## unified interrupt-return context switch.
+##
+## Policy: kernel tasks own only general-purpose registers. The kernel is built
+## with -mgeneral-regs-only and `check-elf` rejects FP/SIMD operands, so there
+## is no FP/SIMD task state to save. User-mode XSAVE/FP policy is out of scope.
+## Stacks are static 16 KiB BSS slots owned by a task until it exits.
+
+import ./exceptions
+import ./timer
+import ./timerqueue
+import ./serial
+
+const
+  MaxTasks* = 6
+  TaskStackSize* = 16384
+  TaskInitialRflags = 0x202'u64 # IF=1, reserved bit 1 set
+  MaxTasksInt = int(MaxTasks)
+
+type
+  TaskId* = uint32
+  TaskProc* = proc(arg: pointer) {.nimcall.}
+  TaskState* = enum
+    tsFree,
+    tsReady,
+    tsRunning,
+    tsBlocked,
+    tsDone
+
+  TaskAudit* = object
+    spawns*: uint64
+    yields*: uint64
+    blocks*: uint64
+    exits*: uint64
+    switches*: uint64
+    preemptSwitches*: uint64
+    invalidSpawns*: uint64
+    yieldInIrq*: uint64
+    preemptTicks*: uint64
+
+  Task = object
+    state: TaskState
+    savedRsp: uint64
+    entry: TaskProc
+    arg: pointer
+    stackBase: uint64
+    irqDepth: uint32
+    irqSavedFlags: uint64
+    waitingOn: pointer
+
+var
+  tasks: array[MaxTasks, Task]
+  taskStacks {.align: 16.}: array[MaxTasks, array[TaskStackSize, uint8]]
+  currentTaskIdValue {.volatile.}: TaskId = 0'u32
+  schedulerReady = false
+  preemptEnabled {.volatile.}: bool = false
+  preemptPending {.volatile.}: bool = false
+  preemptQuantumNs {.volatile.}: uint64 = 0'u64
+  preemptTickToken: TimerToken = 0'u32
+  spawnCountValue {.volatile.}: uint64 = 0
+  yieldCountValue {.volatile.}: uint64 = 0
+  blockCountValue {.volatile.}: uint64 = 0
+  exitCountValue {.volatile.}: uint64 = 0
+  switchCountValue {.volatile.}: uint64 = 0
+  preemptSwitchCountValue {.volatile.}: uint64 = 0
+  invalidSpawnCountValue {.volatile.}: uint64 = 0
+  yieldInIrqCountValue {.volatile.}: uint64 = 0
+  preemptTickCountValue {.volatile.}: uint64 = 0
+
+proc katanaHalt() {.importc: "katana_halt", noreturn.}
+proc katanaTaskTrap(): uint64 {.importc: "katana_task_trap", cdecl.}
+
+proc taskTrapReturnHook(frame: ptr ExceptionFrame,
+  vector: int): ptr ExceptionFrame {.nimcall.}
+
+proc taskFail(reason: string) {.noreturn.} =
+  discard serial.writeString("KATANA: TASK FAIL: ")
+  discard serial.writeString(reason)
+  discard serial.writeString("\n")
+  katanaHalt()
+
+proc taskExit*() {.noreturn.}
+
+proc katanaTaskStart(taskId: TaskId) {.exportc: "katanaTaskStart", cdecl.} =
+  let id = int(taskId)
+  if id <= 0 or id >= MaxTasksInt or tasks[id].state != tsRunning:
+    taskFail("bootstrap entered with invalid task")
+  let entry = tasks[id].entry
+  let arg = tasks[id].arg
+  if entry.isNil:
+    taskFail("task entry is nil")
+  entry(arg)
+  taskExit()
+
+proc initTaskFrame(id: int) =
+  let base = cast[uint64](addr taskStacks[id][0])
+  let entryRsp = base + uint64(TaskStackSize) - 8'u64 # rsp % 16 == 8
+  cast[ptr uint64](entryRsp)[] = 0'u64
+  # IRETQ in 64-bit mode also pops RSP and SS after RFLAGS.
+  let frameAddr = entryRsp - uint64(sizeof(ExceptionFrame)) - 16'u64
+  let frame = cast[ptr ExceptionFrame](frameAddr)
+  frame[] = ExceptionFrame()
+  frame.rdi = uint64(id)
+  frame.rip = cast[uint64](katanaTaskStart)
+  frame.cs = uint64(KernelCodeSelector)
+  frame.rflags = TaskInitialRflags
+  let iretTail = cast[ptr UncheckedArray[uint64]](
+    frameAddr + uint64(sizeof(ExceptionFrame)))
+  iretTail[0] = entryRsp
+  iretTail[1] = uint64(KernelDataSelector)
+  tasks[id].savedRsp = frameAddr
+  tasks[id].stackBase = base
+
+proc tasksInit*() =
+  ## Initialize the scheduler with the boot context as task 0. Does not arm a
+  ## timer; normal boot remains tickless until preemption is enabled.
+  if schedulerReady:
+    return
+  for i in 0 ..< MaxTasksInt:
+    tasks[i] = Task()
+  tasks[0].state = tsRunning
+  currentTaskIdValue = 0'u32
+  preemptEnabled = false
+  preemptPending = false
+  schedulerReady = true
+  setTrapReturnHook(taskTrapReturnHook)
+
+proc taskAuditSnapshot*(): TaskAudit =
+  var guard = irqLock()
+  result.spawns = spawnCountValue
+  result.yields = yieldCountValue
+  result.blocks = blockCountValue
+  result.exits = exitCountValue
+  result.switches = switchCountValue
+  result.preemptSwitches = preemptSwitchCountValue
+  result.invalidSpawns = invalidSpawnCountValue
+  result.yieldInIrq = yieldInIrqCountValue
+  result.preemptTicks = preemptTickCountValue
+  irqUnlock(guard)
+
+proc taskCurrentId*(): TaskId {.inline.} =
+  currentTaskIdValue
+
+proc taskState*(id: TaskId): TaskState =
+  if id >= TaskId(MaxTasks):
+    return tsFree
+  tasks[int(id)].state
+
+proc taskCount*(): int =
+  var count = 0
+  for i in 0 ..< MaxTasksInt:
+    if tasks[i].state != tsFree:
+      inc count
+  count
+
+proc taskSpawn*(entry: TaskProc, arg: pointer): TaskId =
+  if not schedulerReady or entry.isNil:
+    invalidSpawnCountValue = invalidSpawnCountValue + 1'u64
+    return 0'u32
+  var guard = irqLock()
+  var slot = -1
+  for i in 1 ..< MaxTasksInt:
+    if tasks[i].state == tsFree or tasks[i].state == tsDone:
+      slot = i
+      break
+  if slot < 0:
+    invalidSpawnCountValue = invalidSpawnCountValue + 1'u64
+    irqUnlock(guard)
+    return 0'u32
+  tasks[slot] = Task()
+  tasks[slot].state = tsReady
+  tasks[slot].entry = entry
+  tasks[slot].arg = arg
+  initTaskFrame(slot)
+  spawnCountValue = spawnCountValue + 1'u64
+  irqUnlock(guard)
+  TaskId(slot)
+
+proc taskYieldInIrqCount*(): uint64 {.inline.} =
+  yieldInIrqCountValue
+
+proc taskYield*() =
+  if not schedulerReady:
+    return
+  if irqInInterruptContext():
+    yieldInIrqCountValue = yieldInIrqCountValue + 1'u64
+    return
+  var guard = irqLock()
+  let cur = int(currentTaskIdValue)
+  if tasks[cur].state != tsRunning:
+    irqUnlock(guard)
+    taskFail("yield from non-running task")
+  yieldCountValue = yieldCountValue + 1'u64
+  discard katanaTaskTrap()
+  irqUnlock(guard)
+
+proc taskBlockCurrent*(waiter: pointer) =
+  ## Block the current task until taskWakeAll(waiter). Caller must hold an
+  ## irqLock guard across this call; that guard is saved/restored per task and
+  ## remains held when the task resumes.
+  if not schedulerReady or irqInInterruptContext():
+    taskFail("block outside task context")
+  if irqRawDepth() == 0'u32:
+    taskFail("block requires an IRQ guard")
+  let cur = int(currentTaskIdValue)
+  if tasks[cur].state != tsRunning:
+    taskFail("block from non-running task")
+  tasks[cur].state = tsBlocked
+  tasks[cur].waitingOn = waiter
+  blockCountValue = blockCountValue + 1'u64
+  discard katanaTaskTrap()
+  tasks[cur].waitingOn = nil
+
+proc taskWakeAll*(waiter: pointer): uint64 =
+  ## Wake every task blocked on waiter. Caller must hold an IRQ guard.
+  if irqRawDepth() == 0'u32:
+    taskFail("wake requires an IRQ guard")
+  var woke = 0'u64
+  for i in 1 ..< MaxTasksInt:
+    if tasks[i].state == tsBlocked and tasks[i].waitingOn == waiter:
+      tasks[i].state = tsReady
+      tasks[i].waitingOn = nil
+      woke = woke + 1'u64
+  woke
+
+proc taskExit*() {.noreturn.} =
+  if not schedulerReady or irqInInterruptContext():
+    taskFail("exit outside task context")
+  let cur = int(currentTaskIdValue)
+  if cur <= 0:
+    taskFail("boot task cannot exit")
+  var guard = irqLock()
+  if tasks[cur].state != tsRunning:
+    irqUnlock(guard)
+    taskFail("exit from non-running task")
+  tasks[cur].state = tsDone
+  exitCountValue = exitCountValue + 1'u64
+  discard katanaTaskTrap()
+  taskFail("exited task resumed")
+
+proc schedTickCallback(ctx: pointer) {.nimcall.} =
+  discard ctx
+  preemptPending = true
+  preemptTickCountValue = preemptTickCountValue + 1'u64
+  if preemptEnabled:
+    preemptTickToken = timerScheduleAfter(preemptQuantumNs,
+      schedTickCallback, nil)
+
+proc taskEnablePreemption*(quantumNs: uint64): bool =
+  if not schedulerReady or not timerInitialized() or quantumNs == 0'u64:
+    return false
+  var guard = irqLock()
+  if preemptEnabled:
+    irqUnlock(guard)
+    return false
+  preemptQuantumNs = quantumNs
+  preemptPending = false
+  preemptEnabled = true
+  preemptTickToken = timerScheduleAfter(quantumNs, schedTickCallback, nil)
+  if preemptTickToken == 0'u32:
+    preemptEnabled = false
+    irqUnlock(guard)
+    return false
+  irqUnlock(guard)
+  true
+
+proc taskDisablePreemption*(): bool =
+  if not schedulerReady:
+    return false
+  var guard = irqLock()
+  let wasEnabled = preemptEnabled
+  preemptEnabled = false
+  preemptPending = false
+  if preemptTickToken != 0'u32:
+    discard timerCancel(preemptTickToken)
+    preemptTickToken = 0'u32
+  irqUnlock(guard)
+  wasEnabled
+
+proc pickNextReady(after: int): int =
+  for step in 1 .. MaxTasksInt:
+    let idx = (after + step) mod MaxTasksInt
+    if tasks[idx].state == tsReady:
+      return idx
+  -1
+
+proc scheduleFromTrap(frame: ptr ExceptionFrame,
+    preempted: bool): ptr ExceptionFrame =
+  # Called from ISR return with IF clear. All task/queue state is consistent.
+  let curId = int(currentTaskIdValue)
+  if tasks[curId].state != tsRunning and tasks[curId].state != tsBlocked and
+      tasks[curId].state != tsDone:
+    taskFail("trap return from unexpected task state")
+  let cur = addr tasks[curId]
+  cur.savedRsp = cast[uint64](frame)
+  cur.irqDepth = irqRawDepth()
+  cur.irqSavedFlags = irqRawSavedFlags()
+  if cur.state == tsRunning:
+    cur.state = tsReady
+
+  let nextId = pickNextReady(curId)
+  if nextId < 0:
+    taskFail("no runnable task")
+  if nextId == curId:
+    cur.state = tsRunning
+    return frame
+
+  let nxt = addr tasks[nextId]
+  nxt.state = tsRunning
+  currentTaskIdValue = TaskId(nextId)
+  irqSetRawState(nxt.irqDepth, nxt.irqSavedFlags)
+  switchCountValue = switchCountValue + 1'u64
+  if preempted:
+    preemptSwitchCountValue = preemptSwitchCountValue + 1'u64
+  cast[ptr ExceptionFrame](nxt.savedRsp)
+
+proc taskTrapReturnHook(frame: ptr ExceptionFrame,
+    vector: int): ptr ExceptionFrame {.nimcall.} =
+  if not schedulerReady:
+    return frame
+  if vector == int(YieldVector):
+    if irqInInterruptContext():
+      yieldInIrqCountValue = yieldInIrqCountValue + 1'u64
+      return frame
+    return scheduleFromTrap(frame, false)
+  if vector == int(TimerVector) and preemptPending:
+    preemptPending = false
+    if preemptEnabled:
+      return scheduleFromTrap(frame, true)
+  frame

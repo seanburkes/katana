@@ -121,6 +121,32 @@ katana_irq_restore:
     ret
 .size katana_irq_restore, .-katana_irq_restore
 
+/* Software yield trap: enters the ISR path with vector 0x22 and returns
+ * through whatever frame the scheduler chooses. */
+.global katana_task_trap
+.type katana_task_trap, @function
+katana_task_trap:
+    int $0x22
+    ret
+.size katana_task_trap, .-katana_task_trap
+
+/* Explicit SPSC publication ordering: store-release / load-acquire on x86-64. */
+.global katana_store_release_u32
+.type katana_store_release_u32, @function
+katana_store_release_u32:
+    movl %esi, (%rdi)
+    mfence
+    ret
+.size katana_store_release_u32, .-katana_store_release_u32
+
+.global katana_load_acquire_u32
+.type katana_load_acquire_u32, @function
+katana_load_acquire_u32:
+    movl (%rdi), %eax
+    lfence
+    ret
+.size katana_load_acquire_u32, .-katana_load_acquire_u32
+
 /* void katana_wait_irq(void): arm IF with interrupts masked on entry,
  * halt until one interrupt is delivered, then mask them again. STI defers
  * recognition until after HLT, closing the wakeup race. */
