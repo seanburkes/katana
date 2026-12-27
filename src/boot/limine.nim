@@ -17,6 +17,9 @@ const
   ExecutableAddressRequestId2 = 0x71ba76863cc55f63'u64
   ExecutableAddressRequestId3 = 0xb2644a48c516a487'u64
 
+  RsdpRequestId2 = 0xc5e77b6b397e7b43'u64
+  RsdpRequestId3 = 0x27637845accdcf3c'u64
+
   LimineRequestDecl =
     "__attribute__((used, aligned(8), section(\".limine_requests\"))) volatile $# $#"
 
@@ -45,6 +48,10 @@ type
     physicalBase*: uint64
     virtualBase*: uint64
 
+  LimineRsdpResponse* {.bycopy.} = object
+    revision*: uint64
+    address*: uint64
+
 static:
   doAssert sizeof(StartMarker) == 32
   doAssert sizeof(BaseRevision) == 24
@@ -54,6 +61,7 @@ static:
   doAssert sizeof(LimineMemmapEntry) == 24
   doAssert sizeof(LimineMemmapResponse) == 24
   doAssert sizeof(LimineExecutableAddressResponse) == 24
+  doAssert sizeof(LimineRsdpResponse) == 16
   doAssert alignof(BaseRevision) == 8
   doAssert alignof(RequestBlock) == 8
 
@@ -97,6 +105,15 @@ var executableAddressRequest* {.exportc, codegenDecl: LimineRequestDecl.}: Reque
   0'u64
 ]
 
+var rsdpRequest* {.exportc, codegenDecl: LimineRequestDecl.}: RequestBlock = [
+  LimineCommonMagic0,
+  LimineCommonMagic1,
+  RsdpRequestId2,
+  RsdpRequestId3,
+  0'u64,
+  0'u64
+]
+
 var limineEndMarker* {.exportc, codegenDecl: LimineRequestDecl.}: EndMarker = [
   0xadc0e0531bb10d03'u64,
   0x9572709f31764c62'u64
@@ -116,3 +133,6 @@ proc memmapResponse*(): ptr LimineMemmapResponse =
 
 proc executableAddressResponse*(): ptr LimineExecutableAddressResponse =
   cast[ptr LimineExecutableAddressResponse](executableAddressRequest[5])
+
+proc rsdpResponse*(): ptr LimineRsdpResponse =
+  cast[ptr LimineRsdpResponse](rsdpRequest[5])

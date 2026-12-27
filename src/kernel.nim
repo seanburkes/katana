@@ -1,13 +1,17 @@
 ## Katana kernel entry: bring up COM1, validate the Limine boot contract,
 ## install kernel-owned exception tables, validate physical memory, install
-## kernel-owned page tables, emit the success line exactly once, run any
-## compile-selected self-test, and halt forever.
+## kernel-owned page tables, discover ACPI/MADT, bring up the Local APIC,
+## calibrate and start the timer, emit the success line exactly once, run any
+## compile-selected self-test, and enter the interrupt-enabled idle loop.
 
 import ./serial
 import ./boot/limine
 import ./exceptions
 import ./memory
 import ./paging
+import ./acpi
+import ./apic
+import ./timer
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -35,7 +39,32 @@ proc kmain() {.exportc, cdecl.} =
   if pagingError != pgOk:
     bootFailPaging(pagingError)
 
+  let acpiError = acpiInit()
+  if acpiError != acOk:
+    bootFailAcpi(acpiError)
+
+  let info = madtInfo()
+  let apicError = apicInit(info.lapicPhys, info.bspApicId)
+  if apicError != apOk:
+    bootFailApic(apicError)
+
+  let intrTest = intrTestVariant()
+  if intrTest >= 0:
+    if not serial.writeString("KATANA: BOOT OK\n"):
+      katanaHalt()
+    runInterruptTest(intrTest)
+    katanaHalt()
+
+  let timerError = timerInit()
+  if timerError != teOk:
+    bootFailTimer(timerError)
+
   if not serial.writeString("KATANA: BOOT OK\n"):
+    katanaHalt()
+
+  let timeTest = timeTestVariant()
+  if timeTest >= 0:
+    runTimeTest(timeTest)
     katanaHalt()
 
   if memTestRequested():
@@ -49,4 +78,4 @@ proc kmain() {.exportc, cdecl.} =
   if pagingTest >= 0:
     runPagingTest(pagingTest)
 
-  katanaHalt()
+  idleForever()

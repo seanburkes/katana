@@ -126,5 +126,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-exceptions` | Build and boot the deliberate-exception test variants, asserting each normalized diagnostic once. |
 | `just test-memory` | Build and boot the physical-memory self-test, asserting `KATANA: MEM OK` once. |
 | `just test-paging` | Build and boot the paging self-test and expected-`#PF` variants, asserting each diagnostic once. |
+| `just test-interrupts` | Build and boot ACPI/APIC interrupt self-test and unhandled-vector variant, asserting each diagnostic once. |
+| `just test-time` | Build and boot the timer calibration/time self-test, asserting `KATANA: TIME OK` once. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

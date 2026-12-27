@@ -130,10 +130,10 @@ else
     else
         bad ".limine_requests address is 0x$lr_addr, expected 0xffffffff80000000"
     fi
-    if [[ "$lr_size" == "0000d8" ]]; then
-        ok ".limine_requests size 0xd8"
+    if [[ "$lr_size" == "00000108" || "$lr_size" == "000108" ]]; then
+        ok ".limine_requests size 0x108"
     else
-        bad ".limine_requests size is 0x$lr_size, expected 0xd8"
+        bad ".limine_requests size is 0x$lr_size, expected 0x108"
     fi
     if [[ "$lr_flags" == *W* && "$lr_flags" == *A* && "$lr_flags" != *X* ]]; then
         ok ".limine_requests is writable+alloc, not executable"
@@ -197,9 +197,9 @@ hdr "Limine requests"
 if objcopy --dump-section .limine_requests="$tmp/req.bin" "$elf" 2>/dev/null; then
     req_size="$(stat -c%s "$tmp/req.bin")"
     req_words="$(od -An -tx8 -v "$tmp/req.bin" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
-    expected_words="f6b8f4b39de7d1ae fab91a6940fcb9cf 785c6ed015d3e316 181e920a7852b9d9 f9562b2d5c95a6c8 6a7b384944536bdc 0000000000000006 c7b1dd30df4c8b88 0a82e883a194f07b 48dcf1cb8ad2b852 63984e959a98244b 0000000000000000 0000000000000000 c7b1dd30df4c8b88 0a82e883a194f07b 67cf3d9d378a806f e304acdfc50c3c62 0000000000000000 0000000000000000 c7b1dd30df4c8b88 0a82e883a194f07b 71ba76863cc55f63 b2644a48c516a487 0000000000000000 0000000000000000 adc0e0531bb10d03 9572709f31764c62"
-    if [[ "$req_size" == "216" && "$req_words" == "$expected_words" ]]; then
-        ok "start marker, base revision tag (6), HHDM/memmap/executable-address requests, end marker in order"
+    expected_words="f6b8f4b39de7d1ae fab91a6940fcb9cf 785c6ed015d3e316 181e920a7852b9d9 f9562b2d5c95a6c8 6a7b384944536bdc 0000000000000006 c7b1dd30df4c8b88 0a82e883a194f07b 48dcf1cb8ad2b852 63984e959a98244b 0000000000000000 0000000000000000 c7b1dd30df4c8b88 0a82e883a194f07b 67cf3d9d378a806f e304acdfc50c3c62 0000000000000000 0000000000000000 c7b1dd30df4c8b88 0a82e883a194f07b 71ba76863cc55f63 b2644a48c516a487 0000000000000000 0000000000000000 c7b1dd30df4c8b88 0a82e883a194f07b c5e77b6b397e7b43 27637845accdcf3c 0000000000000000 0000000000000000 adc0e0531bb10d03 9572709f31764c62"
+    if [[ "$req_size" == "264" && "$req_words" == "$expected_words" ]]; then
+        ok "start marker, base revision tag (6), HHDM/memmap/executable-address/RSDP requests, end marker in order"
     else
         bad "request bytes mismatch (size=$req_size, words=$req_words)"
     fi
@@ -285,7 +285,7 @@ else
     while IFS= read -r inp; do
         [[ -n "$inp" ]] || continue
         case "$inp" in
-            build/start.o|build/isr.o|build/paging.o|build/nimcache/@*.nim.o) ;;
+            build/start.o|build/isr.o|build/paging.o|build/apic.o|build/nimcache/@*.nim.o) ;;
             *) bad "unexpected link input in map: $inp"; bad_input=1 ;;
         esac
     done <<<"$map_inputs"

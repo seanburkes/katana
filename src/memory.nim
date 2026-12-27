@@ -263,6 +263,15 @@ proc isHhdmMapped*(phys, size: uint64): bool =
     return false
   true
 
+proc isHhdmPointerMapped*(pointerValue, size: uint64): bool =
+  ## True when [pointerValue, pointerValue + size) is an HHDM virtual range
+  ## covered by the validated Limine memory map.
+  if pointerValue == 0'u64 or size == 0'u64:
+    return false
+  if pointerValue < hhdmOffsetValue:
+    return false
+  isHhdmMapped(pointerValue - hhdmOffsetValue, size)
+
 proc physToVirt*(phys, size: uint64, outVirt: var uint64): bool =
   if not isHhdmMapped(phys, size):
     return false

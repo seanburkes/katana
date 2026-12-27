@@ -1,8 +1,10 @@
-## Kernel-owned GDT, TSS, IDT, and CPU exception dispatch.
+## Kernel-owned GDT, TSS, IDT, CPU exception dispatch, and external-vector
+## handler dispatch.
 ##
 ## The descriptor tables live in kernel .bss (or .data/.rodata for the stub
-## table in src/boot/isr.S).  External interrupts stay disabled: only CPU
-## exceptions are routed through the IDT.
+## table in src/boot/isr.S).  Vectors 0-31 route CPU exceptions; vectors
+## 32-255 route external interrupts to registered handlers.  Interrupt gates
+## clear IF on entry, so handlers run with maskable interrupts disabled.
 
 import ./serial
 
@@ -16,6 +18,10 @@ const
 
   IdtInterruptGate = 0x8E'u64
 
+  TimerVector* = 0x20'u8
+  SelfIpiVector* = 0x21'u8
+  SpuriousVector* = 0xFF'u8
+
   KatanaExcTest {.intdefine.} = -1
 
 type
@@ -28,6 +34,8 @@ type
     cs*: uint64
     rflags*: uint64
 
+  IrqHandler* = proc(frame: ptr ExceptionFrame) {.nimcall.}
+
 static:
   doAssert sizeof(ExceptionFrame) == 160
 
@@ -35,15 +43,43 @@ var
   katanaGdt {.align: 16.}: array[5, uint64]
   katanaTss {.align: 16.}: array[TssSize, uint8]
   katanaIdt {.align: 16.}: array[256, array[2, uint64]]
+  irqHandlers: array[256, IrqHandler]
 
 var katanaDfStackTop {.importc: "katana_df_stack_top".}: uint8
-var katanaIsrStubTable {.importc: "katana_isr_stub_table".}: array[32, uint64]
+var katanaIsrStubTable {.importc: "katana_isr_stub_table".}: array[256, uint64]
 
 proc katanaLoadGdt(gdtr: ptr uint8) {.importc: "katana_load_gdt", cdecl.}
 proc katanaLoadTss(selector: uint16) {.importc: "katana_load_tss", cdecl.}
 proc katanaLoadIdt(idtr: ptr uint8) {.importc: "katana_load_idt", cdecl.}
 proc katanaReadCr2(): uint64 {.importc: "katana_read_cr2", cdecl.}
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
+proc katanaCli() {.importc: "katana_cli", cdecl.}
+proc katanaSti() {.importc: "katana_sti", cdecl.}
+proc katanaIrqSave(): uint64 {.importc: "katana_irq_save", cdecl.}
+proc katanaIrqRestore(flags: uint64)
+  {.importc: "katana_irq_restore", cdecl.}
+proc katanaWaitIrq() {.importc: "katana_wait_irq", cdecl.}
+proc katanaIdleForever() {.importc: "katana_idle_forever", noreturn.}
+
+proc irqDisable*() {.inline.} =
+  katanaCli()
+
+proc irqEnable*() {.inline.} =
+  katanaSti()
+
+proc irqSave*(): uint64 {.inline.} =
+  katanaIrqSave()
+
+proc irqRestore*(flags: uint64) {.inline.} =
+  katanaIrqRestore(flags)
+
+proc waitForInterrupt*() {.inline.} =
+  ## Enter sti; hlt; cli and return after one interrupt is delivered.
+  katanaWaitIrq()
+
+proc idleForever*() {.noreturn.} =
+  ## Normal kernel idle loop: enable interrupts and halt between them.
+  katanaIdleForever()
 
 proc katanaTestBreakpoint(): uint64 {.importc: "katana_test_breakpoint", cdecl.}
 proc katanaTestUd2() {.importc: "katana_test_ud2", cdecl.}
@@ -112,7 +148,7 @@ proc exceptionsInit*() =
   katanaLoadTss(TssSelector)
 
   clearBytes(cast[ptr uint8](addr katanaIdt[0]), sizeof(katanaIdt))
-  for vector in 0 ..< 32:
+  for vector in 0 ..< 256:
     let ist = if vector == 8: DfIstIndex else: 0'u64
     setGate(vector, katanaIsrStubTable[vector], ist)
 
@@ -142,19 +178,42 @@ proc writeHex64*(value: uint64) =
     discard serial.writeByte(digit)
     shift -= 4
 
+proc registerIrqHandler*(vector: int, handler: IrqHandler): bool =
+  ## Register a handler for an external vector (32-255). Returns false for
+  ## exception vectors or out-of-range vectors.
+  if vector < 32 or vector > 255:
+    return false
+  irqHandlers[vector] = handler
+  true
+
+proc idtGatePresent*(vector: int): bool =
+  if vector < 0 or vector > 255:
+    return false
+  katanaIdt[vector][0] != 0'u64 or katanaIdt[vector][1] != 0'u64
+
 proc katanaExceptionDispatch(frame: ptr ExceptionFrame)
     {.exportc: "katanaExceptionDispatch", cdecl.} =
-  let vector = uint32(frame.vector)
+  let vector = int(frame.vector)
+  if vector >= 32:
+    let handler = irqHandlers[vector]
+    if handler.isNil:
+      discard serial.writeString("KATANA: IRQ ")
+      writeDec(uint32(vector))
+      discard serial.writeString(" UNHANDLED\n")
+      katanaHalt()
+    handler(frame)
+    return
+
   discard serial.writeString("KATANA: EXC ")
-  writeDec(vector)
+  writeDec(uint32(vector))
   discard serial.writeByte(uint8(ord(' ')))
   writeHex64(frame.errorCode)
-  if vector == 14'u32:
+  if vector == 14:
     discard serial.writeString(" cr2=")
     writeHex64(katanaReadCr2())
   discard serial.writeString("\n")
 
-  if vector == 3'u32:
+  if vector == 3:
     return                    # #BP is a trap: return through iretq
   katanaHalt()
 
@@ -172,12 +231,18 @@ proc runExceptionTest*(which: int) =
   of 6:
     katanaTestUd2()
   of 8:
-    # Remove the #GP gate, then trigger #GP: delivering it raises #DF, which
-    # runs on IST1.
+    # Remove the #GP gate and the vector-0x80 gate used by katanaTestGp (all
+    # external vectors now have gates), then trigger #GP: delivering it raises
+    # #DF, which runs on IST1.
     katanaIdt[13][0] = 0'u64
     katanaIdt[13][1] = 0'u64
+    katanaIdt[0x80][0] = 0'u64
+    katanaIdt[0x80][1] = 0'u64
     katanaTestGp()
   of 13:
+    # Clear the vector-0x80 gate so int 0x80 raises #GP with error code 0x402.
+    katanaIdt[0x80][0] = 0'u64
+    katanaIdt[0x80][1] = 0'u64
     katanaTestGp()
   of 14:
     katanaTestPf()

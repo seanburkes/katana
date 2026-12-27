@@ -156,7 +156,7 @@ build:
     nimlib="$(cd "$(dirname "$nim_bin")/../lib" && pwd)"
     [[ -f "$nimlib/nimbase.h" ]] || { echo "build: nimbase.h not found under $nimlib" >&2; exit 1; }
 
-    rm -rf build/nimcache build/start.o build/isr.o build/paging.o build/kernel.elf build/kernel.map build/katana.img
+    rm -rf build/nimcache build/start.o build/isr.o build/paging.o build/apic.o build/kernel.elf build/kernel.map build/katana.img
     mkdir -p build
 
     nim_defs=()
@@ -189,9 +189,13 @@ build:
         -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
         -c src/boot/paging.S -o build/paging.o
 
+    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie \
+        -mno-red-zone -mcmodel=kernel -fno-asynchronous-unwind-tables -g \
+        -c src/boot/apic.S -o build/apic.o
+
     ld.lld -nostdlib -static -z max-page-size=0x1000 -z noexecstack --gc-sections \
         -T linker.ld --Map=build/kernel.map build/start.o build/isr.o build/paging.o \
-        build/nimcache/*.o -o build/kernel.elf
+        build/apic.o build/nimcache/*.o -o build/kernel.elf
 
     tools/boot/mkimage.sh
 
@@ -218,6 +222,14 @@ test-memory:
 # Build and boot paging self-test and expected-#PF variants, asserting each line.
 test-paging:
     @tools/boot/test-paging.sh
+
+# Build and boot ACPI/APIC interrupt self-test, asserting KATANA: INTR OK once.
+test-interrupts:
+    @tools/boot/test-interrupts.sh
+
+# Build and boot timer calibration/time self-test, asserting KATANA: TIME OK once.
+test-time:
+    @tools/boot/test-time.sh
 
 # Run the fast checks before a commit: build, ELF contract, boot smoke.
 check:
