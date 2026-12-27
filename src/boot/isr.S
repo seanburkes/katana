@@ -416,6 +416,15 @@ ISR_NOERR 255
  * restore and return through iretq. r12 holds the frame pointer across the
  * call (it is itself saved in the frame and restored by the pops below). */
 katana_isr_common:
+    /* Capture a TSC timestamp before saving the interrupted GPRs. */
+    pushq %rax
+    pushq %rdx
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq %rax, katana_isr_entry_tsc(%rip)
+    popq %rdx
+    popq %rax
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -721,6 +730,10 @@ katana_isr_stub_table:
     .quad katana_isr_255
 
 .section .bss
+.balign 8
+.global katana_isr_entry_tsc
+katana_isr_entry_tsc:
+    .quad 0
 .balign 16
 .global katana_df_stack
 katana_df_stack:

@@ -1,12 +1,21 @@
-## Kernel-owned GDT, TSS, IDT, CPU exception dispatch, and external-vector
-## handler dispatch.
+## Kernel-owned GDT, TSS, IDT, CPU exception dispatch, external-vector
+## dispatch, and the interrupt-safety contract.
 ##
-## The descriptor tables live in kernel .bss (or .data/.rodata for the stub
-## table in src/boot/isr.S).  Vectors 0-31 route CPU exceptions; vectors
-## 32-255 route external interrupts to registered handlers.  Interrupt gates
-## clear IF on entry, so handlers run with maskable interrupts disabled.
+## Vectors 0-31 route CPU exceptions; vectors 32-255 route external interrupts
+## to registered handlers. Interrupt gates clear IF on entry, so dispatch and
+## handlers run with maskable interrupts disabled. The guard API
+## (`irqLock`/`irqUnlock`) is nesting-aware and restores the outermost saved IF
+## state; audit counters make contract violations observable.
+##
+## ISR contract (registered external handlers and timer callbacks):
+## - runs with IF clear; never enable interrupts or call waitForInterrupt;
+## - bounded work only: no serial output, allocation, or unbounded loops;
+## - EOI only for an acknowledged real vector via apicEoi();
+## - timer callbacks run inside the timer ISR before that EOI, so they must
+##   obey the same bounded, interrupt-disabled rules.
 
 import ./serial
+import ./telemetry
 
 const
   KernelCodeSelector* = 0x08'u16
@@ -22,6 +31,8 @@ const
   SelfIpiVector* = 0x21'u8
   SpuriousVector* = 0xFF'u8
 
+  RflagsInterruptEnable = 1'u64 shl 9
+
   KatanaExcTest {.intdefine.} = -1
 
 type
@@ -36,6 +47,24 @@ type
 
   IrqHandler* = proc(frame: ptr ExceptionFrame) {.nimcall.}
 
+  IrqGuard* = object
+    active*: bool
+    depth*: uint32
+
+  IrqAudit* = object
+    depth*: uint32
+    maxDepth*: uint32
+    lockCount*: uint64
+    unlockCount*: uint64
+    unbalancedUnlocks*: uint64
+    waitWhileMasked*: uint64
+    waitInIrq*: uint64
+    eoiViolations*: uint64
+    duplicateRegistrations*: uint64
+    exceptionRegistrations*: uint64
+    nestedIrqEntries*: uint64
+    irqWhileLockedEntries*: uint64
+
 static:
   doAssert sizeof(ExceptionFrame) == 160
 
@@ -45,40 +74,118 @@ var
   katanaIdt {.align: 16.}: array[256, array[2, uint64]]
   irqHandlers: array[256, IrqHandler]
 
+  irqDepthValue {.volatile.}: uint32 = 0
+  irqSavedFlagsValue {.volatile.}: uint64 = 0
+  irqMaxDepthValue {.volatile.}: uint32 = 0
+  irqLockCount {.volatile.}: uint64 = 0
+  irqUnlockCount {.volatile.}: uint64 = 0
+  irqUnbalancedUnlocks {.volatile.}: uint64 = 0
+  irqWaitWhileMasked {.volatile.}: uint64 = 0
+  irqWaitInIrq {.volatile.}: uint64 = 0
+  irqEoiViolations {.volatile.}: uint64 = 0
+  irqDuplicateRegistrations {.volatile.}: uint64 = 0
+  irqExceptionRegistrations {.volatile.}: uint64 = 0
+  irqNestedIrqEntries {.volatile.}: uint64 = 0
+  irqWhileLockedEntries {.volatile.}: uint64 = 0
+  irqContextDepthValue {.volatile.}: uint32 = 0
+  irqCurrentVectorValue {.volatile.}: int32 = -1
+
 var katanaDfStackTop {.importc: "katana_df_stack_top".}: uint8
 var katanaIsrStubTable {.importc: "katana_isr_stub_table".}: array[256, uint64]
+var katanaIsrEntryTsc {.importc: "katana_isr_entry_tsc".}: uint64
 
 proc katanaLoadGdt(gdtr: ptr uint8) {.importc: "katana_load_gdt", cdecl.}
 proc katanaLoadTss(selector: uint16) {.importc: "katana_load_tss", cdecl.}
 proc katanaLoadIdt(idtr: ptr uint8) {.importc: "katana_load_idt", cdecl.}
 proc katanaReadCr2(): uint64 {.importc: "katana_read_cr2", cdecl.}
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
-proc katanaCli() {.importc: "katana_cli", cdecl.}
-proc katanaSti() {.importc: "katana_sti", cdecl.}
 proc katanaIrqSave(): uint64 {.importc: "katana_irq_save", cdecl.}
 proc katanaIrqRestore(flags: uint64)
   {.importc: "katana_irq_restore", cdecl.}
+proc katanaReadRflags(): uint64 {.importc: "katana_read_rflags", cdecl.}
+proc katanaRdtsc(): uint64 {.importc: "katana_rdtsc", cdecl.}
 proc katanaWaitIrq() {.importc: "katana_wait_irq", cdecl.}
 proc katanaIdleForever() {.importc: "katana_idle_forever", noreturn.}
 
-proc irqDisable*() {.inline.} =
-  katanaCli()
+proc readTsc*(): uint64 {.inline.} =
+  katanaRdtsc()
 
-proc irqEnable*() {.inline.} =
-  katanaSti()
+proc irqsEnabled*(): bool {.inline.} =
+  (katanaReadRflags() and RflagsInterruptEnable) != 0'u64
 
-proc irqSave*(): uint64 {.inline.} =
-  katanaIrqSave()
+proc irqLock*(): IrqGuard =
+  ## Nesting-aware interrupt guard. Disables maskable interrupts and restores
+  ## the outer saved IF state only when the outermost guard is released.
+  let flags = katanaIrqSave()
+  if irqDepthValue == 0'u32:
+    irqSavedFlagsValue = flags
+  irqDepthValue = irqDepthValue + 1'u32
+  if irqDepthValue > irqMaxDepthValue:
+    irqMaxDepthValue = irqDepthValue
+  irqLockCount = irqLockCount + 1'u64
+  IrqGuard(active: true, depth: irqDepthValue)
 
-proc irqRestore*(flags: uint64) {.inline.} =
-  katanaIrqRestore(flags)
+proc irqUnlock*(guard: var IrqGuard) =
+  let currentFlags = katanaIrqSave()
+  if not guard.active or guard.depth == 0'u32 or
+      guard.depth != irqDepthValue:
+    irqUnbalancedUnlocks = irqUnbalancedUnlocks + 1'u64
+    guard.active = false
+    katanaIrqRestore(currentFlags)
+    return
+  guard.active = false
+  irqDepthValue = irqDepthValue - 1'u32
+  irqUnlockCount = irqUnlockCount + 1'u64
+  if irqDepthValue == 0'u32:
+    katanaIrqRestore(irqSavedFlagsValue)
+  # While an outer guard remains, interrupts stay disabled.
 
-proc waitForInterrupt*() {.inline.} =
+proc irqAuditSnapshot*(): IrqAudit =
+  var guard = irqLock()
+  result.depth = irqDepthValue - 1'u32
+  result.maxDepth = irqMaxDepthValue
+  result.lockCount = irqLockCount
+  result.unlockCount = irqUnlockCount
+  result.unbalancedUnlocks = irqUnbalancedUnlocks
+  result.waitWhileMasked = irqWaitWhileMasked
+  result.waitInIrq = irqWaitInIrq
+  result.eoiViolations = irqEoiViolations
+  result.duplicateRegistrations = irqDuplicateRegistrations
+  result.exceptionRegistrations = irqExceptionRegistrations
+  result.nestedIrqEntries = irqNestedIrqEntries
+  result.irqWhileLockedEntries = irqWhileLockedEntries
+  irqUnlock(guard)
+
+proc irqInInterruptContext*(): bool {.inline.} =
+  irqContextDepthValue != 0'u32
+
+proc irqOffDepth*(): uint32 {.inline.} =
+  irqDepthValue
+
+proc irqCurrentVector*(): int {.inline.} =
+  int(irqCurrentVectorValue)
+
+proc irqValidateEoi*(): bool =
+  if irqContextDepthValue == 0'u32 or irqCurrentVectorValue < 32'i32 or
+      irqCurrentVectorValue == int32(SpuriousVector):
+    irqEoiViolations = irqEoiViolations + 1'u64
+    return false
+  true
+
+proc waitForInterrupt*() =
   ## Enter sti; hlt; cli and return after one interrupt is delivered.
+  ## Refuses to run while a guard is held or inside interrupt context, where
+  ## enabling interrupts or halting would violate the safety contract.
+  if irqDepthValue != 0'u32:
+    irqWaitWhileMasked = irqWaitWhileMasked + 1'u64
+    return
+  if irqContextDepthValue != 0'u32:
+    irqWaitInIrq = irqWaitInIrq + 1'u64
+    return
   katanaWaitIrq()
 
 proc idleForever*() {.noreturn.} =
-  ## Normal kernel idle loop: enable interrupts and halt between them.
+  ## Minimal interrupt-enabled idle loop for paths without timer setup.
   katanaIdleForever()
 
 proc katanaTestBreakpoint(): uint64 {.importc: "katana_test_breakpoint", cdecl.}
@@ -179,9 +286,15 @@ proc writeHex64*(value: uint64) =
     shift -= 4
 
 proc registerIrqHandler*(vector: int, handler: IrqHandler): bool =
-  ## Register a handler for an external vector (32-255). Returns false for
-  ## exception vectors or out-of-range vectors.
-  if vector < 32 or vector > 255:
+  ## Register a handler for an external vector (32-255). Refuses exception or
+  ## out-of-range vectors, nil handlers, and duplicate claims.
+  if vector < 0 or vector > 255 or handler.isNil:
+    return false
+  if vector < 32:
+    irqExceptionRegistrations = irqExceptionRegistrations + 1'u64
+    return false
+  if not irqHandlers[vector].isNil:
+    irqDuplicateRegistrations = irqDuplicateRegistrations + 1'u64
     return false
   irqHandlers[vector] = handler
   true
@@ -193,7 +306,18 @@ proc idtGatePresent*(vector: int): bool =
 
 proc katanaExceptionDispatch(frame: ptr ExceptionFrame)
     {.exportc: "katanaExceptionDispatch", cdecl.} =
+  let entryTsc = katanaIsrEntryTsc
   let vector = int(frame.vector)
+  let previousContext = irqContextDepthValue
+  let previousVector = irqCurrentVectorValue
+  if vector >= 32:
+    if previousContext != 0'u32:
+      irqNestedIrqEntries = irqNestedIrqEntries + 1'u64
+    if irqDepthValue != 0'u32:
+      irqWhileLockedEntries = irqWhileLockedEntries + 1'u64
+  irqContextDepthValue = irqContextDepthValue + 1'u32
+  irqCurrentVectorValue = int32(vector)
+
   if vector >= 32:
     let handler = irqHandlers[vector]
     if handler.isNil:
@@ -202,6 +326,10 @@ proc katanaExceptionDispatch(frame: ptr ExceptionFrame)
       discard serial.writeString(" UNHANDLED\n")
       katanaHalt()
     handler(frame)
+    let exitTsc = readTsc()
+    telemetryRecord(vector, entryTsc, exitTsc)
+    irqCurrentVectorValue = previousVector
+    irqContextDepthValue = previousContext
     return
 
   discard serial.writeString("KATANA: EXC ")
@@ -214,6 +342,8 @@ proc katanaExceptionDispatch(frame: ptr ExceptionFrame)
   discard serial.writeString("\n")
 
   if vector == 3:
+    irqCurrentVectorValue = previousVector
+    irqContextDepthValue = previousContext
     return                    # #BP is a trap: return through iretq
   katanaHalt()
 

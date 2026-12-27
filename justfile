@@ -231,6 +231,10 @@ test-interrupts:
 test-time:
     @tools/boot/test-time.sh
 
+# Build and boot interrupt-safety/telemetry self-test, asserting IRQSAFE OK once.
+test-irqsafety:
+    @tools/boot/test-irqsafety.sh
+
 # Run the fast checks before a commit: build, ELF contract, boot smoke.
 check:
     #!/usr/bin/env bash

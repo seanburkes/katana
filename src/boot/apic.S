@@ -89,10 +89,29 @@ katana_hlt:
 .type katana_irq_save, @function
 katana_irq_save:
     pushfq
-    popq %rax
     cli
+    popq %rax
     ret
 .size katana_irq_save, .-katana_irq_save
+
+.global katana_read_rflags
+.type katana_read_rflags, @function
+katana_read_rflags:
+    pushfq
+    popq %rax
+    ret
+.size katana_read_rflags, .-katana_read_rflags
+
+/* uint64_t katana_rdtsc(void): ordered timestamp counter read. */
+.global katana_rdtsc
+.type katana_rdtsc, @function
+katana_rdtsc:
+    lfence
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    ret
+.size katana_rdtsc, .-katana_rdtsc
 
 .global katana_irq_restore
 .type katana_irq_restore, @function

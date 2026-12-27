@@ -95,9 +95,15 @@ proc regRead(offset: uint32): uint32 {.inline.} =
 proc regWrite(offset: uint32, value: uint32) {.inline.} =
   mmioWrite32(lapicBaseVa + uint64(offset), value)
 
-proc apicEoi*() {.inline.} =
-  if apicReady:
-    regWrite(RegEoi, 0'u32)
+proc apicEoi*(): bool {.inline.} =
+  ## Write EOI only from an acknowledged real-interrupt handler. Misuse is
+  ## recorded by the interrupt-safety audit instead of corrupting EOI state.
+  if not apicReady:
+    return false
+  if not irqValidateEoi():
+    return false
+  regWrite(RegEoi, 0'u32)
+  true
 
 proc spuriousIrq(frame: ptr ExceptionFrame) {.nimcall.} =
   ## Spurious interrupts are not entered in the ISR and need no EOI.
@@ -107,7 +113,7 @@ proc selfIpiIrq(frame: ptr ExceptionFrame) {.nimcall.} =
   if frame.vector != uint64(SelfIpiVector):
     selfIpiVectorBad = true
   selfIpiCount = selfIpiCount + 1'u64
-  apicEoi()
+  discard apicEoi()
 
 proc picMaskAll*(): bool =
   outb(PicMasterData, 0xFF'u8)
@@ -272,11 +278,8 @@ proc intrTestFail(reason: string) {.noreturn.} =
   katanaHalt()
 
 proc runInterruptSelfTest() =
-  let flags = irqSave()
-  if (flags and (1'u64 shl 9)) != 0'u64:
-    irqRestore(flags)
+  if irqsEnabled():
     intrTestFail("IF is set before interrupt self-test")
-  irqRestore(flags)
   if not apicInitialized():
     intrTestFail("Local APIC is not initialized")
   if not acpiInitialized():

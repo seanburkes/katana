@@ -12,6 +12,7 @@ import ./paging
 import ./acpi
 import ./apic
 import ./timer
+import ./irqsafety
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -67,6 +68,11 @@ proc kmain() {.exportc, cdecl.} =
     runTimeTest(timeTest)
     katanaHalt()
 
+  let irqSafetyTest = irqSafetyTestVariant()
+  if irqSafetyTest >= 0:
+    runIrqSafetyTest(irqSafetyTest)
+    katanaHalt()
+
   if memTestRequested():
     runMemorySelfTest()
 
@@ -78,4 +84,4 @@ proc kmain() {.exportc, cdecl.} =
   if pagingTest >= 0:
     runPagingTest(pagingTest)
 
-  idleForever()
+  timerIdleLoop()
