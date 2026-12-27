@@ -11,9 +11,10 @@ specifications.
 
 ## Current Katana baseline
 
-The completed hardware-subsystems milestone
-(`docs/tutorial/08-hardware-subsystems-and-virtio.md`) gives us the first
-end-to-end device path:
+The completed hardware-subsystems, DMA-authority, and IRQ/MSI-X milestones
+(`docs/tutorial/08-hardware-subsystems-and-virtio.md`,
+`docs/tutorial/09-dma-lease-epochs.md`, and
+`docs/tutorial/10-irq-ownership-and-msix.md`) give us the device path:
 
 - **Framebuffer (`src/framebuffer.nim`).** The Limine framebuffer response is
   validated as untrusted HHDM data; mode, pitch, masks, and a type-7 memory-map
@@ -36,10 +37,33 @@ end-to-end device path:
   BARs are mapped at fixed per-bar VAs (`0x5200000000 + bar * 0x1000000`). One
   static split virtqueue of size 8 is used with five leased frames (descriptor,
   available, used, request header/status, data). One 512-byte sector request is
-  in flight at a time; completion is polled from `used.idx` with explicit
-  acquire/release helpers and a bounded spin count. Device reset (status 0) is
-  performed before releasing frames. No interrupts, flush, indirect
-  descriptors, scatter-gather, multiqueue, or hot-unplug exist.
+  in flight at a time. Poll mode remains the default: completion is observed by
+  spinning on `used.idx` with explicit acquire/release helpers and a bounded
+  spin count. Interrupt mode is explicit (`vbmInterrupt`): it claims one IRQ
+  object, programs MSI-X vector 0 for queue 0 (`queue_msix_vector = 0` read
+  back, `msix_config = 0xFFFF`), keeps the vector masked until the handler and
+  queue are ready, and unmasks only after `DRIVER_OK`. The top half reads the
+  virtio ISR status and enqueues a deferred completion item; task context
+  observes the used entry, completes DMA chain references, validates status,
+  and copies data. Device reset (status 0) is still performed before releasing
+  frames, and teardown quiesces a pending vector before unregistering its
+  handler. There is still no flush, indirect descriptor, scatter-gather,
+  multiqueue, multi-inflight request, or hot-unplug support.
+- **IRQ ownership, MSI-X, and deferred work (`src/irq.nim`, `src/msix.nim`,
+  `src/deferred.nim`, `src/pci.nim`, `src/exceptions.nim`).** A fixed pool of
+  external vectors (`0x40-0x5F`) is claimed through IRQ objects with one owner,
+  explicit `masked -> active -> masked -> release` lifecycle, mask/unmask hooks,
+  stale-handle rejection, vector reuse only after release, and an IRQ-owned EOI
+  around the top-half handler. Audit counters record duplicate claims, bad
+  transitions, stale handles, hook failures, masked deliveries, handler calls,
+  and top-half duration. PCI MSI-X capability parsing validates table/PBA
+  BARs, maps only the table pages at a per-BDF fixed VA, and programs/masks one
+  vector with readback plus function enable/disable and INTx disable. The
+  deferred queue is capacity 16, allocation-free, IRQ-safe on enqueue (including
+  from an ISR), reports overflow, drains FIFO in task context, and wakes a task
+  blocked on an empty queue. Still absent: I/O APIC or non-MSI-X MSI, multiple
+  device vectors/queues, per-vector budgets, and scheduler-integrated blocking
+  I/O waits beyond the existing `sti; hlt` helper.
 - **DMA ownership (`src/memory.nim`, `src/dmaauthority.nim`).** A static
   64-slot lease table hands out epoch-tagged `(phys, epoch)` tokens and tracks
   each frame's authority state (`Free`, `Leased`, `Queued`, `Retiring`,
@@ -58,9 +82,10 @@ end-to-end device path:
   automated timeout reset, and no deferral of frees outside the driver's own
   reset path.
 - **Platform.** Single-CPU x86-64, QEMU `q35`/OVMF, preemptive tasks and SPSC
-  message queues, one-shot APIC timer, xAPIC, no I/O APIC/MSI/MSI-X, no user
-  mode, no address spaces, no SMP, and no capability enforcement. Normal boot
-  remains silent on COM1 (`BOOT OK` once) and does not initialize devices.
+  message queues, one-shot APIC timer, xAPIC with MSI-X on one virtio-blk queue
+  vector, no I/O APIC/MSI, no user mode, no address spaces, no SMP, and no
+  capability enforcement. Normal boot remains silent on COM1 (`BOOT OK` once)
+  and does not initialize devices.
 
 Good targets must stay static/allocated-bounded (or explicitly define frame
 ownership), be testable under QEMU with disposable images, and name the

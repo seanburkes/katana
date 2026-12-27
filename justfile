@@ -257,6 +257,10 @@ test-sched:
 test-hw:
     @tools/boot/test-hw.sh
 
+# Build and boot IRQ ownership, deferred-work, and MSI-X virtio-blk self-tests.
+test-irq:
+    @tools/boot/test-irq.sh
+
 # Build and boot the DMA lease authority model/allocator self-test.
 test-leases:
     @tools/boot/test-leases.sh

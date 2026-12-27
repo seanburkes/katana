@@ -18,6 +18,7 @@ import ./concurrency
 import ./schedtest
 import ./hwtest
 import ./leasetest
+import ./irqtest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -98,6 +99,11 @@ proc kmain() {.exportc, cdecl.} =
   let leaseTest = leaseTestVariant()
   if leaseTest >= 0:
     runLeaseTest(leaseTest)
+    katanaHalt()
+
+  let irqTest = irqTestVariant()
+  if irqTest >= 0:
+    runIrqTest(irqTest)
     katanaHalt()
 
   if memTestRequested():

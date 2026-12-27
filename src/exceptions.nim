@@ -47,6 +47,7 @@ type
     rflags*: uint64
 
   IrqHandler* = proc(frame: ptr ExceptionFrame) {.nimcall.}
+  IrqWaitPredicate* = proc(ctx: pointer): bool {.nimcall.}
   TrapReturnHook* = proc(frame: ptr ExceptionFrame,
     vector: int): ptr ExceptionFrame {.nimcall.}
 
@@ -206,6 +207,27 @@ proc waitForInterrupt*() =
     return
   katanaWaitIrq()
 
+proc waitForInterruptUnless*(ready: IrqWaitPredicate,
+    ctx: pointer): bool =
+  ## Check `ready(ctx)` with maskable interrupts disabled and, if false, run
+  ## one `sti; hlt; cli` wait before restoring the caller's interrupt state.
+  ## Closing the check/sleep window under `cli` prevents a lost wakeup when the
+  ## caller entered with IF set. Returns true only when the pre-wait check was
+  ## already ready; callers loop and re-check after a false result.
+  if irqDepthValue != 0'u32:
+    irqWaitWhileMasked = irqWaitWhileMasked + 1'u64
+    return not ready.isNil and ready(ctx)
+  if irqContextDepthValue != 0'u32:
+    irqWaitInIrq = irqWaitInIrq + 1'u64
+    return not ready.isNil and ready(ctx)
+  let flags = katanaIrqSave()
+  if not ready.isNil and ready(ctx):
+    katanaIrqRestore(flags)
+    return true
+  katanaWaitIrq()
+  katanaIrqRestore(flags)
+  false
+
 proc idleForever*() {.noreturn.} =
   ## Minimal interrupt-enabled idle loop for paths without timer setup.
   katanaIdleForever()
@@ -323,6 +345,18 @@ proc registerIrqHandler*(vector: int, handler: IrqHandler): bool =
     return false
   irqHandlers[vector] = handler
   true
+
+proc unregisterIrqHandler*(vector: int): bool =
+  ## Release a previously registered external vector handler. Higher layers
+  ## must quiesce the interrupt source before calling this.
+  if vector < 32 or vector > 255 or irqHandlers[vector].isNil:
+    return false
+  irqHandlers[vector] = nil
+  true
+
+proc irqEntryTsc*(): uint64 {.inline.} =
+  ## Timestamp captured at ISR entry before register saves.
+  katanaIsrEntryTsc
 
 proc idtGatePresent*(vector: int): bool =
   if vector < 0 or vector > 255:

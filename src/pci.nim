@@ -14,10 +14,12 @@ const
   MaxPciDevices* = 64
   MaxPciCaps* = 32
   PciCapIdVendor = 0x09'u8
+  PciCapIdMsix* = 0x11'u8
   PciStatusCapList = 0x10'u16
   PciCommandIo* = 0x1'u16
   PciCommandMemory* = 0x2'u16
   PciCommandBusMaster* = 0x4'u16
+  PciCommandInterruptDisable* = 0x400'u16
   EcamFnShift = 12'u32
   EcamDevShift = 15'u32
   EcamBusShift = 20'u32
@@ -61,6 +63,16 @@ type
     capOffset*: uint32
     capLength*: uint32
     notifyMultiplier*: uint32
+
+  PciMsixCapability* = object
+    present*: bool
+    offset*: uint8
+    control*: uint16
+    vectorCount*: uint16
+    tableBir*: uint8
+    tableOffset*: uint32
+    pbaBir*: uint8
+    pbaOffset*: uint32
 
 proc mmioRead8(address: uint64): uint8
   {.importc: "katana_mmio_read8", cdecl.}
@@ -417,5 +429,73 @@ proc pciGetCapabilities*(dev: PciDevice,
       inc outCount
     else:
       return pcBadCapability
+    capPtr = nextPtr
+  pcOk
+
+proc pciGetMsixCapability*(dev: PciDevice,
+    outCap: var PciMsixCapability): PciError =
+  outCap = PciMsixCapability()
+  if not pciReady:
+    return pcNotInitialized
+  var status = 0'u16
+  let serr = read16(dev, 6'u16, status)
+  if serr != pcOk:
+    return serr
+  if (status and PciStatusCapList) == 0'u16:
+    return pcOk
+  var ptr8 = 0'u8
+  let perr = pciRead8(dev.bus, dev.dev, dev.fn, 0x34'u16, ptr8)
+  if perr != pcOk:
+    return perr
+  var seen: array[MaxCapsWalk, uint8]
+  var steps = 0
+  var capPtr = ptr8
+  var found = 0
+  while capPtr != 0'u8:
+    if steps >= MaxCapsWalk:
+      return pcBadCapability
+    for i in 0 ..< steps:
+      if seen[i] == capPtr:
+        return pcBadCapability
+    if capPtr < 0x40'u8 or capPtr > 0xFC'u8 or (capPtr and 3'u8) != 0'u8:
+      return pcBadCapability
+    seen[steps] = capPtr
+    inc steps
+
+    var capId = 0'u8
+    var nextPtr = 0'u8
+    let ierr = pciRead8(dev.bus, dev.dev, dev.fn, uint16(capPtr), capId)
+    if ierr != pcOk:
+      return ierr
+    let nerr = pciRead8(dev.bus, dev.dev, dev.fn, uint16(capPtr) + 1'u16, nextPtr)
+    if nerr != pcOk:
+      return nerr
+
+    if capId == PciCapIdMsix:
+      if uint16(capPtr) + 12'u16 > 0x100'u16:
+        return pcBadCapability
+      inc found
+      if found > 1:
+        return pcBadCapability
+      var control = 0'u16
+      var table = 0'u32
+      var pba = 0'u32
+      if read16(dev, uint16(capPtr) + 2'u16, control) != pcOk or
+          read32(dev, uint16(capPtr) + 4'u16, table) != pcOk or
+          read32(dev, uint16(capPtr) + 8'u16, pba) != pcOk:
+        return pcBadCapability
+      let tableBir = uint8(table and 7'u32)
+      let pbaBir = uint8(pba and 7'u32)
+      if tableBir >= 6'u8 or pbaBir >= 6'u8:
+        return pcBadCapability
+      outCap = PciMsixCapability(
+        present: true,
+        offset: capPtr,
+        control: control,
+        vectorCount: uint16((control and 0x7FF'u16) + 1'u16),
+        tableBir: tableBir,
+        tableOffset: table and 0xFFFFFFF8'u32,
+        pbaBir: pbaBir,
+        pbaOffset: pba and 0xFFFFFFF8'u32)
     capPtr = nextPtr
   pcOk

@@ -1,14 +1,22 @@
-## Poll-first modern VirtIO 1.x block driver with one static split virtqueue.
+## Modern VirtIO 1.x block driver with one static split virtqueue.
 ##
-## Rings and request/data buffers are physical frames leased from memory.nim,
-## handed to the device as physical addresses, and kept leased until the
-## device is reset. No interrupts are used; completions are polled from the
-## used ring with explicit acquire/release ordering.
+## Poll mode is the reference path: completions are observed by spinning on the
+## used ring. Interrupt mode claims one IRQ ownership object, routes queue 0
+## through MSI-X vector 0, and splits completion handling: the top half only
+## reads the device ISR status and enqueues a deferred item; the used-ring
+## observation, DMA lease completion, and result validation run in task context.
+## Both modes keep all DMA frames leased until the device reset barrier is
+## confirmed.
 
 import ./address
 import ./memory
 import ./pci
 import ./virtio
+import ./msix
+import ./irq
+import ./deferred
+import ./apic
+import ./exceptions
 
 const
   VirtioSectorSize* = 512
@@ -28,8 +36,13 @@ const
   DescNext = 1'u16
   DescWrite = 2'u16
   PollSpins = 50_000_000'u32
+  MaxInterruptWaits = 1_000_000
 
 type
+  VirtioBlkMode* = enum
+    vbmPoll
+    vbmInterrupt
+
   VirtioBlkError* = enum
     vbOk,
     vbTransportFailed,
@@ -52,12 +65,17 @@ type
     vbDeviceIoError,
     vbDeviceUnsupported,
     vbDeviceError,
-    vbLeaseRejected
+    vbLeaseRejected,
+    vbBusy,
+    vbMsixFailed,
+    vbIrqFailed,
+    vbIrqMaskFailed
 
   VirtioBlkDevice* = object
     transport*: VirtioTransport
     capacitySectors*: uint64
     qsize*: uint16
+    mode*: VirtioBlkMode
     ready*: bool
     frames: array[RingFrameCount, DmaLease]
     frameVa: array[RingFrameCount, uint64]
@@ -65,6 +83,28 @@ type
     availIdx: uint16
     lastUsedIdx: uint16
     lastUsedLen*: uint32
+
+    irqHandle: IrqHandle
+    msix*: MsixTable
+    irqOwned*: bool
+    requestPending*: bool
+    completionQueued*: bool
+    reqDone*: bool
+    reqError*: VirtioBlkError
+    reqIsRead*: bool
+
+    isrReads*: uint64
+    lastIsr*: uint8
+    irqTopHalfCount*: uint64
+    duplicateIrqCount*: uint64
+    spuriousIrqCount*: uint64
+    deferredCompletionCount*: uint64
+    ignoredDeferredCount*: uint64
+    earlyIrqRetryCount*: uint64
+    deferredDropCount*: uint64
+    lastIrqEntryTsc*: uint64
+    lastIrqToCompletionTsc*: uint64
+    maxIrqToCompletionTsc*: uint64
 
 proc mmioWrite16(address: uint64, value: uint16)
   {.importc: "katana_mmio_write16", cdecl.}
@@ -118,9 +158,19 @@ proc resetAndRetire(d: var VirtioBlkDevice): bool =
   true
 
 proc cleanupFailedInit(d: var VirtioBlkDevice) =
+  d.ready = false
+  if d.irqOwned and irqStateOf(d.irqHandle) == irqStateActive:
+    discard irqMask(d.irqHandle)
+  if d.msix.mapped:
+    discard msixDisable(d.msix)
   if d.transport.opened:
     discard resetAndRetire(d)
-  d.ready = false
+  if d.irqOwned:
+    if irqStateOf(d.irqHandle) == irqStateMasked:
+      discard irqRelease(d.irqHandle)
+    d.irqOwned = false
+  if d.msix.mapped:
+    msixClose(d.msix)
   releaseFrames(d)
   virtioTransportClose(d.transport)
 
@@ -153,23 +203,80 @@ proc allocDmaFrames(d: var VirtioBlkDevice): bool =
     d.frameVa[i] = va
   true
 
-proc virtioBlkInit*(pciDev: PciDevice,
-                    outDev: var VirtioBlkDevice): VirtioBlkError =
+proc virtioBlkMsixMaskHook(ctx: pointer, masked: bool): bool {.nimcall.} =
+  if ctx.isNil:
+    return false
+  let m = cast[ptr MsixTable](ctx)
+  msixSetVectorMasked(m[], 0'u16, masked)
+
+proc observeCompletion(d: var VirtioBlkDevice): VirtioBlkError
+
+proc virtioBlkDeferredComplete(ctx: pointer, entryTsc: uint64) {.nimcall.} =
+  if ctx.isNil:
+    return
+  let d = cast[ptr VirtioBlkDevice](ctx)
+  if not d.ready or not d.requestPending:
+    d.ignoredDeferredCount = d.ignoredDeferredCount + 1'u64
+    d.completionQueued = false
+    return
+  let err = observeCompletion(d[])
+  if err == vbNotReady:
+    # The interrupt raced ahead of used-ring publication; keep the request
+    # pending and retry the deferred observation with the original timestamp.
+    d.earlyIrqRetryCount = d.earlyIrqRetryCount + 1'u64
+    if not deferredEnqueue(virtioBlkDeferredComplete, ctx, entryTsc):
+      d.completionQueued = false
+      d.deferredDropCount = d.deferredDropCount + 1'u64
+    return
+  d.completionQueued = false
+  let now = readTsc()
+  let latency = if now >= entryTsc: now - entryTsc else: 0'u64
+  d.lastIrqToCompletionTsc = latency
+  if latency > d.maxIrqToCompletionTsc:
+    d.maxIrqToCompletionTsc = latency
+  d.deferredCompletionCount = d.deferredCompletionCount + 1'u64
+
+proc virtioBlkIrqTopHalf(frame: ptr ExceptionFrame,
+    ctx: pointer) {.nimcall.} =
+  discard frame
+  if ctx.isNil:
+    return
+  let d = cast[ptr VirtioBlkDevice](ctx)
+  let entry = irqEntryTsc()
+  let isr = virtioIsrRead(d.transport)
+  d.isrReads = d.isrReads + 1'u64
+  d.lastIsr = isr
+  d.irqTopHalfCount = d.irqTopHalfCount + 1'u64
+  d.lastIrqEntryTsc = entry
+  if not d.ready or not d.requestPending:
+    d.spuriousIrqCount = d.spuriousIrqCount + 1'u64
+    return
+  if d.completionQueued:
+    d.duplicateIrqCount = d.duplicateIrqCount + 1'u64
+    return
+  d.completionQueued = true
+  if not deferredEnqueue(virtioBlkDeferredComplete, ctx, entry):
+    d.completionQueued = false
+    d.deferredDropCount = d.deferredDropCount + 1'u64
+
+proc virtioBlkInit*(pciDev: PciDevice, outDev: var VirtioBlkDevice,
+                    mode: VirtioBlkMode = vbmPoll): VirtioBlkError =
   outDev = VirtioBlkDevice()
-  var d: VirtioBlkDevice
+  outDev.mode = mode
+  let d = addr outDev
   var t: VirtioTransport
   if virtioTransportOpen(pciDev, t) != vtOk:
     return vbTransportFailed
   d.transport = t
 
   if not readDeviceCapacity(d.transport, d.capacitySectors):
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbBadDeviceConfig
   if d.capacitySectors == 0'u64:
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbNoCapacity
-  if not allocDmaFrames(d):
-    cleanupFailedInit(d)
+  if not allocDmaFrames(d[]):
+    cleanupFailedInit(d[])
     return vbDmaAllocFailed
 
   # Reset status and wait for the device to acknowledge completion.
@@ -177,7 +284,7 @@ proc virtioBlkInit*(pciDev: PciDevice,
   var resetSpins = 10_000'u32
   while virtioCommonRead8(d.transport, VirtioCommonDeviceStatus) != 0'u8:
     if resetSpins == 0'u32:
-      cleanupFailedInit(d)
+      cleanupFailedInit(d[])
       return vbResetFailed
     dec resetSpins
 
@@ -192,7 +299,7 @@ proc virtioBlkInit*(pciDev: PciDevice,
   virtioCommonWrite32(d.transport, VirtioCommonDeviceFeatureSelect, 1'u32)
   let hiFeatures = virtioCommonRead32(d.transport, VirtioCommonDeviceFeature)
   if (hiFeatures and (1'u32 shl VirtioFeatureVersion1Bit)) == 0'u32:
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbFeatureUnsupported
   virtioCommonWrite32(d.transport, VirtioCommonGuestFeatureSelect, 0'u32)
   virtioCommonWrite32(d.transport, VirtioCommonGuestFeature, 0'u32)
@@ -200,30 +307,59 @@ proc virtioBlkInit*(pciDev: PciDevice,
   virtioCommonWrite32(d.transport, VirtioCommonGuestFeature, 1'u32)
 
   if virtioCommonRead16(d.transport, VirtioCommonNumQueues) == 0'u16:
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbQueueSetupFailed
   virtioCommonWrite16(d.transport, VirtioCommonQueueSelect, 0'u16)
   let qmax = virtioCommonRead16(d.transport, VirtioCommonQueueSize)
   if qmax == 0'u16 or (qmax and (qmax - 1'u16)) != 0'u16:
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbQueueSetupFailed
   d.qsize = if qmax >= MaxQueueSize: MaxQueueSize else: qmax
   virtioCommonWrite16(d.transport, VirtioCommonQueueSize, d.qsize)
-  virtioCommonWrite16(d.transport, VirtioCommonQueueMsixVector, 0xFFFF'u16)
+
+  if d.mode == vbmInterrupt:
+    if msixOpen(pciDev, d.msix) != msixOk:
+      cleanupFailedInit(d[])
+      return vbMsixFailed
+    if d.msix.cap.vectorCount == 0'u16:
+      cleanupFailedInit(d[])
+      return vbMsixFailed
+    if irqAlloc(irqOwnerVirtioBlk, virtioBlkIrqTopHalf,
+        cast[pointer](addr outDev), virtioBlkMsixMaskHook,
+        cast[pointer](addr outDev.msix), d.irqHandle) != ieOk:
+      cleanupFailedInit(d[])
+      return vbIrqFailed
+    d.irqOwned = true
+    let vector = irqVector(d.irqHandle)
+    if vector == 0'u8 or
+        msixProgramVector(d.msix, 0'u16, apicLapicId(), vector) != msixOk:
+      cleanupFailedInit(d[])
+      return vbMsixFailed
+    virtioCommonWrite16(d.transport, VirtioCommonQueueMsixVector, 0'u16)
+    if virtioCommonRead16(d.transport, VirtioCommonQueueMsixVector) != 0'u16:
+      cleanupFailedInit(d[])
+      return vbQueueSetupFailed
+    virtioCommonWrite16(d.transport, VirtioCommonMsixConfig, 0xFFFF'u16)
+    if virtioCommonRead16(d.transport, VirtioCommonMsixConfig) != 0xFFFF'u16:
+      cleanupFailedInit(d[])
+      return vbQueueSetupFailed
+  else:
+    virtioCommonWrite16(d.transport, VirtioCommonQueueMsixVector, 0xFFFF'u16)
+
   virtioCommonWrite64(d.transport, VirtioCommonQueueDescLo, d.frames[RingFrameDesc].phys)
   virtioCommonWrite64(d.transport, VirtioCommonQueueAvailLo, d.frames[RingFrameAvail].phys)
   virtioCommonWrite64(d.transport, VirtioCommonQueueUsedLo, d.frames[RingFrameUsed].phys)
   virtioCommonWrite16(d.transport, VirtioCommonQueueEnable, 1'u16)
   if virtioCommonRead16(d.transport, VirtioCommonQueueEnable) != 1'u16:
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbQueueSetupFailed
   for i in RingFrameDesc .. RingFrameUsed:
     if dmaLeasePublish(d.frames[i], DmaQueueRef) != dleOk:
-      cleanupFailedInit(d)
+      cleanupFailedInit(d[])
       return vbLeaseRejected
   let notifyOff = virtioCommonRead16(d.transport, VirtioCommonQueueNotifyOff)
   if virtioNotifyAddress(d.transport, notifyOff, d.notifyAddr) != vtOk:
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbQueueSetupFailed
 
   virtioCommonWrite8(d.transport, VirtioCommonDeviceStatus,
@@ -231,31 +367,49 @@ proc virtioBlkInit*(pciDev: PciDevice,
   let featureStatus = virtioCommonRead8(d.transport,
     VirtioCommonDeviceStatus)
   if (featureStatus and VirtioStatusFeaturesOk) == 0'u8:
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbFeaturesRejected
 
   var command = 0'u16
-  if virtioTransportEnableBusMaster(d.transport, command) != vtOk:
-    cleanupFailedInit(d)
-    return vbCommandFailed
+  if d.mode == vbmInterrupt:
+    if pciSetCommandBits(pciDev,
+        PciCommandMemory or PciCommandBusMaster or
+        PciCommandInterruptDisable, command) != pcOk:
+      cleanupFailedInit(d[])
+      return vbCommandFailed
+    if (command and PciCommandInterruptDisable) == 0'u16:
+      cleanupFailedInit(d[])
+      return vbCommandFailed
+    if msixEnable(d.msix) != msixOk:
+      cleanupFailedInit(d[])
+      return vbMsixFailed
+  else:
+    if virtioTransportEnableBusMaster(d.transport, command) != vtOk:
+      cleanupFailedInit(d[])
+      return vbCommandFailed
+
   virtioCommonWrite8(d.transport, VirtioCommonDeviceStatus,
     VirtioStatusAcknowledge or VirtioStatusDriver or VirtioStatusFeaturesOk or
     VirtioStatusDriverOk)
   let driverStatus = virtioCommonRead8(d.transport,
     VirtioCommonDeviceStatus)
   if (driverStatus and VirtioStatusDriverOk) == 0'u8:
-    cleanupFailedInit(d)
+    cleanupFailedInit(d[])
     return vbStatusFailed
 
   d.ready = true
-  outDev = d
+  if d.mode == vbmInterrupt:
+    if irqUnmask(d.irqHandle) != ieOk:
+      cleanupFailedInit(d[])
+      return vbIrqMaskFailed
   vbOk
 
-proc submitRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
-                   isRead: bool, dataPtr: pointer,
-                   outUsedLen: var uint32): VirtioBlkError =
+proc prepareRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
+                    isRead: bool, dataPtr: pointer): VirtioBlkError =
   if not d.ready:
     return vbNotReady
+  if d.requestPending:
+    return vbBusy
   if sector >= d.capacitySectors:
     return vbOutOfRange
 
@@ -263,7 +417,6 @@ proc submitRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
   let dataVa = d.frameVa[RingFrameData]
   let descVa = d.frameVa[RingFrameDesc]
   let availVa = d.frameVa[RingFrameAvail]
-  let usedVa = d.frameVa[RingFrameUsed]
   let reqPhys = d.frames[RingFrameReq].phys
   let dataPhys = d.frames[RingFrameData].phys
 
@@ -305,59 +458,136 @@ proc submitRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
     discard dmaLeaseComplete(d.frames[RingFrameReq], 0'u16)
     return vbLeaseRejected
 
+  d.reqIsRead = isRead
+  d.reqDone = false
+  d.reqError = vbOk
+  d.completionQueued = false
+  d.requestPending = true
+
   let availSlot = d.availIdx and (d.qsize - 1'u16)
   ramStoreU16(availVa + 4'u64 + uint64(availSlot) * 2'u64, 0'u16)
   storeRelease16(cast[ptr uint16](availVa + 2'u64), d.availIdx + 1'u16)
   d.availIdx = d.availIdx + 1'u16
   mmioWrite16(d.notifyAddr, 0'u16)
+  vbOk
 
+proc observeCompletion(d: var VirtioBlkDevice): VirtioBlkError =
+  ## Task-context completion: observe the used entry, complete DMA lease
+  ## references, validate the result, and mark the request done.
+  if not d.requestPending:
+    return vbNotReady
+  let usedVa = d.frameVa[RingFrameUsed]
   let wantUsed = d.lastUsedIdx + 1'u16
-  var spins = PollSpins
-  while loadAcquire16(cast[ptr uint16](usedVa + 2'u64)) != wantUsed:
-    if spins == 0'u32:
-      # The descriptors are still queued. Stop the queue from accepting more
-      # work and wait for a reset barrier before these frames can be released.
-      discard dmaLeaseBeginRetire(d.frames[RingFrameReq])
-      discard dmaLeaseBeginRetire(d.frames[RingFrameData])
-      d.ready = false
-      return vbTimeout
-    dec spins
+  if loadAcquire16(cast[ptr uint16](usedVa + 2'u64)) != wantUsed:
+    return vbNotReady
   let usedSlot = d.lastUsedIdx and (d.qsize - 1'u16)
   let elemVa = usedVa + 4'u64 + uint64(usedSlot) * 8'u64
   let usedId = ramLoadU32(elemVa)
   let usedLen = ramLoadU32(elemVa + 4'u64)
   d.lastUsedIdx = wantUsed
   d.lastUsedLen = usedLen
-  if dmaLeaseComplete(d.frames[RingFrameReq], 0'u16) != dleOk:
-    return vbLeaseRejected
-  if dmaLeaseComplete(d.frames[RingFrameData], 0'u16) != dleOk:
-    return vbLeaseRejected
-  if usedId != 0'u32:
-    return vbBadUsedId
-  outUsedLen = usedLen
-  let expectedLen = if isRead: 513'u32 else: 1'u32
-  if usedLen != expectedLen:
-    return vbBadUsedLen
+  d.requestPending = false
+  d.completionQueued = false
 
-  let status = cast[ptr uint8](reqVa + 16'u64)[]
-  case status
-  of VirtioBlkStatusOk:
-    vbOk
-  of VirtioBlkStatusIoErr:
-    vbDeviceIoError
-  of VirtioBlkStatusUnsupp:
-    vbDeviceUnsupported
-  of VirtioBlkStatusErr:
-    vbDeviceError
+  var outcome = vbOk
+  if dmaLeaseComplete(d.frames[RingFrameReq], 0'u16) != dleOk:
+    outcome = vbLeaseRejected
+  elif dmaLeaseComplete(d.frames[RingFrameData], 0'u16) != dleOk:
+    outcome = vbLeaseRejected
+  elif usedId != 0'u32:
+    outcome = vbBadUsedId
+  elif usedLen != (if d.reqIsRead: 513'u32 else: 1'u32):
+    outcome = vbBadUsedLen
   else:
-    vbBadStatus
+    let reqVa = d.frameVa[RingFrameReq]
+    let status = cast[ptr uint8](reqVa + 16'u64)[]
+    case status
+    of VirtioBlkStatusOk:
+      outcome = vbOk
+    of VirtioBlkStatusIoErr:
+      outcome = vbDeviceIoError
+    of VirtioBlkStatusUnsupp:
+      outcome = vbDeviceUnsupported
+    of VirtioBlkStatusErr:
+      outcome = vbDeviceError
+    else:
+      outcome = vbBadStatus
+  d.reqError = outcome
+  d.reqDone = true
+  result = outcome
+
+proc virtioBlkWaitReady(ctx: pointer): bool {.nimcall.} =
+  if ctx.isNil:
+    return true
+  let d = cast[ptr VirtioBlkDevice](ctx)
+  d.reqDone or deferredCount() > 0
+
+proc waitRequest(d: var VirtioBlkDevice): VirtioBlkError =
+  if d.reqDone:
+    return d.reqError
+  if not d.requestPending:
+    return vbNotReady
+  if d.mode == vbmPoll:
+    let usedVa = d.frameVa[RingFrameUsed]
+    let wantUsed = d.lastUsedIdx + 1'u16
+    var spins = PollSpins
+    while loadAcquire16(cast[ptr uint16](usedVa + 2'u64)) != wantUsed:
+      if spins == 0'u32:
+        discard dmaLeaseBeginRetire(d.frames[RingFrameReq])
+        discard dmaLeaseBeginRetire(d.frames[RingFrameData])
+        d.requestPending = false
+        d.completionQueued = false
+        d.reqDone = true
+        d.reqError = vbTimeout
+        d.ready = false
+        return vbTimeout
+      dec spins
+    return observeCompletion(d)
+
+  var waits = 0
+  while not d.reqDone:
+    discard deferredDrain(DeferredCapacity)
+    if d.reqDone:
+      break
+    discard waitForInterruptUnless(virtioBlkWaitReady, cast[pointer](addr d))
+    inc waits
+    if waits > MaxInterruptWaits:
+      discard dmaLeaseBeginRetire(d.frames[RingFrameReq])
+      discard dmaLeaseBeginRetire(d.frames[RingFrameData])
+      d.requestPending = false
+      d.completionQueued = false
+      d.reqDone = true
+      d.reqError = vbTimeout
+      d.ready = false
+      return vbTimeout
+  d.reqError
+
+proc virtioBlkSubmitReadSector*(d: var VirtioBlkDevice,
+                                sector: uint64): VirtioBlkError =
+  prepareRequest(d, VirtioBlkReqIn, sector, true, nil)
+
+proc virtioBlkSubmitWriteSector*(d: var VirtioBlkDevice, sector: uint64,
+                                 inBuf: pointer): VirtioBlkError =
+  prepareRequest(d, VirtioBlkReqOut, sector, false, inBuf)
+
+proc virtioBlkWaitCompletion*(d: var VirtioBlkDevice): VirtioBlkError =
+  waitRequest(d)
+
+proc virtioBlkDeviceCompleted*(d: VirtioBlkDevice): bool =
+  if not d.requestPending:
+    return false
+  let usedVa = d.frameVa[RingFrameUsed]
+  let wantUsed = d.lastUsedIdx + 1'u16
+  loadAcquire16(cast[ptr uint16](usedVa + 2'u64)) == wantUsed
 
 proc virtioBlkReadSector*(d: var VirtioBlkDevice, sector: uint64,
                           outBuf: pointer): VirtioBlkError =
-  var usedLen = 0'u32
-  let err = submitRequest(d, VirtioBlkReqIn, sector, true, nil, usedLen)
-  if err != vbOk:
-    return err
+  let submitErr = virtioBlkSubmitReadSector(d, sector)
+  if submitErr != vbOk:
+    return submitErr
+  let waitErr = virtioBlkWaitCompletion(d)
+  if waitErr != vbOk:
+    return waitErr
   let src = cast[ptr UncheckedArray[uint8]](d.frameVa[RingFrameData])
   let dst = cast[ptr UncheckedArray[uint8]](outBuf)
   for i in 0 ..< 512:
@@ -366,12 +596,59 @@ proc virtioBlkReadSector*(d: var VirtioBlkDevice, sector: uint64,
 
 proc virtioBlkWriteSector*(d: var VirtioBlkDevice, sector: uint64,
                            inBuf: pointer): VirtioBlkError =
-  var usedLen = 0'u32
-  submitRequest(d, VirtioBlkReqOut, sector, false, inBuf, usedLen)
+  let submitErr = virtioBlkSubmitWriteSector(d, sector, inBuf)
+  if submitErr != vbOk:
+    return submitErr
+  virtioBlkWaitCompletion(d)
+
+proc virtioBlkMaskCompletionIrq*(d: var VirtioBlkDevice): IrqError =
+  if not d.irqOwned:
+    return ieBadState
+  irqMask(d.irqHandle)
+
+proc virtioBlkUnmaskCompletionIrq*(d: var VirtioBlkDevice): IrqError =
+  if not d.irqOwned:
+    return ieBadState
+  irqUnmask(d.irqHandle)
+
+proc virtioBlkIrqVector*(d: VirtioBlkDevice): uint8 =
+  if not d.irqOwned:
+    return 0'u8
+  irqVector(d.irqHandle)
+
+proc vectorNotPending(ctx: pointer): bool {.nimcall.} =
+  if ctx.isNil:
+    return true
+  let vector = cast[ptr uint8](ctx)
+  not apicVectorPending(vector[])
+
+proc quiescePendingVector(vector: uint8) =
+  if vector == 0'u8:
+    return
+  var pendingVector = vector
+  var rounds = 0
+  while apicVectorPending(pendingVector) and rounds < 16:
+    discard waitForInterruptUnless(vectorNotPending, addr pendingVector)
+    inc rounds
 
 proc virtioBlkShutdown*(d: var VirtioBlkDevice) =
+  d.ready = false
+  let vector = if d.irqOwned: irqVector(d.irqHandle) else: 0'u8
+  if d.irqOwned and irqStateOf(d.irqHandle) == irqStateActive:
+    discard irqMask(d.irqHandle)
+  if d.msix.mapped:
+    discard msixDisable(d.msix)
   if d.transport.opened:
     discard resetAndRetire(d)
-  d.ready = false
+  d.requestPending = false
+  d.completionQueued = false
+  discard deferredDrain(DeferredCapacity)
+  if d.irqOwned:
+    quiescePendingVector(vector)
+    if irqStateOf(d.irqHandle) == irqStateMasked:
+      discard irqRelease(d.irqHandle)
+    d.irqOwned = false
+  if d.msix.mapped:
+    msixClose(d.msix)
   releaseFrames(d)
   virtioTransportClose(d.transport)

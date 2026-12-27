@@ -26,6 +26,7 @@ const
   RegEoi = 0xB0'u32
   RegSvr = 0xF0'u32
   RegIsrBase = 0x100'u32
+  RegIrrBase = 0x200'u32
   RegEsr = 0x280'u32
   RegIcrLow = 0x300'u32
   RegIcrHigh = 0x310'u32
@@ -240,6 +241,14 @@ proc apicInServicePending*(): bool =
       return true
     slot = slot + 1'u32
   false
+
+proc apicVectorPending*(vector: uint8): bool =
+  ## Read the xAPIC IRR bit for one vector without changing interrupt state.
+  if not apicReady:
+    return false
+  let slot = uint32(vector) div 32'u32
+  let bit = uint32(vector) mod 32'u32
+  (regRead(RegIrrBase + slot * 16'u32) and (1'u32 shl bit)) != 0'u32
 
 proc apicSendSelfIpi*(vector: uint8): bool =
   if not apicReady or vector == 0'u8:
