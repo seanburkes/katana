@@ -17,6 +17,7 @@ import ./irq
 import ./deferred
 import ./apic
 import ./exceptions
+import ./notifymodel
 
 const
   VirtioSectorSize* = 512
@@ -42,6 +43,7 @@ type
   VirtioBlkMode* = enum
     vbmPoll
     vbmInterrupt
+    vbmHybrid
 
   VirtioBlkError* = enum
     vbOk,
@@ -76,6 +78,7 @@ type
     capacitySectors*: uint64
     qsize*: uint16
     mode*: VirtioBlkMode
+    hybridPollBudget*: uint32
     ready*: bool
     frames: array[RingFrameCount, DmaLease]
     frameVa: array[RingFrameCount, uint64]
@@ -106,8 +109,9 @@ type
     lastIrqToCompletionTsc*: uint64
     maxIrqToCompletionTsc*: uint64
 
-proc mmioWrite16(address: uint64, value: uint16)
-  {.importc: "katana_mmio_write16", cdecl.}
+    stats: NotifyStats
+    lastWakeTsc: uint64
+
 proc storeRelease16(p: ptr uint16, value: uint16)
   {.importc: "katana_store_release_u16", cdecl.}
 proc loadAcquire16(p: ptr uint16): uint16
@@ -209,7 +213,18 @@ proc virtioBlkMsixMaskHook(ctx: pointer, masked: bool): bool {.nimcall.} =
   let m = cast[ptr MsixTable](ctx)
   msixSetVectorMasked(m[], 0'u16, masked)
 
-proc observeCompletion(d: var VirtioBlkDevice): VirtioBlkError
+proc observeCompletion(d: var VirtioBlkDevice,
+                       path: NotifyPath): VirtioBlkError
+
+proc toNotifyMode(mode: VirtioBlkMode): NotifyMode {.inline.} =
+  case mode
+  of vbmPoll: nmPoll
+  of vbmInterrupt: nmInterrupt
+  of vbmHybrid: nmHybrid
+
+proc recordTopHalf(d: ptr VirtioBlkDevice, entryTsc: uint64) {.inline.} =
+  let stop = readTsc()
+  notifyRecordTopHalf(d.stats, notifyElapsed(entryTsc, stop))
 
 proc virtioBlkDeferredComplete(ctx: pointer, entryTsc: uint64) {.nimcall.} =
   if ctx.isNil:
@@ -219,7 +234,7 @@ proc virtioBlkDeferredComplete(ctx: pointer, entryTsc: uint64) {.nimcall.} =
     d.ignoredDeferredCount = d.ignoredDeferredCount + 1'u64
     d.completionQueued = false
     return
-  let err = observeCompletion(d[])
+  let err = observeCompletion(d[], npInterrupt)
   if err == vbNotReady:
     # The interrupt raced ahead of used-ring publication; keep the request
     # pending and retry the deferred observation with the original timestamp.
@@ -230,10 +245,17 @@ proc virtioBlkDeferredComplete(ctx: pointer, entryTsc: uint64) {.nimcall.} =
     return
   d.completionQueued = false
   let now = readTsc()
-  let latency = if now >= entryTsc: now - entryTsc else: 0'u64
+  let latency = notifyElapsed(entryTsc, now)
   d.lastIrqToCompletionTsc = latency
   if latency > d.maxIrqToCompletionTsc:
     d.maxIrqToCompletionTsc = latency
+  d.stats.lastDeferredCompletionTsc = now
+  notifyRecordInterruptToCompletion(d.stats, latency)
+  if d.lastWakeTsc != 0'u64:
+    notifyRecordWakeToCompletion(d.stats,
+      notifyElapsed(d.lastWakeTsc, now))
+  else:
+    notifyRecordWakeToCompletion(d.stats, 0'u64)
   d.deferredCompletionCount = d.deferredCompletionCount + 1'u64
 
 proc virtioBlkIrqTopHalf(frame: ptr ExceptionFrame,
@@ -247,22 +269,29 @@ proc virtioBlkIrqTopHalf(frame: ptr ExceptionFrame,
   d.isrReads = d.isrReads + 1'u64
   d.lastIsr = isr
   d.irqTopHalfCount = d.irqTopHalfCount + 1'u64
+  d.stats.interruptCount = notifySatAdd(d.stats.interruptCount, 1'u64)
   d.lastIrqEntryTsc = entry
   if not d.ready or not d.requestPending:
     d.spuriousIrqCount = d.spuriousIrqCount + 1'u64
+    recordTopHalf(d, entry)
     return
   if d.completionQueued:
     d.duplicateIrqCount = d.duplicateIrqCount + 1'u64
+    recordTopHalf(d, entry)
     return
   d.completionQueued = true
   if not deferredEnqueue(virtioBlkDeferredComplete, ctx, entry):
     d.completionQueued = false
     d.deferredDropCount = d.deferredDropCount + 1'u64
+  recordTopHalf(d, entry)
 
 proc virtioBlkInit*(pciDev: PciDevice, outDev: var VirtioBlkDevice,
-                    mode: VirtioBlkMode = vbmPoll): VirtioBlkError =
+                    mode: VirtioBlkMode = vbmPoll,
+                    hybridPollBudget: uint32 = DefaultHybridPollBudget
+                    ): VirtioBlkError =
   outDev = VirtioBlkDevice()
   outDev.mode = mode
+  outDev.hybridPollBudget = hybridPollBudget
   let d = addr outDev
   var t: VirtioTransport
   if virtioTransportOpen(pciDev, t) != vtOk:
@@ -317,7 +346,7 @@ proc virtioBlkInit*(pciDev: PciDevice, outDev: var VirtioBlkDevice,
   d.qsize = if qmax >= MaxQueueSize: MaxQueueSize else: qmax
   virtioCommonWrite16(d.transport, VirtioCommonQueueSize, d.qsize)
 
-  if d.mode == vbmInterrupt:
+  if d.mode != vbmPoll:
     if msixOpen(pciDev, d.msix) != msixOk:
       cleanupFailedInit(d[])
       return vbMsixFailed
@@ -371,7 +400,7 @@ proc virtioBlkInit*(pciDev: PciDevice, outDev: var VirtioBlkDevice,
     return vbFeaturesRejected
 
   var command = 0'u16
-  if d.mode == vbmInterrupt:
+  if d.mode != vbmPoll:
     if pciSetCommandBits(pciDev,
         PciCommandMemory or PciCommandBusMaster or
         PciCommandInterruptDisable, command) != pcOk:
@@ -398,7 +427,7 @@ proc virtioBlkInit*(pciDev: PciDevice, outDev: var VirtioBlkDevice,
     return vbStatusFailed
 
   d.ready = true
-  if d.mode == vbmInterrupt:
+  if d.mode != vbmPoll:
     if irqUnmask(d.irqHandle) != ieOk:
       cleanupFailedInit(d[])
       return vbIrqMaskFailed
@@ -463,15 +492,18 @@ proc prepareRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
   d.reqError = vbOk
   d.completionQueued = false
   d.requestPending = true
+  d.lastWakeTsc = 0'u64
+  notifyRecordRequest(d.stats, readTsc())
 
   let availSlot = d.availIdx and (d.qsize - 1'u16)
   ramStoreU16(availVa + 4'u64 + uint64(availSlot) * 2'u64, 0'u16)
   storeRelease16(cast[ptr uint16](availVa + 2'u64), d.availIdx + 1'u16)
   d.availIdx = d.availIdx + 1'u16
-  mmioWrite16(d.notifyAddr, 0'u16)
+  virtioQueueNotify(d.transport, d.notifyAddr, 0'u16)
   vbOk
 
-proc observeCompletion(d: var VirtioBlkDevice): VirtioBlkError =
+proc observeCompletion(d: var VirtioBlkDevice,
+                       path: NotifyPath): VirtioBlkError =
   ## Task-context completion: observe the used entry, complete DMA lease
   ## references, validate the result, and mark the request done.
   if not d.requestPending:
@@ -512,6 +544,9 @@ proc observeCompletion(d: var VirtioBlkDevice): VirtioBlkError =
       outcome = vbDeviceError
     else:
       outcome = vbBadStatus
+  let completionTsc = readTsc()
+  notifyRecordCompletion(d.stats, path, outcome != vbOk,
+    d.stats.lastSubmitTsc, completionTsc, wantUsed)
   d.reqError = outcome
   d.reqDone = true
   result = outcome
@@ -522,44 +557,59 @@ proc virtioBlkWaitReady(ctx: pointer): bool {.nimcall.} =
   let d = cast[ptr VirtioBlkDevice](ctx)
   d.reqDone or deferredCount() > 0
 
+proc virtioBlkDeviceCompleted*(d: VirtioBlkDevice): bool
+
+proc beginRetireForTimeout(d: var VirtioBlkDevice): VirtioBlkError =
+  discard dmaLeaseBeginRetire(d.frames[RingFrameReq])
+  discard dmaLeaseBeginRetire(d.frames[RingFrameData])
+  d.requestPending = false
+  d.completionQueued = false
+  d.reqDone = true
+  d.reqError = vbTimeout
+  d.ready = false
+  notifyRecordTimeout(d.stats)
+  vbTimeout
+
 proc waitRequest(d: var VirtioBlkDevice): VirtioBlkError =
   if d.reqDone:
     return d.reqError
   if not d.requestPending:
     return vbNotReady
-  if d.mode == vbmPoll:
-    let usedVa = d.frameVa[RingFrameUsed]
-    let wantUsed = d.lastUsedIdx + 1'u16
-    var spins = PollSpins
-    while loadAcquire16(cast[ptr uint16](usedVa + 2'u64)) != wantUsed:
-      if spins == 0'u32:
-        discard dmaLeaseBeginRetire(d.frames[RingFrameReq])
-        discard dmaLeaseBeginRetire(d.frames[RingFrameData])
-        d.requestPending = false
-        d.completionQueued = false
-        d.reqDone = true
-        d.reqError = vbTimeout
-        d.ready = false
-        return vbTimeout
-      dec spins
-    return observeCompletion(d)
+
+  var state = notifyBeginRequest(toNotifyMode(d.mode), d.hybridPollBudget)
+  var pollSpins = 0'u32
+  if d.mode == vbmHybrid and state.phase == nphInterruptWait:
+    d.stats.hybridFallbackCount =
+      notifySatAdd(d.stats.hybridFallbackCount, 1'u64)
+  while state.phase == nphPollWindow:
+    let decision = notifyStep(state, virtioBlkDeviceCompleted(d))
+    if decision == ndComplete:
+      notifyRecordPollSpins(d.stats, state.spinsUsed)
+      return observeCompletion(d, npPoll)
+    if decision == ndWaitInterrupt:
+      pollSpins = state.spinsUsed
+      notifyRecordPollSpins(d.stats, pollSpins)
+      if d.mode == vbmHybrid:
+        d.stats.hybridFallbackCount =
+          notifySatAdd(d.stats.hybridFallbackCount, 1'u64)
+      break
+    pollSpins = state.spinsUsed
+    if d.mode == vbmPoll and pollSpins >= PollSpins:
+      notifyRecordPollSpins(d.stats, pollSpins)
+      return beginRetireForTimeout(d)
 
   var waits = 0
   while not d.reqDone:
     discard deferredDrain(DeferredCapacity)
     if d.reqDone:
       break
-    discard waitForInterruptUnless(virtioBlkWaitReady, cast[pointer](addr d))
+    let readyAlready =
+      waitForInterruptUnless(virtioBlkWaitReady, cast[pointer](addr d))
+    if not readyAlready:
+      d.lastWakeTsc = readTsc()
     inc waits
     if waits > MaxInterruptWaits:
-      discard dmaLeaseBeginRetire(d.frames[RingFrameReq])
-      discard dmaLeaseBeginRetire(d.frames[RingFrameData])
-      d.requestPending = false
-      d.completionQueued = false
-      d.reqDone = true
-      d.reqError = vbTimeout
-      d.ready = false
-      return vbTimeout
+      return beginRetireForTimeout(d)
   d.reqError
 
 proc virtioBlkSubmitReadSector*(d: var VirtioBlkDevice,
@@ -615,6 +665,11 @@ proc virtioBlkIrqVector*(d: VirtioBlkDevice): uint8 =
   if not d.irqOwned:
     return 0'u8
   irqVector(d.irqHandle)
+
+proc virtioBlkNotifySnapshot*(d: var VirtioBlkDevice): NotifyStats =
+  var guard = irqLock()
+  result = d.stats
+  irqUnlock(guard)
 
 proc vectorNotPending(ctx: pointer): bool {.nimcall.} =
   if ctx.isNil:

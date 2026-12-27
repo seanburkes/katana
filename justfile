@@ -265,6 +265,10 @@ test-irq:
 test-leases:
     @tools/boot/test-leases.sh
 
+# Build and boot the notification policy, counters, and live virtio-blk mode tests.
+test-notify:
+    @tools/boot/test-notify.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

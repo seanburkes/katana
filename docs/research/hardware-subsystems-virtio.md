@@ -11,10 +11,12 @@ specifications.
 
 ## Current Katana baseline
 
-The completed hardware-subsystems, DMA-authority, and IRQ/MSI-X milestones
-(`docs/tutorial/08-hardware-subsystems-and-virtio.md`,
-`docs/tutorial/09-dma-lease-epochs.md`, and
-`docs/tutorial/10-irq-ownership-and-msix.md`) give us the device path:
+The completed hardware-subsystems, DMA-authority, IRQ/MSI-X, and notification
+policy milestones (`docs/tutorial/08-hardware-subsystems-and-virtio.md`,
+`docs/tutorial/09-dma-lease-epochs.md`,
+`docs/tutorial/10-irq-ownership-and-msix.md`, and
+`docs/tutorial/11-notification-policy-and-observability.md`) give us the device
+path:
 
 - **Framebuffer (`src/framebuffer.nim`).** The Limine framebuffer response is
   validated as untrusted HHDM data; mode, pitch, masks, and a type-7 memory-map
@@ -45,10 +47,19 @@ The completed hardware-subsystems, DMA-authority, and IRQ/MSI-X milestones
   queue are ready, and unmasks only after `DRIVER_OK`. The top half reads the
   virtio ISR status and enqueues a deferred completion item; task context
   observes the used entry, completes DMA chain references, validates status,
-  and copies data. Device reset (status 0) is still performed before releasing
-  frames, and teardown quiesces a pending vector before unregistering its
-  handler. There is still no flush, indirect descriptor, scatter-gather,
-  multiqueue, multi-inflight request, or hot-unplug support.
+  and copies data. Hybrid mode (`vbmHybrid`) uses the same submit/complete
+  contract, spins for a bounded configured budget (`DefaultHybridPollBudget`
+  4096 in `src/notifymodel.nim`) and falls back to the owned-IRQ wait when the
+  budget expires. `src/notifymodel.nim` also defines the allocation-free
+  completion counters and fixed latency histogram exposed by
+  `virtioBlkNotifySnapshot()`: submit/completion timestamps, used index, poll
+  spins, interrupt and fallback counts, top-half/IRQ-to-deferred/wake-to-
+  completion durations, and error/timeout counts. Mode selection is fixed at
+  init; there is no dynamic switching. Device reset (status 0) is still
+  performed before releasing frames, and teardown quiesces a pending vector
+  before unregistering its handler. There is still no flush, indirect
+  descriptor, scatter-gather, multiqueue, multi-inflight request, or hot-unplug
+  support.
 - **IRQ ownership, MSI-X, and deferred work (`src/irq.nim`, `src/msix.nim`,
   `src/deferred.nim`, `src/pci.nim`, `src/exceptions.nim`).** A fixed pool of
   external vectors (`0x40-0x5F`) is claimed through IRQ objects with one owner,

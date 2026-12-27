@@ -258,3 +258,10 @@ proc virtioNotifyAddress*(t: VirtioTransport, notifyOff: uint16,
     return vtBadLayout
   outAddr = t.notifyVa + delta
   vtOk
+
+proc virtioQueueNotify*(t: VirtioTransport, queueNotifyAddr: uint64,
+                        queueIndex: uint16) {.inline.} =
+  ## Notify one queue through the common notification window; queue 0 uses the
+  ## address resolved by virtioNotifyAddress() directly.
+  let offset = uint64(queueIndex) * uint64(t.notifyMultiplier)
+  mmioWrite16(queueNotifyAddr + offset, 0'u16)
