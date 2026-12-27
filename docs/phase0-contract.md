@@ -102,6 +102,8 @@ The flags are load-bearing:
 - **Image:** GPT with a FAT32 ESP, built with `parted -s` + mtools at a fixed partition
   offset, entirely in disposable image files (no host disk writes).
 - **Firmware:** 4 MiB OVMF pair, CODE read-only, disposable VARS copy, Secure Boot off.
+- **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
+  for compiler-emitted aggregate copies; no libc is linked.
 
 ## Rejected Alternatives
 
@@ -131,6 +133,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-irqsafety` | Build and boot the interrupt-guard/audit and telemetry self-test, asserting `KATANA: IRQSAFE OK` once. |
 | `just test-tasks` | Build and boot cooperative/preemptive task and SPSC IPC self-test, asserting `KATANA: TASK OK` once. |
 | `just test-sched` | Build and boot the scheduler policy self-test for both boot-time policies (round-robin and weighted fair), asserting `KATANA: SCHED OK` once per boot. |
+| `just test-hw` | Build and boot the framebuffer, PCIe ECAM, and poll-first virtio-blk self-tests, asserting `KATANA: FB OK`, `KATANA: PCI OK`, and `KATANA: VIRTIO OK` once per variant, and verifying the disposable test disk on the host. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

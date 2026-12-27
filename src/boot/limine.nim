@@ -20,6 +20,9 @@ const
   RsdpRequestId2 = 0xc5e77b6b397e7b43'u64
   RsdpRequestId3 = 0x27637845accdcf3c'u64
 
+  FramebufferRequestId2 = 0x9d5827dcd881dd75'u64
+  FramebufferRequestId3 = 0xa3148604f6fab11b'u64
+
   LimineRequestDecl =
     "__attribute__((used, aligned(8), section(\".limine_requests\"))) volatile $# $#"
 
@@ -52,6 +55,31 @@ type
     revision*: uint64
     address*: uint64
 
+  LimineFramebuffer* {.bycopy.} = object
+    address*: uint64
+    width*: uint64
+    height*: uint64
+    pitch*: uint64
+    bpp*: uint16
+    memoryModel*: uint8
+    redMaskSize*: uint8
+    redMaskShift*: uint8
+    greenMaskSize*: uint8
+    greenMaskShift*: uint8
+    blueMaskSize*: uint8
+    blueMaskShift*: uint8
+    unused*: array[7, uint8]
+    edidSize*: uint64
+    edid*: uint64
+    modeCount*: uint64
+    modes*: uint64
+    uprightRotation*: uint64
+
+  LimineFramebufferResponse* {.bycopy.} = object
+    revision*: uint64
+    framebufferCount*: uint64
+    framebuffers*: uint64
+
 static:
   doAssert sizeof(StartMarker) == 32
   doAssert sizeof(BaseRevision) == 24
@@ -62,6 +90,8 @@ static:
   doAssert sizeof(LimineMemmapResponse) == 24
   doAssert sizeof(LimineExecutableAddressResponse) == 24
   doAssert sizeof(LimineRsdpResponse) == 16
+  doAssert sizeof(LimineFramebuffer) == 88
+  doAssert sizeof(LimineFramebufferResponse) == 24
   doAssert alignof(BaseRevision) == 8
   doAssert alignof(RequestBlock) == 8
 
@@ -114,6 +144,15 @@ var rsdpRequest* {.exportc, codegenDecl: LimineRequestDecl.}: RequestBlock = [
   0'u64
 ]
 
+var framebufferRequest* {.exportc, codegenDecl: LimineRequestDecl.}: RequestBlock = [
+  LimineCommonMagic0,
+  LimineCommonMagic1,
+  FramebufferRequestId2,
+  FramebufferRequestId3,
+  0'u64,
+  0'u64
+]
+
 var limineEndMarker* {.exportc, codegenDecl: LimineRequestDecl.}: EndMarker = [
   0xadc0e0531bb10d03'u64,
   0x9572709f31764c62'u64
@@ -136,3 +175,6 @@ proc executableAddressResponse*(): ptr LimineExecutableAddressResponse =
 
 proc rsdpResponse*(): ptr LimineRsdpResponse =
   cast[ptr LimineRsdpResponse](rsdpRequest[5])
+
+proc framebufferResponse*(): ptr LimineFramebufferResponse =
+  cast[ptr LimineFramebufferResponse](framebufferRequest[5])

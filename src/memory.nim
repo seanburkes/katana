@@ -25,6 +25,7 @@ const
   MaxTrackedPhys = 0x100000000'u64 # 4 GiB
   MaxFrames = int(MaxTrackedPhys div FrameSize)
   BitmapWords = MaxFrames div 64
+  MaxDmaLeases* = 64
   MaxU64 = 0xFFFFFFFFFFFFFFFF'u64
 
   KatanaMemTest {.intdefine.} = -1
@@ -88,6 +89,8 @@ var
   usedBitmap: array[BitmapWords, uint64]
   freeFrameCountValue = 0'u64
   nextSearchIndex = 0
+  dmaLeases: array[MaxDmaLeases, uint64]
+  dmaLeaseCountValue = 0
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -381,8 +384,16 @@ proc allocFrame*(): uint64 =
     inc scanned
   0'u64
 
+proc isDmaLeased*(phys: uint64): bool =
+  for i in 0 ..< MaxDmaLeases:
+    if dmaLeases[i] == phys and phys != 0'u64:
+      return true
+  false
+
 proc freeFrame*(phys: uint64): bool =
   if not memoryReady or not isPageAligned(phys) or phys >= MaxTrackedPhys:
+    return false
+  if isDmaLeased(phys):
     return false
   let index = int(phys shr PageShift)
   if not bitTest(managedBitmap, index):
@@ -394,6 +405,39 @@ proc freeFrame*(phys: uint64): bool =
   if index < nextSearchIndex:
     nextSearchIndex = index
   true
+
+proc dmaLeaseAlloc*(outPhys: var uint64): bool =
+  ## Allocate a zeroed frame and mark it owned by a device until released.
+  if not memoryReady:
+    return false
+  var slot = -1
+  for i in 0 ..< MaxDmaLeases:
+    if dmaLeases[i] == 0'u64:
+      slot = i
+      break
+  if slot < 0:
+    return false
+  let phys = allocFrame()
+  if phys == 0'u64:
+    return false
+  dmaLeases[slot] = phys
+  inc dmaLeaseCountValue
+  outPhys = phys
+  true
+
+proc dmaLeaseRelease*(phys: uint64): bool =
+  ## Drop device ownership. The caller still owns the frame and must free it.
+  if phys == 0'u64:
+    return false
+  for i in 0 ..< MaxDmaLeases:
+    if dmaLeases[i] == phys:
+      dmaLeases[i] = 0'u64
+      dec dmaLeaseCountValue
+      return true
+  false
+
+proc dmaLeaseCount*(): int {.inline.} =
+  dmaLeaseCountValue
 
 # --- Limine response validation and initialization -----------------------
 

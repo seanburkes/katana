@@ -253,6 +253,10 @@ test-tasks:
 test-sched:
     @tools/boot/test-sched.sh
 
+# Build and boot framebuffer, PCIe ECAM, and virtio-blk hardware self-tests.
+test-hw:
+    @tools/boot/test-hw.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

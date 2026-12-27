@@ -17,6 +17,10 @@ const
   RsdpV1Size = 20'u64
   RsdpV2MinSize = 36'u64
   MaxRsdpBytes = 4096'u64
+  McfgHeaderSize = 44'u64
+  McfgEntrySize = 16'u64
+  MaxMcfgAllocations* = 16
+  EcamBusBytes = 0x100000'u64
 
 type
   AcpiError* = enum
@@ -48,7 +52,12 @@ type
     acMadtMultipleCpus,
     acMadtX2ApicUnsupported,
     acMadtBadLapicBase,
-    acMadtDuplicateLapicOverride
+    acMadtDuplicateLapicOverride,
+    acDuplicateMcfg,
+    acMcfgBadLength,
+    acMcfgBadBase,
+    acMcfgBadBusRange,
+    acMcfgTooManyAllocations
 
   MadtInfo* = object
     lapicPhys*: uint64
@@ -59,9 +68,20 @@ type
     flags*: uint32
     lapicOverridden*: bool
 
+  McfgAllocation* = object
+    baseAddress*: uint64
+    segmentGroup*: uint16
+    startBus*: uint8
+    endBus*: uint8
+
+  McfgInfo* = object
+    count*: int
+    allocations*: array[MaxMcfgAllocations, McfgAllocation]
+
 var
   acpiReady = false
   madtInfoValue: MadtInfo
+  mcfgInfoValue: McfgInfo
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -202,9 +222,46 @@ proc parseMadt(madtVa: uint64, length: uint64,
   outInfo = info
   acOk
 
-proc parseAcpiRoot*(rsdpVa: uint64, outInfo: var MadtInfo): AcpiError =
+proc parseMcfg(mcfgVa, length: uint64,
+               outInfo: var McfgInfo): AcpiError =
+  if length < McfgHeaderSize:
+    return acMcfgBadLength
+  if ((length - McfgHeaderSize) mod McfgEntrySize) != 0'u64:
+    return acMcfgBadLength
+  let count = int((length - McfgHeaderSize) div McfgEntrySize)
+  if count == 0:
+    return acMcfgBadLength
+  if count > MaxMcfgAllocations:
+    return acMcfgTooManyAllocations
+  var info: McfgInfo
+  for i in 0 ..< count:
+    let off = McfgHeaderSize + uint64(i) * McfgEntrySize
+    let base = loadU64(mcfgVa, off)
+    let segment = uint16(loadU8(mcfgVa, off + 8'u64)) or
+      (uint16(loadU8(mcfgVa, off + 9'u64)) shl 8)
+    let startBus = loadU8(mcfgVa, off + 10'u64)
+    let endBus = loadU8(mcfgVa, off + 11'u64)
+    if base == 0'u64 or not isPageAligned(base):
+      return acMcfgBadBase
+    if startBus > endBus:
+      return acMcfgBadBusRange
+    let buses = uint64(endBus) - uint64(startBus) + 1'u64
+    if buses > 0x100'u64 or base > 0xFFFFFFFFFFFFFFFF'u64 - buses * EcamBusBytes:
+      return acMcfgBadBusRange
+    info.allocations[i] = McfgAllocation(
+      baseAddress: base,
+      segmentGroup: segment,
+      startBus: startBus,
+      endBus: endBus
+    )
+  info.count = count
+  outInfo = info
+  acOk
+
+proc parseAcpiRootDetailed(rsdpVa: uint64, outInfo: var MadtInfo,
+                           outMcfg: var McfgInfo): AcpiError =
   ## Validate an RSDP at an HHDM virtual address, walk XSDT/RSDT, validate
-  ## every table header, locate a unique MADT, and parse it into outInfo.
+  ## every table header, locate a unique MADT, and parse MADT and optional MCFG.
   if rsdpVa == 0'u64:
     return acRsdpNull
   if not isHhdmPointerMapped(rsdpVa, RsdpV1Size):
@@ -266,6 +323,8 @@ proc parseAcpiRoot*(rsdpVa: uint64, outInfo: var MadtInfo): AcpiError =
 
   var madtVa = 0'u64
   var madtLength = 0'u64
+  var mcfgVa = 0'u64
+  var mcfgLength = 0'u64
   var i = 0'u64
   while i < entryCount:
     let entryOff = SdtHeaderSize + i * entrySize
@@ -286,11 +345,30 @@ proc parseAcpiRoot*(rsdpVa: uint64, outInfo: var MadtInfo): AcpiError =
         return acDuplicateMadt
       madtVa = tableVa
       madtLength = tableLength
+    elif matches(tableVa, 0'u64, "MCFG"):
+      if mcfgVa != 0'u64:
+        return acDuplicateMcfg
+      mcfgVa = tableVa
+      mcfgLength = tableLength
     i = i + 1'u64
 
   if madtVa == 0'u64:
     return acMissingMadt
+  var mcfg: McfgInfo
+  if mcfgVa != 0'u64:
+    let mcfgErr = parseMcfg(mcfgVa, mcfgLength, mcfg)
+    if mcfgErr != acOk:
+      return mcfgErr
+  outMcfg = mcfg
   parseMadt(madtVa, madtLength, outInfo)
+
+proc parseAcpiRoot*(rsdpVa: uint64, outInfo: var MadtInfo): AcpiError =
+  var ignored: McfgInfo
+  parseAcpiRootDetailed(rsdpVa, outInfo, ignored)
+
+proc parseAcpiRootWithMcfg*(rsdpVa: uint64, outInfo: var MadtInfo,
+                            outMcfg: var McfgInfo): AcpiError =
+  parseAcpiRootDetailed(rsdpVa, outInfo, outMcfg)
 
 proc acpiInit*(): AcpiError =
   if acpiReady:
@@ -299,10 +377,12 @@ proc acpiInit*(): AcpiError =
   if resp == nil:
     return acMissingRsdpResponse
   var info: MadtInfo
-  let err = parseAcpiRoot(resp.address, info)
+  var mcfg: McfgInfo
+  let err = parseAcpiRootWithMcfg(resp.address, info, mcfg)
   if err != acOk:
     return err
   madtInfoValue = info
+  mcfgInfoValue = mcfg
   acpiReady = true
   acOk
 
@@ -311,6 +391,9 @@ proc acpiInitialized*(): bool {.inline.} =
 
 proc madtInfo*(): MadtInfo {.inline.} =
   madtInfoValue
+
+proc mcfgInfo*(): McfgInfo {.inline.} =
+  mcfgInfoValue
 
 proc setSignature(base: uint64, text: string) =
   for i in 0 ..< text.len:
@@ -522,6 +605,64 @@ proc acpiSelfTest*() =
   if parseAcpiRoot(0'u64, ignored) != acRsdpNull:
     acpiTestFail("null RSDP pointer accepted")
 
+  template buildMcfg() =
+    buildValidTables(frameVa, frame)
+    storeU32(xsdtVa, 4'u64, 52'u32)
+    storeU64(xsdtVa, 44'u64, frame + 0x300'u64)
+    fixTableChecksum(xsdtVa)
+    setSignature(frameVa + 0x300'u64, "MCFG")
+    storeU32(frameVa + 0x300'u64, 4'u64, 60'u32)
+    storeU8(frameVa + 0x300'u64, 8'u64, 1'u8)
+    storeU64(frameVa + 0x300'u64, 44'u64, 0xB0000000'u64)
+    storeU16(frameVa + 0x300'u64, 52'u64, 0'u16)
+    storeU8(frameVa + 0x300'u64, 54'u64, 0'u8)
+    storeU8(frameVa + 0x300'u64, 55'u64, 255'u8)
+    fixTableChecksum(frameVa + 0x300'u64)
+
+  template expectMcfg(want: AcpiError, label: string) =
+    var tmpInfo: MadtInfo
+    var tmpMcfg: McfgInfo
+    let got = parseAcpiRootWithMcfg(rsdpVa, tmpInfo, tmpMcfg)
+    if got != want:
+      acpiTestFail(label)
+
+  buildMcfg()
+  var mcfgInfo: McfgInfo
+  if parseAcpiRootWithMcfg(rsdpVa, info, mcfgInfo) != acOk:
+    acpiTestFail("valid synthetic MCFG rejected")
+  if mcfgInfo.count != 1 or mcfgInfo.allocations[0].baseAddress != 0xB0000000'u64 or
+      mcfgInfo.allocations[0].segmentGroup != 0'u16 or
+      mcfgInfo.allocations[0].startBus != 0'u8 or
+      mcfgInfo.allocations[0].endBus != 255'u8:
+    acpiTestFail("valid synthetic MCFG fields mismatch")
+
+  buildMcfg()
+  storeU8(frameVa + 0x300'u64, 9'u64,
+    uint8(loadU8(frameVa + 0x300'u64, 9'u64) xor 0xFF'u8))
+  expectMcfg(acTableBadChecksum, "bad MCFG checksum accepted")
+
+  buildMcfg()
+  storeU32(frameVa + 0x300'u64, 4'u64, 45'u32)
+  setChecksumAt(frameVa + 0x300'u64, 9'u64, 45'u64)
+  expectMcfg(acMcfgBadLength, "bad MCFG length accepted")
+
+  buildMcfg()
+  storeU64(frameVa + 0x300'u64, 44'u64, 0'u64)
+  fixTableChecksum(frameVa + 0x300'u64)
+  expectMcfg(acMcfgBadBase, "zero MCFG ECAM base accepted")
+
+  buildMcfg()
+  storeU8(frameVa + 0x300'u64, 54'u64, 5'u8)
+  storeU8(frameVa + 0x300'u64, 55'u64, 4'u8)
+  fixTableChecksum(frameVa + 0x300'u64)
+  expectMcfg(acMcfgBadBusRange, "inverted MCFG bus range accepted")
+
+  buildMcfg()
+  storeU32(xsdtVa, 4'u64, 60'u32)
+  storeU64(xsdtVa, 52'u64, frame + 0x300'u64)
+  fixTableChecksum(xsdtVa)
+  expectMcfg(acDuplicateMcfg, "duplicate MCFG accepted")
+
   discard freeFrame(frame)
 
 proc bootFailAcpi*(err: AcpiError) {.noreturn.} =
@@ -584,5 +725,15 @@ proc bootFailAcpi*(err: AcpiError) {.noreturn.} =
     discard serial.writeString("MADT Local APIC base is invalid")
   of acMadtDuplicateLapicOverride:
     discard serial.writeString("MADT has duplicate Local APIC overrides")
+  of acDuplicateMcfg:
+    discard serial.writeString("ACPI has multiple MCFG tables")
+  of acMcfgBadLength:
+    discard serial.writeString("MCFG length is invalid")
+  of acMcfgBadBase:
+    discard serial.writeString("MCFG ECAM base is invalid")
+  of acMcfgBadBusRange:
+    discard serial.writeString("MCFG bus range is invalid")
+  of acMcfgTooManyAllocations:
+    discard serial.writeString("MCFG has too many allocations")
   discard serial.writeString("\n")
   katanaHalt()

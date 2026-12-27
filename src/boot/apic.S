@@ -21,6 +21,53 @@ katana_mmio_write32:
     ret
 .size katana_mmio_write32, .-katana_mmio_write32
 
+/* uint8_t katana_mmio_read8(uint64_t address) */
+.global katana_mmio_read8
+.type katana_mmio_read8, @function
+katana_mmio_read8:
+    movzbl (%rdi), %eax
+    ret
+.size katana_mmio_read8, .-katana_mmio_read8
+
+/* uint16_t katana_mmio_read16(uint64_t address) */
+.global katana_mmio_read16
+.type katana_mmio_read16, @function
+katana_mmio_read16:
+    movzwl (%rdi), %eax
+    ret
+.size katana_mmio_read16, .-katana_mmio_read16
+
+/* void katana_mmio_write8(uint64_t address, uint8_t value) */
+.global katana_mmio_write8
+.type katana_mmio_write8, @function
+katana_mmio_write8:
+    movb %sil, (%rdi)
+    ret
+.size katana_mmio_write8, .-katana_mmio_write8
+
+/* void katana_mmio_write16(uint64_t address, uint16_t value) */
+.global katana_mmio_write16
+.type katana_mmio_write16, @function
+katana_mmio_write16:
+    movw %si, (%rdi)
+    ret
+.size katana_mmio_write16, .-katana_mmio_write16
+
+/* void katana_mfence(void) / void katana_lfence(void) */
+.global katana_mfence
+.type katana_mfence, @function
+katana_mfence:
+    mfence
+    ret
+.size katana_mfence, .-katana_mfence
+
+.global katana_lfence
+.type katana_lfence, @function
+katana_lfence:
+    lfence
+    ret
+.size katana_lfence, .-katana_lfence
+
 /* MSR helpers ------------------------------------------------------------ */
 
 /* uint64_t katana_read_msr(uint32_t msr) */
@@ -146,6 +193,22 @@ katana_load_acquire_u32:
     lfence
     ret
 .size katana_load_acquire_u32, .-katana_load_acquire_u32
+
+.global katana_store_release_u16
+.type katana_store_release_u16, @function
+katana_store_release_u16:
+    movw %si, (%rdi)
+    mfence
+    ret
+.size katana_store_release_u16, .-katana_store_release_u16
+
+.global katana_load_acquire_u16
+.type katana_load_acquire_u16, @function
+katana_load_acquire_u16:
+    movzwl (%rdi), %eax
+    lfence
+    ret
+.size katana_load_acquire_u16, .-katana_load_acquire_u16
 
 /* void katana_wait_irq(void): arm IF with interrupts masked on entry,
  * halt until one interrupt is delivered, then mask them again. STI defers
