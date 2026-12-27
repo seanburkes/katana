@@ -10,15 +10,16 @@ import ./exceptions
 import ./timer
 import ./timerqueue
 import ./serial
+import ./scheduler
+
+export scheduler.MaxTasks, scheduler.TaskId
 
 const
-  MaxTasks* = 6
   TaskStackSize* = 16384
   TaskInitialRflags = 0x202'u64 # IF=1, reserved bit 1 set
   MaxTasksInt = int(MaxTasks)
 
 type
-  TaskId* = uint32
   TaskProc* = proc(arg: pointer) {.nimcall.}
   TaskState* = enum
     tsFree,
@@ -37,6 +38,7 @@ type
     invalidSpawns*: uint64
     yieldInIrq*: uint64
     preemptTicks*: uint64
+    sched*: SchedAudit
 
   Task = object
     state: TaskState
@@ -56,7 +58,7 @@ var
   preemptEnabled {.volatile.}: bool = false
   preemptPending {.volatile.}: bool = false
   preemptQuantumNs {.volatile.}: uint64 = 0'u64
-  preemptTickToken: TimerToken = 0'u32
+  preemptTickToken {.volatile.}: TimerToken = 0'u32
   spawnCountValue {.volatile.}: uint64 = 0
   yieldCountValue {.volatile.}: uint64 = 0
   blockCountValue {.volatile.}: uint64 = 0
@@ -122,7 +124,9 @@ proc tasksInit*() =
   currentTaskIdValue = 0'u32
   preemptEnabled = false
   preemptPending = false
+  preemptTickToken = 0'u32
   schedulerReady = true
+  schedPolicyInitialize(0'u32, monotonicNsRaw())
   setTrapReturnHook(taskTrapReturnHook)
 
 proc taskAuditSnapshot*(): TaskAudit =
@@ -136,6 +140,7 @@ proc taskAuditSnapshot*(): TaskAudit =
   result.invalidSpawns = invalidSpawnCountValue
   result.yieldInIrq = yieldInIrqCountValue
   result.preemptTicks = preemptTickCountValue
+  result.sched = schedAuditSnapshot()
   irqUnlock(guard)
 
 proc taskCurrentId*(): TaskId {.inline.} =
@@ -153,8 +158,10 @@ proc taskCount*(): int =
       inc count
   count
 
-proc taskSpawn*(entry: TaskProc, arg: pointer): TaskId =
-  if not schedulerReady or entry.isNil:
+proc taskSpawn*(entry: TaskProc, arg: pointer,
+    weight: uint32 = TaskWeightDefault): TaskId =
+  if not schedulerReady or entry.isNil or weight == 0'u32 or
+      weight > TaskWeightMax:
     invalidSpawnCountValue = invalidSpawnCountValue + 1'u64
     return 0'u32
   var guard = irqLock()
@@ -172,6 +179,8 @@ proc taskSpawn*(entry: TaskProc, arg: pointer): TaskId =
   tasks[slot].entry = entry
   tasks[slot].arg = arg
   initTaskFrame(slot)
+  schedPolicyLockSelection()
+  schedPolicyOnSpawn(TaskId(slot), weight, monotonicNsRaw())
   spawnCountValue = spawnCountValue + 1'u64
   irqUnlock(guard)
   TaskId(slot)
@@ -216,10 +225,12 @@ proc taskWakeAll*(waiter: pointer): uint64 =
   if irqRawDepth() == 0'u32:
     taskFail("wake requires an IRQ guard")
   var woke = 0'u64
-  for i in 1 ..< MaxTasksInt:
+  let nowNs = monotonicNsRaw()
+  for i in 0 ..< MaxTasksInt:
     if tasks[i].state == tsBlocked and tasks[i].waitingOn == waiter:
       tasks[i].state = tsReady
       tasks[i].waitingOn = nil
+      schedPolicyOnWake(TaskId(i), nowNs)
       woke = woke + 1'u64
   woke
 
@@ -239,12 +250,32 @@ proc taskExit*() {.noreturn.} =
   taskFail("exited task resumed")
 
 proc schedTickCallback(ctx: pointer) {.nimcall.} =
+  # Runs inside the timer ISR before EOI. Only mark work pending; the actual
+  # scheduling decision and next-deadline arming happen on the return path.
   discard ctx
+  preemptTickToken = 0'u32
   preemptPending = true
   preemptTickCountValue = preemptTickCountValue + 1'u64
-  if preemptEnabled:
-    preemptTickToken = timerScheduleAfter(preemptQuantumNs,
-      schedTickCallback, nil)
+
+proc armPreemptAfterDecision(deadlineNs: uint64) =
+  # Called from the trap-return path with IF clear, after the decision has been
+  # recorded. Rewrites the single scheduler deadline even when the current task
+  # is re-picked.
+  if not preemptEnabled:
+    return
+  if deadlineNs == 0'u64:
+    taskFail("scheduler decision produced no deadline")
+  let token = preemptTickToken
+  if token != 0'u32:
+    if timerReschedule(token, deadlineNs):
+      schedPolicyNoteRearm()
+      return
+    preemptTickToken = 0'u32
+  let newToken = timerScheduleAt(deadlineNs, schedTickCallback, nil)
+  if newToken == 0'u32:
+    taskFail("could not arm scheduler timer")
+  preemptTickToken = newToken
+  schedPolicyNoteRearm()
 
 proc taskEnablePreemption*(quantumNs: uint64): bool =
   if not schedulerReady or not timerInitialized() or quantumNs == 0'u64:
@@ -253,6 +284,7 @@ proc taskEnablePreemption*(quantumNs: uint64): bool =
   if preemptEnabled:
     irqUnlock(guard)
     return false
+  schedPolicyLockSelection()
   preemptQuantumNs = quantumNs
   preemptPending = false
   preemptEnabled = true
@@ -277,41 +309,71 @@ proc taskDisablePreemption*(): bool =
   irqUnlock(guard)
   wasEnabled
 
-proc pickNextReady(after: int): int =
-  for step in 1 .. MaxTasksInt:
-    let idx = (after + step) mod MaxTasksInt
-    if tasks[idx].state == tsReady:
-      return idx
-  -1
-
 proc scheduleFromTrap(frame: ptr ExceptionFrame,
     preempted: bool): ptr ExceptionFrame =
   # Called from ISR return with IF clear. All task/queue state is consistent.
+  let totalStart = readTsc()
   let curId = int(currentTaskIdValue)
   if tasks[curId].state != tsRunning and tasks[curId].state != tsBlocked and
       tasks[curId].state != tsDone:
     taskFail("trap return from unexpected task state")
   let cur = addr tasks[curId]
+  let nowNs = monotonicNsRaw()
   cur.savedRsp = cast[uint64](frame)
   cur.irqDepth = irqRawDepth()
   cur.irqSavedFlags = irqRawSavedFlags()
+  schedPolicyOnSwitchOut(TaskId(curId), nowNs)
   if cur.state == tsRunning:
     cur.state = tsReady
 
-  let nextId = pickNextReady(curId)
-  if nextId < 0:
+  case cur.state
+  of tsReady:
+    discard
+  of tsBlocked:
+    schedPolicyOnBlock(TaskId(curId))
+  of tsDone:
+    schedPolicyOnDone(TaskId(curId))
+  else:
+    taskFail("trap return from unexpected task state")
+
+  let quantum = if preemptEnabled: preemptQuantumNs else: 0'u64
+  let decisionStart = readTsc()
+  let decision = schedPolicyDecide(TaskId(curId), nowNs, quantum)
+  let decisionEnd = readTsc()
+  let decisionCost =
+    if decisionEnd >= decisionStart: decisionEnd - decisionStart else: 0'u64
+  let nextId = decision.nextId
+  schedPolicyNoteDecision(nextId == curId, decisionCost)
+  if nextId < 0 or nextId >= MaxTasksInt:
     taskFail("no runnable task")
+
+  armPreemptAfterDecision(decision.deadlineNs)
+
   if nextId == curId:
     cur.state = tsRunning
+    schedPolicyOnSwitchIn(TaskId(curId), nowNs)
+    let totalEnd = readTsc()
+    let totalCost = if totalEnd >= totalStart: totalEnd - totalStart else: 0'u64
+    let switchCost = if totalCost >= decisionCost:
+        totalCost - decisionCost else: 0'u64
+    schedPolicyNoteSwitchCost(switchCost)
     return frame
 
   let nxt = addr tasks[nextId]
+  if nxt.state != tsReady:
+    taskFail("policy selected a non-ready task")
   nxt.state = tsRunning
   currentTaskIdValue = TaskId(nextId)
-  irqSetRawState(nxt.irqDepth, nxt.irqSavedFlags)
+  schedPolicyOnSwitchIn(TaskId(nextId), nowNs)
   switchCountValue = switchCountValue + 1'u64
   if preempted:
     preemptSwitchCountValue = preemptSwitchCountValue + 1'u64
+  let totalEnd = readTsc()
+  let totalCost = if totalEnd >= totalStart: totalEnd - totalStart else: 0'u64
+  let switchCost = if totalCost >= decisionCost:
+      totalCost - decisionCost else: 0'u64
+  schedPolicyNoteSwitchCost(switchCost)
+  irqSetRawState(nxt.irqDepth, nxt.irqSavedFlags)
   cast[ptr ExceptionFrame](nxt.savedRsp)
 
 proc taskTrapReturnHook(frame: ptr ExceptionFrame,

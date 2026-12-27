@@ -4,6 +4,7 @@
 import ./exceptions
 import ./serial
 import ./tasks
+import ./scheduler
 import ./ipc
 import ./timer
 import ./apic
@@ -188,6 +189,8 @@ proc runTaskSelfTest() =
     taskTestFail("timer is not initialized")
   if taskCurrentId() != 0'u32 or taskState(0'u32) != tsRunning:
     taskTestFail("boot task is not the running task")
+  if not schedSelectPolicy(spRoundRobin):
+    taskTestFail("could not select round-robin policy at boot")
 
   testQueueBasics()
 

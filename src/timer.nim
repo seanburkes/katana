@@ -169,6 +169,12 @@ proc tscNsNow(): uint64 =
     return 0'u64
   tscTicksToNs(now - tscBaseValue)
 
+proc monotonicNsRaw*(): uint64 {.inline.} =
+  ## Read calibrated monotonic time without taking an IRQ guard. Callers must
+  ## run with interrupts disabled (task context holding a guard, IRQ/trap
+  ## return path, or single-threaded boot).
+  tscNsNow()
+
 proc apicCountForDelay(delayNs: uint64): uint32 =
   let hz = lapicHzValue
   if hz == 0'u64:

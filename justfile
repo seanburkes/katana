@@ -249,6 +249,10 @@ test-irqsafety:
 test-tasks:
     @tools/boot/test-tasks.sh
 
+# Build and boot scheduler policy self-test for both boot-time policies.
+test-sched:
+    @tools/boot/test-sched.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

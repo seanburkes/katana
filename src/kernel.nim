@@ -15,6 +15,7 @@ import ./timer
 import ./irqsafety
 import ./tasks
 import ./concurrency
+import ./schedtest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -80,6 +81,11 @@ proc kmain() {.exportc, cdecl.} =
   let taskTest = taskTestVariant()
   if taskTest >= 0:
     runTaskTest(taskTest)
+    katanaHalt()
+
+  let schedTest = schedTestVariant()
+  if schedTest >= 0:
+    runSchedTest(schedTest)
     katanaHalt()
 
   if memTestRequested():
