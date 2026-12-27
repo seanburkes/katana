@@ -214,17 +214,41 @@ proc testPci() =
   katanaHalt()
 
 proc testVirtioBlk() =
-  var leasePhys = 0'u64
-  if not dmaLeaseAlloc(leasePhys):
+  var lease: DmaLease
+  if not dmaLeaseAlloc(lease):
     hwTestFail("DMA lease allocation failed")
-  if freeFrame(leasePhys):
+  if freeFrame(lease.phys):
     hwTestFail("freeFrame accepted a device-owned frame")
-  if not dmaLeaseRelease(leasePhys):
-    hwTestFail("DMA lease release failed")
-  if dmaLeaseRelease(leasePhys):
+  if dmaLeasePublish(lease, 0'u16) != dleOk:
+    hwTestFail("DMA lease publish failed")
+  if dmaLeaseRelease(lease):
+    hwTestFail("DMA lease released while a chain was queued")
+  if dmaLeaseBeginRetire(lease) != dleOk:
+    hwTestFail("DMA lease begin-retire failed")
+  if dmaLeaseRelease(lease):
+    hwTestFail("DMA lease released while reset was in flight")
+  if dmaLeaseComplete(lease, 0'u16) != dleOk:
+    hwTestFail("late DMA completion rejected while retiring")
+  if dmaLeaseRelease(lease):
+    hwTestFail("late completion allowed release before reset barrier")
+  if dmaLeaseConfirmReset(lease) != dleOk:
+    hwTestFail("DMA lease reset confirmation failed")
+  if not dmaLeaseRelease(lease):
+    hwTestFail("DMA lease release failed after reset barrier")
+  if dmaLeaseRelease(lease):
     hwTestFail("DMA lease double release accepted")
-  if not freeFrame(leasePhys):
+  if not freeFrame(lease.phys):
     hwTestFail("released DMA frame could not be freed")
+
+  var reused: DmaLease
+  if not dmaLeaseAlloc(reused):
+    hwTestFail("DMA lease reuse allocation failed")
+  if reused.epoch == lease.epoch:
+    hwTestFail("DMA lease epoch was not refreshed on reuse")
+  if dmaLeasePublish(lease, 1'u16) != dleStaleEpoch:
+    hwTestFail("stale DMA lease epoch was accepted")
+  if not dmaLeaseRelease(reused) or not freeFrame(reused.phys):
+    hwTestFail("DMA lease reuse cleanup failed")
 
   if pciInit() != pcOk:
     hwTestFail("PCI ECAM init failed")
@@ -256,13 +280,13 @@ proc testVirtioBlk() =
   # Force a partial-allocation init failure by exhausting all but three DMA
   # lease slots, then confirm the cleanup path releases what it took.
   let freeBefore = freeFrameCount()
-  var held: array[MaxDmaLeases, uint64]
+  var held: array[MaxDmaLeases, DmaLease]
   var heldCount = 0
   while heldCount < MaxDmaLeases - 3:
-    var phys = 0'u64
-    if not dmaLeaseAlloc(phys):
+    var heldLease: DmaLease
+    if not dmaLeaseAlloc(heldLease):
       hwTestFail("could not pre-fill DMA lease table")
-    held[heldCount] = phys
+    held[heldCount] = heldLease
     inc heldCount
   var failedBlk: VirtioBlkDevice
   let failErr = virtioBlkInit(devices[selected], failedBlk)
@@ -273,7 +297,7 @@ proc testVirtioBlk() =
   if freeFrameCount() != freeBefore - uint64(heldCount):
     hwTestFail("failed virtio-blk init leaked physical frames")
   for i in 0 ..< heldCount:
-    if not dmaLeaseRelease(held[i]) or not freeFrame(held[i]):
+    if not dmaLeaseRelease(held[i]) or not freeFrame(held[i].phys):
       hwTestFail("could not release pre-filled DMA leases")
   if dmaLeaseCount() != 0:
     hwTestFail("DMA lease count did not return to zero")
@@ -290,6 +314,11 @@ proc testVirtioBlk() =
   discard serial.writeString(" qsize=")
   writeDec(uint64(blk.qsize))
   discard serial.writeString("\n")
+  if dmaLeaseCount() != 5:
+    hwTestFail("virtio-blk did not hold five DMA leases")
+  if dmaLeaseCountInState(dlsQueued) != 3 or
+      dmaLeaseCountInState(dlsLeased) != 2:
+    hwTestFail("virtio-blk lease authority state mismatch after init")
 
   var sector0: array[VirtioSectorSize, uint8]
   var sector7: array[VirtioSectorSize, uint8]
@@ -299,6 +328,9 @@ proc testVirtioBlk() =
   for i in 0 ..< VirtioSectorSize:
     if sector0[i] != 0xA5'u8:
       hwTestFail("virtio-blk sector 0 pattern mismatch")
+  if dmaLeaseCountInState(dlsQueued) != 3 or
+      dmaLeaseCountInState(dlsLeased) != 2:
+    hwTestFail("virtio-blk lease authority state mismatch after read")
   readErr = virtioBlkReadSector(blk, 7'u64, addr sector7[0])
   if readErr != vbOk:
     hwTestFail("virtio-blk sector 7 read failed")
@@ -323,6 +355,9 @@ proc testVirtioBlk() =
   for i in 0 ..< VirtioSectorSize:
     if verify[i] != signature[i]:
       hwTestFail("virtio-blk sector 1 readback mismatch")
+  if dmaLeaseCountInState(dlsQueued) != 3 or
+      dmaLeaseCountInState(dlsLeased) != 2:
+    hwTestFail("virtio-blk lease authority state mismatch after write")
 
   readErr = virtioBlkReadSector(blk, 0'u64, addr sector0[0])
   if readErr != vbOk:
@@ -335,7 +370,8 @@ proc testVirtioBlk() =
   writeDec(uint64(blk.lastUsedLen))
   discard serial.writeString("\n")
   virtioBlkShutdown(blk)
-  if dmaLeaseCount() != 0:
+  if dmaLeaseCount() != 0 or dmaLeaseCountInState(dlsQueued) != 0 or
+      dmaLeaseCountInState(dlsRetiring) != 0:
     hwTestFail("virtio-blk shutdown leaked DMA leases")
   discard serial.writeString("KATANA: VIRTIO OK\n")
   katanaHalt()

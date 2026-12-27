@@ -134,6 +134,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-tasks` | Build and boot cooperative/preemptive task and SPSC IPC self-test, asserting `KATANA: TASK OK` once. |
 | `just test-sched` | Build and boot the scheduler policy self-test for both boot-time policies (round-robin and weighted fair), asserting `KATANA: SCHED OK` once per boot. |
 | `just test-hw` | Build and boot the framebuffer, PCIe ECAM, and poll-first virtio-blk self-tests, asserting `KATANA: FB OK`, `KATANA: PCI OK`, and `KATANA: VIRTIO OK` once per variant, and verifying the disposable test disk on the host. |
+| `just test-leases` | Build and boot the DMA lease authority model/allocator self-test, asserting `KATANA: LEASE OK` once. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

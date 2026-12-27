@@ -40,13 +40,23 @@ end-to-end device path:
   acquire/release helpers and a bounded spin count. Device reset (status 0) is
   performed before releasing frames. No interrupts, flush, indirect
   descriptors, scatter-gather, multiqueue, or hot-unplug exist.
-- **DMA ownership (`src/memory.nim`).** A static 64-slot lease table marks
-  frames device-owned. `dmaLeaseAlloc()` allocates/zeroes and leases;
-  `freeFrame()` refuses leased frames; `dmaLeaseRelease()` rejects double
-  release and does not free the frame itself. Failed virtio-blk init and
-  shutdown paths are tested to leave no leaks. There is no IOMMU, no
-  permission/direction tag, no epoch tracking across queued descriptors, and no
-  deferral of frees outside the driver's own reset path.
+- **DMA ownership (`src/memory.nim`, `src/dmaauthority.nim`).** A static
+  64-slot lease table hands out epoch-tagged `(phys, epoch)` tokens and tracks
+  each frame's authority state (`Free`, `Leased`, `Queued`, `Retiring`,
+  `Retired`) with a 64-bit descriptor-chain/queue reference mask.
+  `dmaLeaseAlloc()` allocates/zeroes and leases; `dmaLeasePublish()` records a
+  chain or queue attachment; `dmaLeaseComplete()` retires an observed
+  completion; stop/reset requests move to `Retiring`; only a confirmed device
+  reset moves leases to `Retired` and clears outstanding references.
+  `dmaLeaseRelease()` refuses queued, retiring, stale-epoch, and double
+  releases and does not free the frame itself; `freeFrame()` refuses every
+  leased state. Virtio-blk publishes queue ownership for its ring frames and
+  chain-0 references for request/data frames, confirming the reset barrier
+  before teardown. `just test-leases` covers deterministic model and allocator
+  cases; failed init and shutdown paths still prove no leaks. There is no
+  IOMMU, no permission/direction tag, no multi-inflight chain bookkeeping, no
+  automated timeout reset, and no deferral of frees outside the driver's own
+  reset path.
 - **Platform.** Single-CPU x86-64, QEMU `q35`/OVMF, preemptive tasks and SPSC
   message queues, one-shot APIC timer, xAPIC, no I/O APIC/MSI/MSI-X, no user
   mode, no address spaces, no SMP, and no capability enforcement. Normal boot

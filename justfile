@@ -257,6 +257,10 @@ test-sched:
 test-hw:
     @tools/boot/test-hw.sh
 
+# Build and boot the DMA lease authority model/allocator self-test.
+test-leases:
+    @tools/boot/test-leases.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

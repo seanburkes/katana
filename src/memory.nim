@@ -7,6 +7,8 @@
 import ./address
 import ./serial
 import ./boot/limine
+import ./dmaauthority
+export dmaauthority
 
 const
   FrameSize* = PageSize
@@ -35,6 +37,16 @@ type
     base*: uint64
     length*: uint64
     typ*: uint64
+
+  DmaLease* = object
+    phys*: uint64
+    epoch*: uint64
+
+  DmaLeaseSlot = object
+    phys: uint64
+    epoch: uint64
+    state: DmaLeaseState
+    refs: uint64
 
   MemoryError* = enum
     meOk,
@@ -89,8 +101,9 @@ var
   usedBitmap: array[BitmapWords, uint64]
   freeFrameCountValue = 0'u64
   nextSearchIndex = 0
-  dmaLeases: array[MaxDmaLeases, uint64]
+  dmaLeaseSlots: array[MaxDmaLeases, DmaLeaseSlot]
   dmaLeaseCountValue = 0
+  nextDmaEpochValue = 1'u64
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -384,11 +397,16 @@ proc allocFrame*(): uint64 =
     inc scanned
   0'u64
 
-proc isDmaLeased*(phys: uint64): bool =
+proc findDmaSlot(phys: uint64): int =
+  if phys == 0'u64:
+    return -1
   for i in 0 ..< MaxDmaLeases:
-    if dmaLeases[i] == phys and phys != 0'u64:
-      return true
-  false
+    if dmaLeaseSlots[i].state != dlsFree and dmaLeaseSlots[i].phys == phys:
+      return i
+  -1
+
+proc isDmaLeased*(phys: uint64): bool =
+  findDmaSlot(phys) >= 0
 
 proc freeFrame*(phys: uint64): bool =
   if not memoryReady or not isPageAligned(phys) or phys >= MaxTrackedPhys:
@@ -406,13 +424,46 @@ proc freeFrame*(phys: uint64): bool =
     nextSearchIndex = index
   true
 
-proc dmaLeaseAlloc*(outPhys: var uint64): bool =
-  ## Allocate a zeroed frame and mark it owned by a device until released.
+proc nextDmaEpoch(): uint64 =
+  if nextDmaEpochValue == 0'u64:
+    nextDmaEpochValue = 1'u64
+  result = nextDmaEpochValue
+  inc nextDmaEpochValue
+  if nextDmaEpochValue == 0'u64:
+    nextDmaEpochValue = 1'u64
+
+proc checkDmaLease(lease: DmaLease, slot: var int): DmaLeaseError =
+  if lease.phys == 0'u64:
+    return dleInvalidLease
+  slot = findDmaSlot(lease.phys)
+  if slot < 0:
+    return dleInvalidLease
+  if lease.epoch == 0'u64 or dmaLeaseSlots[slot].epoch != lease.epoch:
+    return dleStaleEpoch
+  dleOk
+
+proc dmaLeaseTransition(lease: DmaLease, event: DmaLeaseEvent,
+                        chain: uint16): DmaLeaseError =
+  var slot = -1
+  let err = checkDmaLease(lease, slot)
+  if err != dleOk:
+    return err
+  let s = dmaLeaseSlots[slot]
+  let step = dmaLeaseStep(s.state, s.refs, event, chain)
+  if step.err != dleOk:
+    return step.err
+  dmaLeaseSlots[slot].state = step.state
+  dmaLeaseSlots[slot].refs = step.refs
+  dleOk
+
+proc dmaLeaseAlloc*(outLease: var DmaLease): bool =
+  ## Allocate a zeroed frame and lease it to a device with a fresh epoch.
+  outLease = DmaLease()
   if not memoryReady:
     return false
   var slot = -1
   for i in 0 ..< MaxDmaLeases:
-    if dmaLeases[i] == 0'u64:
+    if dmaLeaseSlots[i].state == dlsFree:
       slot = i
       break
   if slot < 0:
@@ -420,21 +471,64 @@ proc dmaLeaseAlloc*(outPhys: var uint64): bool =
   let phys = allocFrame()
   if phys == 0'u64:
     return false
-  dmaLeases[slot] = phys
+  let epoch = nextDmaEpoch()
+  dmaLeaseSlots[slot] = DmaLeaseSlot(phys: phys, epoch: epoch,
+    state: dlsLeased, refs: 0'u64)
   inc dmaLeaseCountValue
-  outPhys = phys
+  outLease = DmaLease(phys: phys, epoch: epoch)
   true
 
-proc dmaLeaseRelease*(phys: uint64): bool =
-  ## Drop device ownership. The caller still owns the frame and must free it.
-  if phys == 0'u64:
+proc dmaLeasePublish*(lease: DmaLease, chain: uint16): DmaLeaseError =
+  ## Record that a descriptor chain or queue attachment may reference the
+  ## frame. The device may access it until the reference completes or a reset
+  ## barrier is confirmed.
+  dmaLeaseTransition(lease, dlePublish, chain)
+
+proc dmaLeaseComplete*(lease: DmaLease, chain: uint16): DmaLeaseError =
+  ## Retire one observed completion. A late completion on a retiring lease
+  ## clears its reference but does not permit release before reset confirmation.
+  dmaLeaseTransition(lease, dleComplete, chain)
+
+proc dmaLeaseBeginRetire*(lease: DmaLease): DmaLeaseError =
+  ## Mark a stop or reset as requested. New references are refused and release
+  ## remains blocked until dmaLeaseConfirmReset().
+  dmaLeaseTransition(lease, dleBeginRetire, 0'u16)
+
+proc dmaLeaseConfirmReset*(lease: DmaLease): DmaLeaseError =
+  ## Record the device-reset retirement barrier: the device is confirmed
+  ## quiescent, so every outstanding reference is retired.
+  dmaLeaseTransition(lease, dleConfirmReset, 0'u16)
+
+proc dmaLeaseRelease*(lease: DmaLease): bool =
+  ## Drop device ownership after all references are retired. The caller still
+  ## owns the frame and must free it.
+  var slot = -1
+  if checkDmaLease(lease, slot) != dleOk:
     return false
+  let s = dmaLeaseSlots[slot]
+  let step = dmaLeaseStep(s.state, s.refs, dleRelease)
+  if step.err != dleOk:
+    return false
+  dmaLeaseSlots[slot] = DmaLeaseSlot()
+  dec dmaLeaseCountValue
+  true
+
+proc dmaLeaseStatus*(lease: DmaLease, outState: var DmaLeaseState,
+                     outRefs: var uint64): DmaLeaseError =
+  var slot = -1
+  let err = checkDmaLease(lease, slot)
+  if err != dleOk:
+    return err
+  outState = dmaLeaseSlots[slot].state
+  outRefs = dmaLeaseSlots[slot].refs
+  dleOk
+
+proc dmaLeaseCountInState*(state: DmaLeaseState): int =
+  var count = 0
   for i in 0 ..< MaxDmaLeases:
-    if dmaLeases[i] == phys:
-      dmaLeases[i] = 0'u64
-      dec dmaLeaseCountValue
-      return true
-  false
+    if dmaLeaseSlots[i].state == state:
+      inc count
+  count
 
 proc dmaLeaseCount*(): int {.inline.} =
   dmaLeaseCountValue

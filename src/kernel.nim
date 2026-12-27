@@ -17,6 +17,7 @@ import ./tasks
 import ./concurrency
 import ./schedtest
 import ./hwtest
+import ./leasetest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -92,6 +93,11 @@ proc kmain() {.exportc, cdecl.} =
   let hwTest = hwTestVariant()
   if hwTest >= 0:
     runHwTest(hwTest)
+    katanaHalt()
+
+  let leaseTest = leaseTestVariant()
+  if leaseTest >= 0:
+    runLeaseTest(leaseTest)
     katanaHalt()
 
   if memTestRequested():

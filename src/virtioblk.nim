@@ -51,14 +51,15 @@ type
     vbBadStatus,
     vbDeviceIoError,
     vbDeviceUnsupported,
-    vbDeviceError
+    vbDeviceError,
+    vbLeaseRejected
 
   VirtioBlkDevice* = object
     transport*: VirtioTransport
     capacitySectors*: uint64
     qsize*: uint16
     ready*: bool
-    frames: array[RingFrameCount, uint64]
+    frames: array[RingFrameCount, DmaLease]
     frameVa: array[RingFrameCount, uint64]
     notifyAddr: uint64
     availIdx: uint16
@@ -94,15 +95,31 @@ proc readDeviceCapacity(t: VirtioTransport, outCapacity: var uint64): bool =
 
 proc releaseFrames(d: var VirtioBlkDevice) =
   for i in 0 ..< RingFrameCount:
-    if d.frames[i] != 0'u64:
-      discard dmaLeaseRelease(d.frames[i])
-      discard freeFrame(d.frames[i])
-      d.frames[i] = 0'u64
-      d.frameVa[i] = 0'u64
+    if d.frames[i].phys != 0'u64:
+      if dmaLeaseRelease(d.frames[i]):
+        discard freeFrame(d.frames[i].phys)
+        d.frames[i] = DmaLease()
+        d.frameVa[i] = 0'u64
+
+proc resetAndRetire(d: var VirtioBlkDevice): bool =
+  ## Reset the device and wait for status 0. Only then is the retirement
+  ## barrier real: confirm it on every lease so queued references are cleared.
+  if not d.transport.opened:
+    return false
+  virtioCommonWrite8(d.transport, VirtioCommonDeviceStatus, 0'u8)
+  var spins = 10_000'u32
+  while virtioCommonRead8(d.transport, VirtioCommonDeviceStatus) != 0'u8:
+    if spins == 0'u32:
+      return false
+    dec spins
+  for i in 0 ..< RingFrameCount:
+    if d.frames[i].phys != 0'u64:
+      discard dmaLeaseConfirmReset(d.frames[i])
+  true
 
 proc cleanupFailedInit(d: var VirtioBlkDevice) =
   if d.transport.opened:
-    virtioCommonWrite8(d.transport, VirtioCommonDeviceStatus, 0'u8)
+    discard resetAndRetire(d)
   d.ready = false
   releaseFrames(d)
   virtioTransportClose(d.transport)
@@ -124,13 +141,13 @@ proc virtioProbeBlkCapacity*(pciDev: PciDevice,
 
 proc allocDmaFrames(d: var VirtioBlkDevice): bool =
   for i in 0 ..< RingFrameCount:
-    var phys = 0'u64
-    if not dmaLeaseAlloc(phys):
+    var lease: DmaLease
+    if not dmaLeaseAlloc(lease):
       releaseFrames(d)
       return false
-    d.frames[i] = phys
+    d.frames[i] = lease
     var va = 0'u64
-    if not physToVirt(phys, PageSize, va):
+    if not physToVirt(lease.phys, PageSize, va):
       releaseFrames(d)
       return false
     d.frameVa[i] = va
@@ -193,13 +210,17 @@ proc virtioBlkInit*(pciDev: PciDevice,
   d.qsize = if qmax >= MaxQueueSize: MaxQueueSize else: qmax
   virtioCommonWrite16(d.transport, VirtioCommonQueueSize, d.qsize)
   virtioCommonWrite16(d.transport, VirtioCommonQueueMsixVector, 0xFFFF'u16)
-  virtioCommonWrite64(d.transport, VirtioCommonQueueDescLo, d.frames[RingFrameDesc])
-  virtioCommonWrite64(d.transport, VirtioCommonQueueAvailLo, d.frames[RingFrameAvail])
-  virtioCommonWrite64(d.transport, VirtioCommonQueueUsedLo, d.frames[RingFrameUsed])
+  virtioCommonWrite64(d.transport, VirtioCommonQueueDescLo, d.frames[RingFrameDesc].phys)
+  virtioCommonWrite64(d.transport, VirtioCommonQueueAvailLo, d.frames[RingFrameAvail].phys)
+  virtioCommonWrite64(d.transport, VirtioCommonQueueUsedLo, d.frames[RingFrameUsed].phys)
   virtioCommonWrite16(d.transport, VirtioCommonQueueEnable, 1'u16)
   if virtioCommonRead16(d.transport, VirtioCommonQueueEnable) != 1'u16:
     cleanupFailedInit(d)
     return vbQueueSetupFailed
+  for i in RingFrameDesc .. RingFrameUsed:
+    if dmaLeasePublish(d.frames[i], DmaQueueRef) != dleOk:
+      cleanupFailedInit(d)
+      return vbLeaseRejected
   let notifyOff = virtioCommonRead16(d.transport, VirtioCommonQueueNotifyOff)
   if virtioNotifyAddress(d.transport, notifyOff, d.notifyAddr) != vtOk:
     cleanupFailedInit(d)
@@ -243,8 +264,8 @@ proc submitRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
   let descVa = d.frameVa[RingFrameDesc]
   let availVa = d.frameVa[RingFrameAvail]
   let usedVa = d.frameVa[RingFrameUsed]
-  let reqPhys = d.frames[RingFrameReq]
-  let dataPhys = d.frames[RingFrameData]
+  let reqPhys = d.frames[RingFrameReq].phys
+  let dataPhys = d.frames[RingFrameData].phys
 
   ramStoreU32(reqVa, reqType)
   ramStoreU32(reqVa + 4'u64, 0'u32)
@@ -276,6 +297,14 @@ proc submitRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
   ramStoreU16(descVa + 44'u64, DescWrite)
   ramStoreU16(descVa + 46'u64, 0'u16)
 
+  # Publish the descriptor chain's references before making the chain visible
+  # to the device via the availability index and notify.
+  if dmaLeasePublish(d.frames[RingFrameReq], 0'u16) != dleOk:
+    return vbLeaseRejected
+  if dmaLeasePublish(d.frames[RingFrameData], 0'u16) != dleOk:
+    discard dmaLeaseComplete(d.frames[RingFrameReq], 0'u16)
+    return vbLeaseRejected
+
   let availSlot = d.availIdx and (d.qsize - 1'u16)
   ramStoreU16(availVa + 4'u64 + uint64(availSlot) * 2'u64, 0'u16)
   storeRelease16(cast[ptr uint16](availVa + 2'u64), d.availIdx + 1'u16)
@@ -286,6 +315,11 @@ proc submitRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
   var spins = PollSpins
   while loadAcquire16(cast[ptr uint16](usedVa + 2'u64)) != wantUsed:
     if spins == 0'u32:
+      # The descriptors are still queued. Stop the queue from accepting more
+      # work and wait for a reset barrier before these frames can be released.
+      discard dmaLeaseBeginRetire(d.frames[RingFrameReq])
+      discard dmaLeaseBeginRetire(d.frames[RingFrameData])
+      d.ready = false
       return vbTimeout
     dec spins
   let usedSlot = d.lastUsedIdx and (d.qsize - 1'u16)
@@ -294,6 +328,10 @@ proc submitRequest(d: var VirtioBlkDevice, reqType: uint32, sector: uint64,
   let usedLen = ramLoadU32(elemVa + 4'u64)
   d.lastUsedIdx = wantUsed
   d.lastUsedLen = usedLen
+  if dmaLeaseComplete(d.frames[RingFrameReq], 0'u16) != dleOk:
+    return vbLeaseRejected
+  if dmaLeaseComplete(d.frames[RingFrameData], 0'u16) != dleOk:
+    return vbLeaseRejected
   if usedId != 0'u32:
     return vbBadUsedId
   outUsedLen = usedLen
@@ -333,7 +371,7 @@ proc virtioBlkWriteSector*(d: var VirtioBlkDevice, sector: uint64,
 
 proc virtioBlkShutdown*(d: var VirtioBlkDevice) =
   if d.transport.opened:
-    virtioCommonWrite8(d.transport, VirtioCommonDeviceStatus, 0'u8)
+    discard resetAndRetire(d)
   d.ready = false
   releaseFrames(d)
   virtioTransportClose(d.transport)
