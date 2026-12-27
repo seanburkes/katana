@@ -14,12 +14,12 @@ export mtools_version    := "4.0.50"
 export parted_version    := "3.8"
 export limine_version    := "12.12.0"
 
-export limine_efi          := "/usr/share/limine/BOOTX64.EFI"
+export limine_efi          := "third_party/limine/BOOTX64.EFI"
 export limine_efi_sha256   := "b44200c2eea9016fbe4df96b532a2f76dcd46401ea41c381cb9e9b965052b75c"
-export ovmf_code           := "/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd"
-export ovmf_code_sha256    := "cbabb20bb33d960f9106e0d76cd0668000ffc5bbcc2de3717eb4db7806532801"
-export ovmf_vars           := "/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd"
-export ovmf_vars_sha256    := "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"
+export ovmf_code           := "/usr/share/edk2/ovmf/OVMF_CODE.fd"
+export ovmf_code_sha256    := "0f62d68d0f840bce54fdf006c450453cc35b38bcaf3abbcaf7f9ee1e8e70ba3e"
+export ovmf_vars           := "/usr/share/edk2/ovmf/OVMF_VARS.fd"
+export ovmf_vars_sha256    := "6ed987af3a3c155be71665f510eae3e007eda9b8b94afd59d45e91c4a11565cc"
 
 default:
     @just --list
@@ -73,20 +73,26 @@ doctor:
 
     hdr "Toolchain"
     want "Nim"      "$nim_version"      nim --version
-    want "Clang"    "$clang_version"    clang --version
-    want "LLD"      "$lld_version"      ld.lld --version
-    want "binutils" "$binutils_version" readelf --version
+    want_ge "Clang"    "$clang_version"    clang --version
+    want_ge "LLD"      "$lld_version"      ld.lld --version
+    want_ge "binutils" "$binutils_version" readelf --version
     want_ge "just"   "$just_min_version" just --version
     want_ge "QEMU"   "$qemu_min_version" qemu-system-x86_64 --version
-    want "GDB"      "$gdb_version"      gdb --version
-    want "mtools"   "$mtools_version"   mformat --version
-    want "parted"   "$parted_version"   parted --version
-    want "Limine"   "$limine_version"   limine version
+    want_ge "GDB"      "$gdb_version"      gdb --version
+    want_ge "mtools"   "$mtools_version"   mformat --version
+    want_ge "parted"   "$parted_version"   parted --version
+    if command -v limine >/dev/null 2>&1; then
+        want "Limine" "$limine_version" limine version
+    elif grep -aqF "Limine $limine_version" "$limine_efi"; then
+        ok "Limine $limine_version (vendored BOOTX64.EFI)"
+    else
+        bad "Limine $limine_version not found"
+    fi
 
     hdr "Pinned artifacts"
     check_hash "$limine_efi" "$limine_efi_sha256" "Limine BOOTX64.EFI"
-    check_hash "$ovmf_code"  "$ovmf_code_sha256"  "OVMF_CODE.4m.fd"
-    check_hash "$ovmf_vars"  "$ovmf_vars_sha256"  "OVMF_VARS.4m.fd"
+    check_hash "$ovmf_code"  "$ovmf_code_sha256"  "OVMF_CODE.fd"
+    check_hash "$ovmf_vars"  "$ovmf_vars_sha256"  "OVMF_VARS.fd"
     [[ -f "third_party/limine/limine.h" ]] \
         && ok "vendored limine.h present" \
         || printf '  note  vendored limine.h absent\n'
@@ -95,7 +101,12 @@ doctor:
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
 
-    nimlib="$(cd "$(dirname "$(command -v nim)")/../lib" && pwd 2>/dev/null || true)"
+    nim_bin="$(command -v nim)"
+    if command -v mise >/dev/null 2>&1; then
+        resolved="$(mise which nim 2>/dev/null || true)"
+        [[ -n "$resolved" ]] && nim_bin="$resolved"
+    fi
+    nimlib="$(cd "$(dirname "$nim_bin")/../lib" && pwd 2>/dev/null || true)"
     if [[ -n "$nimlib" && -f "$nimlib/nimbase.h" ]]; then
         ok "Nim lib: $nimlib"
     else

@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-limine_efi="${limine_efi:-/usr/share/limine/BOOTX64.EFI}"
+limine_efi="${limine_efi:-third_party/limine/BOOTX64.EFI}"
 img="build/katana.img"
 size_mib=64
 

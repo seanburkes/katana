@@ -5,37 +5,37 @@ single reproducible command: `just doctor`. It records the versions, paths, deci
 and rejected alternatives that the Phase 1 boot milestone depends on. Any change to
 these values is a deliberate contract change, not an incidental upgrade.
 
-## Tool Inventory (reference host: CachyOS, 2026-12-26)
+## Tool Inventory (reference host: Fedora Linux 45, 2026-12-27)
 
 | Tool | Pinned / observed | Source | Notes |
 | :--- | :--- | :--- | :--- |
 | Nim | 2.2.12 | `mise.toml` | Freestanding backend; see recipe below. |
-| Clang | 23.1.7 | system | Freestanding target `x86_64-unknown-none`. |
-| LLD (`ld.lld`) | 23.1.7 | system | Explicit link stage. |
-| binutils | 2.47 | system | `readelf`, `objdump`, `nm` for `just check-elf`. |
-| just | >= 1.59.0 | system | Command interface; minimum version. |
-| QEMU | >= 11.1.4 | system | `q35`, UEFI via OVMF; minimum version. |
-| GDB | 18.1 | system | `just debug`. |
-| mtools | 4.0.50 | system | `mformat`/`mmd`/`mcopy` for the ESP. |
-| parted | 3.8 | system | GPT creation (see `sgdisk` note). |
-| Limine | 12.12.0 | system package | Bootloader; protocol base revision 6. |
+| Clang | >= 23.1.7 (observed 23.1.8) | system | Freestanding target `x86_64-unknown-none`. |
+| LLD (`ld.lld`) | >= 23.1.7 (observed 23.1.8) | system | Explicit link stage. |
+| binutils | >= 2.47 (observed 2.47) | system | `readelf`, `objdump`, `nm` for `just check-elf`. |
+| just | >= 1.59.0 (observed 1.60.0) | system | Command interface; minimum version. |
+| QEMU | >= 11.1.4 (observed 11.1.4) | system | `q35`, UEFI via OVMF; minimum version. |
+| GDB | >= 18.1 (observed 18.1) | system | `just debug`. |
+| mtools | >= 4.0.50 (observed 4.0.50) | system | `mformat`/`mmd`/`mcopy` for the ESP. |
+| parted | >= 3.8 (observed 3.8.14) | user-local `/usr/bin`-compatible install | GPT creation (see `sgdisk` note). |
+| Limine | 12.12.0 | vendored release binary | Bootloader; protocol base revision 6. |
 
 ## Pinned Artifacts and Checksums
 
-The distro package provides the bootloader EFI binary and firmware but **not** the
-protocol header; `limine.h` is vendored under `third_party/limine/` at a commit matching
-Limine 12.12.0.
+The bootloader EFI binary and protocol header are vendored under
+`third_party/limine/` from the Limine 12.12.0 release (`BOOTX64.EFI` and `limine.h`,
+with the release's BSD-2-Clause `LICENSE`). The host provides the OVMF firmware.
 
 | Artifact | Path | SHA-256 |
 | :--- | :--- | :--- |
-| Limine UEFI binary | `/usr/share/limine/BOOTX64.EFI` | `b44200c2eea9016fbe4df96b532a2f76dcd46401ea41c381cb9e9b965052b75c` |
-| OVMF code (4 MiB) | `/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd` | `cbabb20bb33d960f9106e0d76cd0668000ffc5bbcc2de3717eb4db7806532801` |
-| OVMF vars (4 MiB) | `/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd` | `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e` |
+| Limine UEFI binary | `third_party/limine/BOOTX64.EFI` | `b44200c2eea9016fbe4df96b532a2f76dcd46401ea41c381cb9e9b965052b75c` |
+| OVMF code (2 MiB) | `/usr/share/edk2/ovmf/OVMF_CODE.fd` | `0f62d68d0f840bce54fdf006c450453cc35b38bcaf3abbcaf7f9ee1e8e70ba3e` |
+| OVMF vars (2 MiB) | `/usr/share/edk2/ovmf/OVMF_VARS.fd` | `6ed987af3a3c155be71665f510eae3e007eda9b8b94afd59d45e91c4a11565cc` |
 
-`just doctor` compares these checksums. On a rolling distribution they will drift when
-packages update; when that happens, the versions, paths, and hashes in this table and in
-the `justfile` must be updated together. For a stronger guarantee, vendor the artifacts
-under `third_party/limine/` and check those hashes instead.
+`just doctor` compares these checksums. The Limine binary is vendored and therefore
+stable; on a rolling distribution the OVMF checksums will drift when `edk2-ovmf` updates.
+When that happens, the versions, paths, and hashes in this table and in the `justfile`
+must be updated together.
 
 ## Freestanding Nim Recipe (verified on the reference host)
 
@@ -101,18 +101,19 @@ The flags are load-bearing:
   image before `NimMainModule` runs. Request variables are `volatile`.
 - **Image:** GPT with a FAT32 ESP, built with `parted -s` + mtools at a fixed partition
   offset, entirely in disposable image files (no host disk writes).
-- **Firmware:** 4 MiB OVMF pair, CODE read-only, disposable VARS copy, Secure Boot off.
+- **Firmware:** 2 MiB OVMF pair, CODE read-only, disposable VARS copy, Secure Boot off.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
 ## Rejected Alternatives
 
-- **Distro `limine.h`:** unavailable; the header must be vendored with a checksum.
+- **Distro Limine package:** Fedora 45 does not package Limine; the 12.12.0 release
+  bootloader binary and `limine.h` header are vendored under `third_party/limine/`.
 - **`-nostdinc` + `freestanding-c-hdrs`:** correct for the pure-C template but breaks
   Nim's `nimbase.h` unless extra headers are supplied, so it is not used here.
 - **`sgdisk`:** not installed; `parted` + mtools covers GPT/ESP without adding a package.
 - **ISO image:** deferred; the FAT disk image is the smaller, disposable UEFI path.
-- **Vendoring bootloader/firmware now:** deferred in favor of system packages plus
+- **Vendoring firmware now:** deferred in favor of the system `edk2-ovmf` package plus
   checksum checks; revisit if reproduction on another host fails.
 
 ## Interface Contract
