@@ -46,6 +46,7 @@ _start:
     /* SYS_WAIT on a pid that is not our child must return -ECHILD. */
     movl $999, %edi
     movq %rsp, %rsi
+    xorl %edx, %edx
     movl $SYS_WAIT, %eax
     int $0x80
     movq $-10, %rcx
@@ -82,6 +83,7 @@ _start:
     /* First wait uses an unmapped status pointer: expect -EFAULT and no reap. */
     movq %rbx, %rdi
     movabsq $0x0000008000100000, %rsi
+    xorl %edx, %edx
     movl $SYS_WAIT, %eax
     int $0x80
     movq $-14, %rcx
@@ -93,6 +95,7 @@ _start:
     /* Second wait reaps the zombie child and copies status 42 to user memory. */
     movq %rbx, %rdi
     movq %rsp, %rsi
+    xorl %edx, %edx
     movl $SYS_WAIT, %eax
     int $0x80
     cmpq %rbx, %rax

@@ -19,7 +19,8 @@ const
 type
   LineEvent* = enum
     leNone,
-    leSigInt
+    leSigInt,
+    leSigTstp
 
   LineFeedResult* = object
     echoLen*: uint32
@@ -34,6 +35,7 @@ type
     erases*: uint64
     lineKills*: uint64
     interrupts*: uint64
+    suspends*: uint64
     eofs*: uint64
     overflows*: uint64
 
@@ -129,6 +131,16 @@ proc lineFeed*(ld: var LineDiscipline, ch: uint8,
         echoChar(res, uint8(ord('^')))
         echoChar(res, uint8(ord('C')))
         echoChar(res, uint8(ord('\n')))
+  elif ch == 26'u8: # Ctrl-Z
+    if (ld.flags and TtyIsig) != 0'u64:
+      ld.editLen = 0'u32
+      ld.audit.suspends = ld.audit.suspends + 1'u64
+      ld.interruptPending = ld.interruptPending + 1'u32
+      res.event = leSigTstp
+      if echoOn:
+        echoChar(res, uint8(ord('^')))
+        echoChar(res, uint8(ord('Z')))
+        echoChar(res, uint8(ord('\n')))
   elif ch == 4'u8: # Ctrl-D: canonical end-of-file or partial-line flush
     if ld.editLen == 0'u32:
       ld.eofPending = ld.eofPending + 1'u32
@@ -186,6 +198,9 @@ proc lineConsume*(ld: var LineDiscipline, amount: uint64) =
     ld.cookedCount = ld.cookedCount - 1'u32
     i = i + 1'u64
   ld.audit.bytesOut = ld.audit.bytesOut + consumed
+
+proc lineClearInterrupt*(ld: var LineDiscipline) =
+  ld.interruptPending = 0'u32
 
 proc lineConsumeEvent*(ld: var LineDiscipline) =
   if ld.interruptPending > 0'u32:

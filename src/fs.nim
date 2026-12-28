@@ -1686,31 +1686,22 @@ type
     queued*: uint64
     ignored*: uint64
 
-proc fsSendSignalToTerminalTasks*(sig: uint64): FsTerminalSignalResult =
-  ## Broadcast a terminal-generated signal to every live ring-3 task that
-  ## currently holds a terminal descriptor. This is the placeholder target
-  ## rule until controlling terminals and foreground process groups exist.
+proc fsSendSignalToForegroundGroup*(sig: uint64,
+    caller: TaskId): FsTerminalSignalResult =
+  ## Deliver a terminal-generated signal to the terminal's foreground process
+  ## group. If the terminal has no foreground group yet, fall back to the
+  ## caller's own process group.
   result = FsTerminalSignalResult()
-  for owner in 1 ..< int(MaxTasks):
-    let id = TaskId(owner)
-    let state = taskState(id)
-    if state == tsFree or state == tsDone:
-      continue
-    var hasTerminal = false
-    for fd in 0 ..< MaxFdsPerTask:
-      let d = descForSlot(id, fd)
-      if not d.isNil and d.kind == dkTerminal:
-        hasTerminal = true
-        break
-    if not hasTerminal:
-      continue
-    case taskSendSignal(id, sig)
-    of tsoQueued:
-      result.queued = result.queued + 1'u64
-    of tsoIgnored:
-      result.ignored = result.ignored + 1'u64
-    of tsoInvalid:
-      discard
+  var fg = ttyForegroundPgrp()
+  if fg == 0'u32:
+    var callerPgid: TaskId = 0'u32
+    if taskGetPgid(caller, callerPgid):
+      fg = callerPgid
+  if fg == 0'u32:
+    return
+  let res = taskSendSignalToGroup(fg, sig)
+  result.queued = res.queued
+  result.ignored = res.ignored
 
 proc fsOpenHandleCount*(): int =
   var count = 0

@@ -306,6 +306,7 @@ _start:
     movq %rax, %rbx
     movq %rbx, %rdi
     leaq OFF_STAT(%rsp), %rsi
+    xorl %edx, %edx
     movl $SYS_WAIT, %eax
     int $0x80
     cmpq %rbx, %rax

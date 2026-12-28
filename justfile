@@ -338,6 +338,10 @@ test-pipe:
 test-tty:
     @tools/boot/test-tty.sh
 
+# Build and boot sessions and job-control tests (background jobs, fg/bg, Ctrl-Z).
+test-jobs:
+    @tools/boot/test-jobs.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

@@ -1,37 +1,97 @@
 ## Single system console terminal device.
 ##
-## Reading drains the interrupt-fed console input ring through the fixed
-## line discipline: canonical mode buffers/edits whole lines and echoes through
-## the terminal sink, while raw mode passes bytes through verbatim. Writing
-## uses the terminal sink so framebuffer ANSI rendering and raw COM1 mirroring
-## stay unchanged.
+## Canonical input is processed directly by the IRQ-fed input hook: the top
+## half feeds the pure line discipline, queues echo bytes, and invokes the
+## registered terminal-signal hook. Echo is drained on trap return. Raw mode
+## leaves bytes in the console raw ring for syscall peek/consume. Writing uses
+## the terminal sink so framebuffer ANSI rendering and raw COM1 mirroring stay
+## unchanged. The terminal also owns its controlling session and foreground
+## process group for job control.
 
 import ./console
 import ./consoleinput
 import ./exceptions
 import ./line
 import ./signals
+import ./scheduler
 
 const
   TtyAccessRead* = 0'u8
   TtyAccessWrite* = 1'u8
   TtyAccessReadWrite* = 2'u8
   TtyAccessMask* = 3'u8
+  TtyEchoRingSize* = 1024
+
+type
+  TtySignalProc* = proc(sig: uint64) {.nimcall.}
 
 var
   lineDisc: LineDiscipline
   lineReady = false
+  inputHookRegistered = false
+  ttySignalHook: TtySignalProc = nil
+  echoRing: array[TtyEchoRingSize, uint8]
+  echoHead = 0'u32
+  echoTail = 0'u32
+  echoCount = 0'u32
+  echoDrops = 0'u64
+  ttySessionIdValue {.volatile.}: TaskId = 0'u32
+  ttyForegroundPgidValue {.volatile.}: TaskId = 0'u32
 
 proc ensureLine() {.inline.} =
   if not lineReady:
     lineInit(lineDisc)
     lineReady = true
 
+proc echoPushLocked(value: uint8) =
+  if echoCount >= uint32(TtyEchoRingSize):
+    echoDrops = echoDrops + 1'u64
+    return
+  echoRing[int(echoTail)] = value
+  echoTail = (echoTail + 1'u32) mod uint32(TtyEchoRingSize)
+  echoCount = echoCount + 1'u32
+
+proc queueEchoLocked(res: LineFeedResult) =
+  var i = 0'u32
+  while i < res.echoLen:
+    echoPushLocked(res.echo[int(i)])
+    i = i + 1'u32
+  var n = res.eraseBackspaces
+  while n > 0'u32:
+    echoPushLocked(8'u8)
+    echoPushLocked(32'u8)
+    echoPushLocked(8'u8)
+    n = n - 1'u32
+
+proc ttyInputByteHook(value: uint8): bool {.nimcall.} =
+  ensureLine()
+  if not lineIsCanonical(lineDisc):
+    return false
+  var res: LineFeedResult
+  lineFeed(lineDisc, value, res)
+  queueEchoLocked(res)
+  if res.event != leNone:
+    let sig = if res.event == leSigInt: SignalInt else: SignalTstp
+    if not ttySignalHook.isNil:
+      ttySignalHook(sig)
+  true
+
 proc ttyInit*() =
   var guard = irqLock()
   lineInit(lineDisc)
   lineReady = true
+  echoHead = 0'u32
+  echoTail = 0'u32
+  echoCount = 0'u32
+  echoDrops = 0'u64
+  ttySessionIdValue = 0'u32
+  ttyForegroundPgidValue = 0'u32
   irqUnlock(guard)
+  setConsoleInputByteHook(ttyInputByteHook)
+  inputHookRegistered = true
+
+proc ttySetSignalHook*(hook: TtySignalProc) =
+  ttySignalHook = hook
 
 proc ttyCanRead*(access: uint8): bool {.inline.} =
   (access and TtyAccessWrite) == 0'u8 or
@@ -54,14 +114,24 @@ proc ttyWriteBytes*(src: ptr uint8, length: uint64): bool =
     i = i + 1'u64
   true
 
-proc writeEcho(res: var LineFeedResult) =
-  if res.echoLen > 0'u32:
-    discard ttyWriteBytes(addr res.echo[0], uint64(res.echoLen))
-  var n = res.eraseBackspaces
-  var seq = [8'u8, 32'u8, 8'u8]
-  while n > 0'u32:
-    discard ttyWriteBytes(addr seq[0], 3'u64)
-    n = n - 1'u32
+proc ttyDrainPendingEcho*() =
+  ## Drain queued echo bytes from the IRQ line-discipline hook. Called from
+  ## the trap-return auxiliary hook so printing stays out of the IRQ top half.
+  if not lineReady:
+    return
+  var chunk: array[64, uint8]
+  while true:
+    var n = 0'u64
+    var guard = irqLock()
+    while n < uint64(chunk.len) and echoCount > 0'u32:
+      chunk[int(n)] = echoRing[int(echoHead)]
+      echoHead = (echoHead + 1'u32) mod uint32(TtyEchoRingSize)
+      echoCount = echoCount - 1'u32
+      n = n + 1'u64
+    irqUnlock(guard)
+    if n == 0'u64:
+      break
+    discard ttyWriteBytes(addr chunk[0], n)
 
 proc ttyGetFlags*(): uint64 =
   ensureLine()
@@ -87,13 +157,61 @@ proc ttyAuditSnapshot*(): LineAudit =
   result = lineDisc.audit
   irqUnlock(guard)
 
+proc ttyEchoDrops*(): uint64 =
+  ensureLine()
+  var guard = irqLock()
+  result = echoDrops
+  irqUnlock(guard)
+
+proc ttyAcquireControlling*(sid, pgid: TaskId): bool =
+  var guard = irqLock()
+  if ttySessionIdValue == 0'u32:
+    ttySessionIdValue = sid
+    ttyForegroundPgidValue = pgid
+    irqUnlock(guard)
+    return true
+  irqUnlock(guard)
+  false
+
+proc ttySessionOwner*(): TaskId =
+  var guard = irqLock()
+  result = ttySessionIdValue
+  irqUnlock(guard)
+
+proc ttyForegroundPgrp*(): TaskId =
+  var guard = irqLock()
+  result = ttyForegroundPgidValue
+  irqUnlock(guard)
+
+proc ttyClearReadInterrupt*() =
+  ## Drop a pending canonical interrupt event when a terminal signal was
+  ## delivered to a foreground job rather than to the waiting shell itself.
+  ensureLine()
+  var guard = irqLock()
+  lineClearInterrupt(lineDisc)
+  irqUnlock(guard)
+
+proc ttySetForegroundPgrp*(pgid: TaskId): bool =
+  var guard = irqLock()
+  if ttySessionIdValue == 0'u32:
+    irqUnlock(guard)
+    return false
+  ttyForegroundPgidValue = pgid
+  irqUnlock(guard)
+  true
+
+proc ttyResetSessionForTest*() =
+  var guard = irqLock()
+  ttySessionIdValue = 0'u32
+  ttyForegroundPgidValue = 0'u32
+  irqUnlock(guard)
+
 proc ttyPeekInput*(dst: ptr uint8, maxLen: uint64, outGot: var uint64,
     outEvent: var uint64, outSignal: var uint64): bool =
   ## Peek ready terminal input without consuming it. Raw mode copies raw ring
-  ## bytes; canonical mode first drains the raw ring through the line
-  ## discipline (echoing and returning any SIGINT event), then peeks completed
-  ## lines or EOF/interrupt events. Returns false when a blocking read should
-  ## wait on the console channel.
+  ## bytes. Canonical mode returns completed lines or EOF/interrupt events
+  ## already produced by the IRQ input hook (with a raw-ring fallback when the
+  ## hook is not registered, as in direct kernel tests).
   outGot = 0'u64
   outEvent = 0'u64
   outSignal = 0'u64
@@ -101,20 +219,20 @@ proc ttyPeekInput*(dst: ptr uint8, maxLen: uint64, outGot: var uint64,
   if not ttyIsCanonical():
     return consoleInputPeek(dst, maxLen, outGot)
   var guard = irqLock()
-  if not lineIsCanonical(lineDisc):
-    irqUnlock(guard)
-    return consoleInputPeek(dst, maxLen, outGot)
-  while true:
-    var rawByte = 0'u8
-    var n = 0'u64
-    if not consoleInputPeek(addr rawByte, 1'u64, n) or n == 0'u64:
-      break
-    consoleInputConsume(1'u64)
-    var res: LineFeedResult
-    lineFeed(lineDisc, rawByte, res)
-    writeEcho(res)
-    if res.event == leSigInt:
-      outSignal = SignalInt
+  if not inputHookRegistered:
+    while true:
+      var rawByte = 0'u8
+      var n = 0'u64
+      if not consoleInputPeek(addr rawByte, 1'u64, n) or n == 0'u64:
+        break
+      consoleInputConsume(1'u64)
+      var res: LineFeedResult
+      lineFeed(lineDisc, rawByte, res)
+      queueEchoLocked(res)
+      if res.event != leNone:
+        let sig = if res.event == leSigInt: SignalInt else: SignalTstp
+        if not ttySignalHook.isNil:
+          ttySignalHook(sig)
   result = linePeek(lineDisc, dst, maxLen, outGot, outEvent)
   irqUnlock(guard)
 

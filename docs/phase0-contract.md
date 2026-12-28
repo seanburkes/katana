@@ -239,8 +239,8 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (18 entries including `/bin/fdprobe`, `/bin/pipeprobe`, and `/bin/ttyprobe`; the
-  validated archive cap is 256 KiB). `src/fs.nim` validates the whole image
+  (19 entries including `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`, and
+  `/bin/jobprobe`; the validated archive cap is 256 KiB). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
   descriptor table (`MaxFdsPerTask = 8`) whose slots reference shared
@@ -296,32 +296,63 @@ The flags are load-bearing:
   `LineCookedSize = 256`) with flags `TTY_ICANON = 1`, `TTY_ECHO = 2`,
   `TTY_ISIG = 4` (mask 7, default canonical+echo+isig). Canonical input buffers
   until CR/LF, normalizes CR to NL, supports Backspace/DEL erase with `\b \b`
-  echo, Ctrl-U line kill, Ctrl-C discard + `^C\n` + SIGINT event, and Ctrl-D
-  EOF (empty line yields a zero-length read; a non-empty line flushes without
-  newline); audit counters track lines/bytesIn/bytesOut/erases/lineKills/
-  interrupts/eofs/overflows. `src/tty.nim` owns one global `LineDiscipline`:
-  canonical reads drain the raw `consoleinput` ring through `lineFeed`,
-  write echo through the terminal sink, and expose `linePeek`/`lineConsume`
-  with the existing two-phase fault-safe read contract; raw mode bypasses the
-  discipline and keeps immediate byte delivery. `SYS_TCGETATTR` (23) returns
-  the flags word and `SYS_TCSETATTR` (24) validates/sets it on terminal
-  descriptors only (`ENOTTY = -25` for files/pipes, `EBADF` for bad fds,
-  `EINVAL` for unknown bits). `src/signals.nim` and `src/tasks.nim` add a
+  echo, Ctrl-U line kill, Ctrl-C discard + `^C\n` + SIGINT event, Ctrl-Z
+  discard + `^Z\n` + SIGTSTP event, and Ctrl-D EOF (empty line yields a
+  zero-length read; a non-empty line flushes without newline); audit counters
+  track lines/bytesIn/bytesOut/erases/lineKills/interrupts/suspends/eofs/
+  overflows. `src/consoleinput.nim` exposes a byte hook: `src/tty.nim`'s
+  `ttyInputByteHook` feeds canonical bytes to `lineFeed` directly in the input
+  IRQ top half, queues echo bytes in a bounded 1024-byte ring drained by the
+  trap-return auxiliary hook (`ttyDrainPendingEcho`), and invokes a registered
+  terminal-signal hook; raw mode leaves bytes in the raw ring for the existing
+  syscall peek/consume path. `src/tty.nim` owns one global `LineDiscipline` and
+  preserves two-phase `linePeek`/`lineConsume` fault-safe reads. `SYS_TCGETATTR`
+  (23) returns the flags word and `SYS_TCSETATTR` (24) validates/sets it on
+  terminal descriptors only (`ENOTTY = -25` for files/pipes, `EBADF` for bad
+  fds, `EINVAL` for unknown bits). `src/signals.nim` and `src/tasks.nim` add a
   minimal per-task pending/ignored mask for SIGINT (2), SIGQUIT (3), SIGKILL
-  (9), and SIGTERM (15): `SYS_SIGNAL` (25) selects default/ignore (SIGKILL
-  cannot be ignored), `SYS_KILL` (26) targets live ring-3 tasks, blocked
-  targets are woken, and pending default-terminate signals are delivered on
-  syscall entry and trap return, terminating with status `128 + signal`.
-  Terminal Ctrl-C signals broadcast to live ring-3 tasks holding terminal
-  descriptors (`fsSendSignalToTerminalTasks`) as the placeholder target rule
-  until sessions/foreground groups exist. Audit fields track termios calls/
-  faults, signal/kill calls and faults, delivered/ignored signals, and line
-  discipline counters. `/bin/init` ignores SIGINT at startup and reads
-  canonical lines without userspace echo; forked/spawned children start with
-  default actions, so Ctrl-C terminates them (for example `run: exit status
-  130`) while the shell recovers its prompt. `/bin/ttyprobe` exercises
-  termios flags/errors, raw byte delivery including Ctrl-C as data, canonical
-  reads, ignored SIGINT, and default SIGKILL status 137.
+  (9), SIGTERM (15), SIGCONT (18), SIGSTOP (19), and SIGTSTP (20): `SYS_SIGNAL`
+  (25) selects default/ignore (SIGKILL, SIGSTOP, and SIGCONT cannot be
+  ignored), `SYS_KILL` (26) targets live ring-3 tasks or a process group with
+  negative pid (pid 0 remains invalid/`ESRCH`), blocked/stopped targets wake as
+  appropriate, and pending default actions are delivered on syscall entry and
+  trap return: terminate with status `128 + signal` or stop into `tsStopped`.
+  `/bin/init` ignores SIGINT/SIGQUIT/SIGTSTP at startup and reads canonical
+  lines without userspace echo; forked/spawned children start with default
+  actions and their own foreground groups, so Ctrl-C terminates them (for
+  example `run: exit status 130`) while the shell recovers its prompt.
+  `/bin/ttyprobe` exercises termios flags/errors, raw byte delivery including
+  Ctrl-C as data, canonical reads, ignored SIGINT, and default SIGKILL status
+  137.
+- **Sessions, process groups, and job control:** every user `Task` carries
+  `pgid` and `sid` plus stop signal/report state; spawn and fork inherit the
+  parent's group/session (kernel direct spawns start at 0/0 so the first
+  `setsid` succeeds). `SYS_GETPID` (27), `SYS_SETPGID` (28), `SYS_GETPGID` (29),
+  `SYS_SETSID` (30), and `SYS_GETSID` (31) add self/child pgrp changes,
+  session-leader/child/same-session validation, and session creation; negative
+  `SYS_KILL` targets every live task in a process group. `SYS_WAIT` (4) uses
+  the third argument as options: `WaitStopped = 1` reports a stopped child once
+  as `WaitStoppedTag | signal` (`0x4000000000000000`) without reaping, and
+  `WaitNoHang = 2` returns 0 when no report is ready; exit/reap behavior and
+  statuses for done children are unchanged. The single terminal in `src/tty.nim`
+  owns its controlling session and foreground process group: `SYS_SETSID`
+  acquires an uncontrolled terminal, `SYS_TCGETPGRP` (32) and `SYS_TCSETPGRP`
+  (33) validate terminal fd, controlling session, and same-session live group
+  (`ENOTTY`/`EBADF`/`EPERM`/`ESRCH`), and terminal-generated signals target the
+  foreground group (`fsSendSignalToForegroundGroup`) instead of broadcasting to
+  every terminal holder. The shell fixture starts as a session leader with the
+  terminal foregrounded, creates a new process group and foregrounds it for
+  `run`, redirected `run`, and pipeline jobs (pipelines use a fork supervisor so
+  each job has one pid/pgid), waits with `WaitStopped`, and keeps a fixed
+  4-entry job table with labels. Trailing `&` launches background single
+  commands or pipelines, `jobs` prints `[n] Running|Stopped <label>`, `fg [id]`
+  resumes/foregrounds and waits (printing `fg: exit status N` or `[n] Stopped`),
+  `bg [id]` resumes with SIGCONT, and prompt polling reports background
+  Done/Stopped changes. `/bin/jobprobe model` exercises groups, sessions,
+  foreground pgrp switching, stop/continue waits, and cross-session `EPERM`;
+  `/bin/jobprobe spin` is the stoppable foreground/background fixture. Audit
+  fields track getpid/setpgid/getpgid/getsid/setsid/tcgetpgrp/tcsetpgrp calls
+  and faults, group kills, stops/continues, and `ttySuspends`/`ttyEchoDrops`.
 - **Console input, keyboard, I/O APIC, and init:** `src/acpi.nim` captures the
   first MADT I/O APIC address/GSI base and retains up to 16 Interrupt Source
   Override records (bus/source IRQ/GSI/flags, validating polarity/trigger and
@@ -362,8 +393,8 @@ The flags are load-bearing:
   pipelines using `dup`/`dup2`/`pipe`/`fork`/`exec`/`wait`: builtins
   save/restore fd 0/1, and redirected `run` uses fork + dup2 + exec + wait
   while unredirected `run` keeps the `SYS_SPAWN` path. `/bin/fdprobe`,
-  `/bin/pipeprobe`, and `/bin/ttyprobe` exercise descriptors, pipes, and
-  terminal control directly.
+  `/bin/pipeprobe`, `/bin/ttyprobe`, and `/bin/jobprobe` exercise descriptors,
+  pipes, terminal control, and job control directly.
 - **QEMU monitor test seam:** `tools/boot/run-qemu.sh` keeps `-monitor none` by
   default and accepts `KATANA_QEMU_MONITOR` to attach a monitor URL (for example
   a Unix socket). `tools/boot/qemu_monitor.py` sends bounded HMP `sendkey` and
@@ -466,12 +497,27 @@ The flags are load-bearing:
   files:** rejected. Shell pipelines use kernel pipes with fork + dup2 + exec
   so producer and consumer run concurrently and backpressure comes from the
   same blocking wait-channel mechanism as terminal reads and `SYS_WAIT`.
-- **Custom signal handlers, sessions, and foreground process groups in the
-  line-discipline milestone:** deferred. Signals support only default terminate
-  and ignore, and terminal Ctrl-C broadcasts to tasks holding terminal
-  descriptors rather than a foreground process group; delivering user handler
-  frames, session/controlling-terminal rules, and job control need their own
+- **Custom signal handlers in the line-discipline and job-control milestones:**
+  still deferred. Signals support only default actions (terminate/stop/continue)
+  and ignore; delivering user handler frames and signal masks needs its own
   milestone and acceptance criteria.
+- **Polling or scanning for terminal readers instead of a foreground process
+  group:** rejected for job control. The line discipline IRQ hook delivers
+  Ctrl-C/Ctrl-Z to the terminal's foreground pgrp, so a foreground job that
+  never reads the terminal still stops or dies; the shell switches the
+  foreground pgrp around foreground and resumed jobs.
+- **Delivering Ctrl-C only when a reader retries its syscall:** rejected after
+  line discipline milestone. A spinning foreground job never reads, so signals
+  and echo would wait forever; canonical processing moved to the IRQ byte hook
+  with echo deferred to trap return and signal delivery through task masks.
+- **POSIX job-control I/O stops, orphan SIGHUP, and async SIGCHLD:** deferred.
+  SIGTTIN/SIGTTOU, terminal-hangup SIGHUP, and asynchronous SIGCHLD
+  notifications are out of scope; the shell polls job state at prompts and
+  commands, and processes in a background group may still write or read the
+  terminal directly.
+- **Job specs (`%1`, `%+`, `%-`) and multi-job scheduling policies:** rejected
+  for this milestone in favor of the bounded `[n]` integer job table and
+  explicit `fg`/`bg` ids; dynamic heaps and PID reuse remain out of scope.
 - **Processing canonical editing directly in the IRQ top half:** rejected for
   this milestone. The IRQ handlers stay print-free and only fill the raw ring;
   canonical pumping/echo runs when the blocked reader retries its syscall so
@@ -575,6 +621,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |
 | `just test-pipe` | Build and boot the pipe/fcntl/O_CLOEXEC model + `/bin/pipeprobe` fixture, then drive the normal shell over COM1 to verify stdin redirection, single- and multi-stage pipelines (builtin and external stages), pipeline-stage output redirection, file contents, error recovery, and clean probe/audit summaries; asserts `KATANA: PIPE OK` on the model variant and exact live transcript. |
 | `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
+| `just test-jobs` | Build and boot the sessions/process-group/job-control model + `/bin/jobprobe` fixture (groups/sessions/foreground pgrp/stop-continue waits), then drive the normal shell over COM1 to verify `jobs`, `fg`/`bg`, Ctrl-Z stop/continue, Ctrl-C exit status 130, trailing `&` background jobs, and foreground-group isolation (Ctrl-C at the prompt leaves background jobs running); asserts `KATANA: JOB OK` and exact live transcript. |
 | `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear, raw serial mirror of `clear`/`termprobe` escape streams, and exact palette/attribute cells for `/bin/termprobe`; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |

@@ -188,6 +188,15 @@ proc testInterruptAndFlags(): LineAudit =
   require(not lineHasInput(ld), "Ctrl-C left buffered line")
   require(ld.audit.interrupts == 1'u64, "interrupt audit mismatch")
 
+  let susp = feed(ld, 26'u8)
+  require(susp.event == leSigTstp, "Ctrl-Z did not raise SIGTSTP event")
+  expectEchoBytes(susp, "^Z\n", "Ctrl-Z echo")
+  require(linePeek(ld, addr buf[0], 8'u64, got, event) and
+    got == 0'u64 and event == 1'u64, "Ctrl-Z suspend event mismatch")
+  lineConsumeEvent(ld)
+  require(not lineHasInput(ld), "Ctrl-Z left buffered line")
+  require(ld.audit.suspends == 1'u64, "suspend audit mismatch")
+
   require(not lineSetFlags(ld, TtyFlagMask or 8'u64),
     "unknown tty flag accepted")
   require(ld.flags == TtyDefaultFlags, "invalid flag set changed flags")
@@ -207,6 +216,7 @@ proc addAudit(sum: var LineAudit, part: LineAudit) =
   sum.erases = sum.erases + part.erases
   sum.lineKills = sum.lineKills + part.lineKills
   sum.interrupts = sum.interrupts + part.interrupts
+  sum.suspends = sum.suspends + part.suspends
   sum.eofs = sum.eofs + part.eofs
   sum.overflows = sum.overflows + part.overflows
 
@@ -274,6 +284,7 @@ proc runPositive() =
   require(modelAudit.lines >= 8'u64, "model line audit did not advance")
   require(modelAudit.erases >= 1'u64, "model erase audit did not advance")
   require(modelAudit.interrupts >= 1'u64, "model interrupt audit did not advance")
+  require(modelAudit.suspends >= 1'u64, "model suspend audit did not advance")
   require(modelAudit.eofs >= 2'u64, "model EOF audit did not advance")
   require(modelAudit.overflows >= 8'u64, "model overflow audit did not advance")
   require(taskCount() == 1, "tty test left tasks behind")

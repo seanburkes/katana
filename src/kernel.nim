@@ -28,6 +28,7 @@ import ./notifytest
 import ./queuetest
 import ./consoletest
 import ./usermode
+import ./tty
 import ./usertest
 import ./uaucctest
 import ./elftest
@@ -39,6 +40,7 @@ import ./forktest
 import ./fdtest
 import ./pipetest
 import ./linetest
+import ./jobtest
 import ./keyboardtest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
@@ -203,6 +205,11 @@ proc kmain() {.exportc, cdecl.} =
     runLineTest(lineTest)
     katanaHalt()
 
+  let jobTest = jobTestVariant()
+  if jobTest >= 0:
+    runJobTest(jobTest)
+    katanaHalt()
+
   let keyboardTest = keyboardTestVariant()
   if keyboardTest >= 0:
     runKeyboardTest(keyboardTest)
@@ -223,6 +230,7 @@ proc kmain() {.exportc, cdecl.} =
   let consoleErr = consoleInputInit()
   if consoleErr != ciOk:
     bootFailConsole(consoleErr)
+  ttyInit()
   let fsMountErr = fsMountWritable()
   if fsMountErr != fsOk:
     bootFailFs(fsMountErr)

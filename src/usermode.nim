@@ -59,6 +59,13 @@ const
   SysTcsetattr* = 24'u64
   SysSignal* = 25'u64
   SysKill* = 26'u64
+  SysGetpid* = 27'u64
+  SysSetpgid* = 28'u64
+  SysGetpgid* = 29'u64
+  SysSetsid* = 30'u64
+  SysGetsid* = 31'u64
+  SysTcgetpgrp* = 32'u64
+  SysTcsetpgrp* = 33'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -138,6 +145,19 @@ type
     signalFaults*: uint64
     signalsDelivered*: uint64
     signalsIgnored*: uint64
+    getpidCalls*: uint64
+    setpgidCalls*: uint64
+    setpgidFaults*: uint64
+    getpgidCalls*: uint64
+    getsidCalls*: uint64
+    setsidCalls*: uint64
+    setsidFaults*: uint64
+    tcgetpgrpCalls*: uint64
+    tcsetpgrpCalls*: uint64
+    tcsetpgrpFaults*: uint64
+    groupKills*: uint64
+    signalsStopped*: uint64
+    signalsContinued*: uint64
     ttyLines*: uint64
     ttyBytesIn*: uint64
     ttyBytesOut*: uint64
@@ -145,7 +165,9 @@ type
     ttyLineKills*: uint64
     ttyInterrupts*: uint64
     ttyEofs*: uint64
+    ttySuspends*: uint64
     ttyOverflows*: uint64
+    ttyEchoDrops*: uint64
     chdirs*: uint64
     getcwds*: uint64
     fileWrites*: uint64
@@ -222,6 +244,17 @@ var
   signalFaultCountValue {.volatile.}: uint64 = 0
   signalsDeliveredCountValue {.volatile.}: uint64 = 0
   signalsIgnoredCountValue {.volatile.}: uint64 = 0
+  getpidCallCountValue {.volatile.}: uint64 = 0
+  setpgidCallCountValue {.volatile.}: uint64 = 0
+  setpgidFaultCountValue {.volatile.}: uint64 = 0
+  getpgidCallCountValue {.volatile.}: uint64 = 0
+  getsidCallCountValue {.volatile.}: uint64 = 0
+  setsidCallCountValue {.volatile.}: uint64 = 0
+  setsidFaultCountValue {.volatile.}: uint64 = 0
+  tcgetpgrpCallCountValue {.volatile.}: uint64 = 0
+  tcsetpgrpCallCountValue {.volatile.}: uint64 = 0
+  tcsetpgrpFaultCountValue {.volatile.}: uint64 = 0
+  groupKillCountValue {.volatile.}: uint64 = 0
   chdirCountValue {.volatile.}: uint64 = 0
   getcwdCountValue {.volatile.}: uint64 = 0
   fileWriteCountValue {.volatile.}: uint64 = 0
@@ -317,6 +350,20 @@ proc userAuditSnapshot*(): UserAudit =
   result.signalFaults = signalFaultCountValue
   result.signalsDelivered = signalsDeliveredCountValue
   result.signalsIgnored = signalsIgnoredCountValue
+  result.getpidCalls = getpidCallCountValue
+  result.setpgidCalls = setpgidCallCountValue
+  result.setpgidFaults = setpgidFaultCountValue
+  result.getpgidCalls = getpgidCallCountValue
+  result.getsidCalls = getsidCallCountValue
+  result.setsidCalls = setsidCallCountValue
+  result.setsidFaults = setsidFaultCountValue
+  result.tcgetpgrpCalls = tcgetpgrpCallCountValue
+  result.tcsetpgrpCalls = tcsetpgrpCallCountValue
+  result.tcsetpgrpFaults = tcsetpgrpFaultCountValue
+  result.groupKills = groupKillCountValue
+  let taskAudit = taskAuditSnapshot()
+  result.signalsStopped = taskAudit.signalsStopped
+  result.signalsContinued = taskAudit.signalsContinued
   let ttyAudit = ttyAuditSnapshot()
   result.ttyLines = ttyAudit.lines
   result.ttyBytesIn = ttyAudit.bytesIn
@@ -325,7 +372,9 @@ proc userAuditSnapshot*(): UserAudit =
   result.ttyLineKills = ttyAudit.lineKills
   result.ttyInterrupts = ttyAudit.interrupts
   result.ttyEofs = ttyAudit.eofs
+  result.ttySuspends = ttyAudit.suspends
   result.ttyOverflows = ttyAudit.overflows
+  result.ttyEchoDrops = ttyEchoDrops()
   result.chdirs = chdirCountValue
   result.getcwds = getcwdCountValue
   result.fileWrites = fileWriteCountValue
@@ -608,13 +657,15 @@ proc rewriteExecFrame(frame: ptr ExceptionFrame, entry, initialRsp: uint64) =
   tail[1] = uint64(UserDataSelectorRpl3)
 
 proc broadcastTerminalSignal(sig: uint64) =
-  let res = fsSendSignalToTerminalTasks(sig)
+  let res = fsSendSignalToForegroundGroup(sig, taskCurrentId())
   signalsDeliveredCountValue = signalsDeliveredCountValue + res.queued
   signalsIgnoredCountValue = signalsIgnoredCountValue + res.ignored
+  if res.queued > 0'u64:
+    ttyClearReadInterrupt()
 
 proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
   syscallCountValue = syscallCountValue + 1'u64
-  if taskDeliverPendingSignalInTrap():
+  if taskApplyPendingSignalInTrap(frame, true):
     return
   let number = frame.rax
   case number
@@ -696,6 +747,7 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
   of SysWait:
     let childId = frame.rdi
     let statusVa = frame.rsi
+    let options = frame.rdx and (WaitOptionStopped or WaitOptionNoHang)
     let cur = taskCurrentId()
     if childId == 0'u64 or childId >= uint64(MaxTasks) or
         TaskId(childId) == cur or TaskId(childId) == 0'u32:
@@ -708,10 +760,26 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       frame.rax = SysErrChild
       return
     let childState = taskState(child)
+    if childState == tsStopped and
+        (options and WaitOptionStopped) != 0'u64:
+      var stopStatus = 0'u64
+      if taskPeekStoppedStatus(child, stopStatus):
+        if copyToUser(statusVa, addr stopStatus, 8'u64) != uaOk:
+          waitErrorCountValue = waitErrorCountValue + 1'u64
+          badUserCopyCountValue = badUserCopyCountValue + 1'u64
+          frame.rax = SysErrFault
+          return
+        taskMarkStoppedReported(child)
+        waitCountValue = waitCountValue + 1'u64
+        frame.rax = childId
+        return
     if childState != tsDone:
       if childState == tsFree:
         waitErrorCountValue = waitErrorCountValue + 1'u64
         frame.rax = SysErrChild
+        return
+      if (options and WaitOptionNoHang) != 0'u64:
+        frame.rax = 0'u64
         return
       # Rewind RIP to `int $0x80` so the syscall is retried after wakeup.
       frame.rip = frame.rip - 2'u64
@@ -1380,7 +1448,29 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       signalFaultCountValue = signalFaultCountValue + 1'u64
       frame.rax = SysErrInval
       return
-    if pidVal == 0'u64 or pidVal >= uint64(MaxTasks):
+    let signedPid = cast[int64](pidVal)
+    if signedPid == 0'i64:
+      signalFaultCountValue = signalFaultCountValue + 1'u64
+      frame.rax = SysErrSrch
+      return
+    if signedPid < 0'i64:
+      let pgidVal = uint64(-signedPid)
+      if pgidVal == 0'u64 or pgidVal >= uint64(MaxTasks):
+        signalFaultCountValue = signalFaultCountValue + 1'u64
+        frame.rax = SysErrSrch
+        return
+      let res = taskSendSignalToGroup(TaskId(pgidVal), sig)
+      if not res.found:
+        signalFaultCountValue = signalFaultCountValue + 1'u64
+        frame.rax = SysErrSrch
+        return
+      killCallCountValue = killCallCountValue + 1'u64
+      groupKillCountValue = groupKillCountValue + 1'u64
+      signalsDeliveredCountValue = signalsDeliveredCountValue + res.queued
+      signalsIgnoredCountValue = signalsIgnoredCountValue + res.ignored
+      frame.rax = 0'u64
+      return
+    if pidVal >= uint64(MaxTasks):
       signalFaultCountValue = signalFaultCountValue + 1'u64
       frame.rax = SysErrSrch
       return
@@ -1396,6 +1486,132 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
     of tsoInvalid:
       signalFaultCountValue = signalFaultCountValue + 1'u64
       frame.rax = SysErrSrch
+  of SysGetpid:
+    getpidCallCountValue = getpidCallCountValue + 1'u64
+    frame.rax = uint64(taskCurrentId())
+  of SysSetpgid:
+    let pidVal = frame.rdi
+    let pgidVal = frame.rsi
+    let caller = taskCurrentId()
+    var target = caller
+    if pidVal != 0'u64:
+      if pidVal >= uint64(MaxTasks):
+        setpgidFaultCountValue = setpgidFaultCountValue + 1'u64
+        frame.rax = SysErrSrch
+        return
+      target = TaskId(pidVal)
+    if pgidVal >= uint64(MaxTasks):
+      setpgidFaultCountValue = setpgidFaultCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    var newPgid: TaskId = 0'u32
+    case taskSetPgid(caller, target, TaskId(pgidVal), newPgid)
+    of tpgoOk:
+      setpgidCallCountValue = setpgidCallCountValue + 1'u64
+      frame.rax = 0'u64
+    of tpgoNoSuch:
+      setpgidFaultCountValue = setpgidFaultCountValue + 1'u64
+      frame.rax = SysErrSrch
+    of tpgoPerm:
+      setpgidFaultCountValue = setpgidFaultCountValue + 1'u64
+      frame.rax = SysErrPerm
+  of SysGetpgid:
+    let pidVal = frame.rdi
+    let target = if pidVal == 0'u64: taskCurrentId()
+      elif pidVal < uint64(MaxTasks): TaskId(pidVal)
+      else: TaskId(0)
+    var pgid: TaskId = 0'u32
+    if not taskGetPgid(target, pgid):
+      setpgidFaultCountValue = setpgidFaultCountValue + 1'u64
+      frame.rax = SysErrSrch
+      return
+    getpgidCallCountValue = getpgidCallCountValue + 1'u64
+    frame.rax = uint64(pgid)
+  of SysSetsid:
+    let caller = taskCurrentId()
+    var sid: TaskId = 0'u32
+    if not taskCreateSession(caller, sid):
+      setsidFaultCountValue = setsidFaultCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    setpgidCallCountValue = setpgidCallCountValue + 1'u64
+    discard ttyAcquireControlling(sid, caller)
+    setsidCallCountValue = setsidCallCountValue + 1'u64
+    frame.rax = uint64(sid)
+  of SysGetsid:
+    let pidVal = frame.rdi
+    let target = if pidVal == 0'u64: taskCurrentId()
+      elif pidVal < uint64(MaxTasks): TaskId(pidVal)
+      else: TaskId(0)
+    var sid: TaskId = 0'u32
+    if not taskGetSid(target, sid):
+      setpgidFaultCountValue = setpgidFaultCountValue + 1'u64
+      frame.rax = SysErrSrch
+      return
+    getsidCallCountValue = getsidCallCountValue + 1'u64
+    frame.rax = uint64(sid)
+  of SysTcgetpgrp:
+    let owner = taskCurrentId()
+    let fdVal = frame.rdi
+    if fdVal >= uint64(MaxFdsPerTask):
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    var kind: FsFdKind
+    var access: uint8
+    if not fsFdInfoForTask(owner, int(fdVal), kind, access):
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    if kind != fdkTerminal:
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrNotTty
+      return
+    var callerSid: TaskId = 0'u32
+    let ownerSid = ttySessionOwner()
+    if not taskGetSid(owner, callerSid) or ownerSid == 0'u32 or
+        callerSid != ownerSid:
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    tcgetpgrpCallCountValue = tcgetpgrpCallCountValue + 1'u64
+    frame.rax = uint64(ttyForegroundPgrp())
+  of SysTcsetpgrp:
+    let owner = taskCurrentId()
+    let fdVal = frame.rdi
+    let pgidVal = frame.rsi
+    if fdVal >= uint64(MaxFdsPerTask):
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    var kind: FsFdKind
+    var access: uint8
+    if not fsFdInfoForTask(owner, int(fdVal), kind, access):
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    if kind != fdkTerminal:
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrNotTty
+      return
+    var callerSid: TaskId = 0'u32
+    let ownerSid = ttySessionOwner()
+    if not taskGetSid(owner, callerSid) or ownerSid == 0'u32 or
+        callerSid != ownerSid:
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    if pgidVal == 0'u64 or pgidVal >= uint64(MaxTasks) or
+        not taskPgidLiveInSession(TaskId(pgidVal), ownerSid):
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrSrch
+      return
+    if not ttySetForegroundPgrp(TaskId(pgidVal)):
+      tcsetpgrpFaultCountValue = tcsetpgrpFaultCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    tcsetpgrpCallCountValue = tcsetpgrpCallCountValue + 1'u64
+    frame.rax = 0'u64
   else:
     unknownSyscallCountValue = unknownSyscallCountValue + 1'u64
     frame.rax = SysErr
@@ -1430,5 +1646,7 @@ proc userModeInit*() =
     return
   setSyscallHandler(userSyscallDispatch)
   setUserFaultHook(userFaultHook)
+  ttySetSignalHook(broadcastTerminalSignal)
+  setTrapAuxHook(ttyDrainPendingEcho)
   writeCr0(readCr0() or Cr0Ts)
   userModeReady = true

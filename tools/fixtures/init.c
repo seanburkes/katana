@@ -35,9 +35,29 @@ typedef unsigned char u8;
 #define SYS_PIPE     21
 #define SYS_FCNTL    22
 #define SYS_SIGNAL   25
+#define SYS_KILL     26
+#define SYS_GETPID   27
+#define SYS_SETPGID  28
+#define SYS_GETPGID  29
+#define SYS_SETSID   30
+#define SYS_GETSID   31
+#define SYS_TCGETPGRP 32
+#define SYS_TCSETPGRP 33
 
 #define SIGINT   2
+#define SIGQUIT  3
+#define SIGCONT  18
+#define SIGSTOP  19
+#define SIGTSTP  20
+#define SIG_DFL  0
 #define SIG_IGN  1
+
+#define WAIT_STOPPED_OPT 1
+#define WAIT_NOHANG_OPT 2
+#define WAIT_STOPPED_TAG 0x4000000000000000UL
+#define ESRCH 3
+#define EPERM 13
+#define ENOTTY 25
 
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -65,6 +85,8 @@ typedef unsigned char u8;
 #define MAX_ARGS 8
 #define MAX_TOKENS 24
 #define MAX_STAGES 4
+#define MAX_JOBS 4
+#define JOB_LABEL 48
 #define DIRENT_SIZE 64
 #define DIRENT_BATCH 16
 
@@ -225,6 +247,217 @@ static int tokenize(char *line, char **argv, int max_args) {
     return argc;
 }
 
+typedef struct {
+    int active;
+    int stopped;
+    i64 pid;
+    i64 pgid;
+    char label[JOB_LABEL];
+} Job;
+
+static Job jobs[MAX_JOBS];
+static i64 shell_pid = 0;
+static i64 shell_pgid = 0;
+
+static i64 make_group_leader(i64 pid) {
+    i64 pgid = pid;
+    syscall3(SYS_SETPGID, (u64)pid, (u64)pgid, 0);
+    return pgid;
+}
+
+static void set_foreground(i64 pgid) {
+    if (pgid > 0) syscall3(SYS_TCSETPGRP, 0, (u64)pgid, 0);
+}
+
+static void job_label_build(char **tokens, int ntokens, char *out, int cap) {
+    int n = 0;
+    for (int i = 0; i < ntokens; i++) {
+        if (i > 0 && n < cap - 1) out[n++] = ' ';
+        const char *t = tokens[i];
+        while (*t != '\0' && n < cap - 1) out[n++] = *t++;
+        if (n >= cap - 1) break;
+    }
+    out[n] = '\0';
+}
+
+static int job_alloc(void) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!jobs[i].active) return i;
+    }
+    return -1;
+}
+
+static void job_print(int idx, const char *state) {
+    write_str("[");
+    write_u64((u64)(idx + 1));
+    write_str("] ");
+    write_str(state);
+    write_str(" ");
+    write_str(jobs[idx].label);
+    write_str("\n");
+}
+
+static int job_add(i64 pid, i64 pgid, int stopped, const char *label) {
+    int idx = job_alloc();
+    if (idx < 0) {
+        write_str("sh: too many jobs\n");
+        return -1;
+    }
+    jobs[idx].active = 1;
+    jobs[idx].stopped = stopped;
+    jobs[idx].pid = pid;
+    jobs[idx].pgid = pgid;
+    int n = 0;
+    while (label[n] != '\0' && n < JOB_LABEL - 1) {
+        jobs[idx].label[n] = label[n];
+        n++;
+    }
+    jobs[idx].label[n] = '\0';
+    return idx;
+}
+
+static void job_poll(int notify) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!jobs[i].active || jobs[i].stopped) continue;
+        u64 st = 0;
+        u64 opts = WAIT_NOHANG_OPT | WAIT_STOPPED_OPT;
+        i64 w = syscall3(SYS_WAIT, (u64)jobs[i].pid, (u64)&st, opts);
+        if (w == 0 || w < 0) continue;
+        if ((st & WAIT_STOPPED_TAG) != 0) {
+            jobs[i].stopped = 1;
+            if (notify) job_print(i, "Stopped");
+        } else {
+            jobs[i].active = 0;
+            if (notify) {
+                write_str("[");
+                write_u64((u64)(i + 1));
+                write_str("] Done ");
+                write_u64(st);
+                write_str("\n");
+            }
+        }
+    }
+}
+
+static int job_select(int argc, char **argv, const char *cmd) {
+    if (argc >= 2) {
+        const char *s = argv[1];
+        u64 value = 0;
+        int digits = 0;
+        while (*s >= '0' && *s <= '9') {
+            value = value * 10 + (u64)(*s - '0');
+            s++;
+            digits++;
+        }
+        if (digits == 0 || *s != '\0' || value == 0 ||
+            value > MAX_JOBS) {
+            write_str(cmd);
+            write_str(": no such job ");
+            write_str(argv[1]);
+            write_str("\n");
+            return -1;
+        }
+        int idx = (int)value - 1;
+        if (!jobs[idx].active) {
+            write_str(cmd);
+            write_str(": no such job ");
+            write_str(argv[1]);
+            write_str("\n");
+            return -1;
+        }
+        return idx;
+    }
+    int found = -1;
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i].active) found = i;
+    }
+    if (found < 0) {
+        write_str(cmd);
+        write_str(": no current job\n");
+    }
+    return found;
+}
+
+static void cmd_jobs(void) {
+    job_poll(0);
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!jobs[i].active) continue;
+        job_print(i, jobs[i].stopped ? "Stopped" : "Running");
+    }
+}
+
+static void cmd_fg(int argc, char **argv) {
+    int idx = job_select(argc, argv, "fg");
+    if (idx < 0) return;
+    Job *j = &jobs[idx];
+    set_foreground(j->pgid);
+    if (j->stopped) {
+        syscall3(SYS_KILL, (u64)(-(i64)j->pgid), SIGCONT, 0);
+        j->stopped = 0;
+    }
+    u64 st = 0;
+    i64 w = syscall3(SYS_WAIT, (u64)j->pid, (u64)&st, WAIT_STOPPED_OPT);
+    set_foreground(shell_pgid);
+    if (w < 0) {
+        print_error("fg", 0, w);
+        return;
+    }
+    if ((st & WAIT_STOPPED_TAG) != 0) {
+        j->stopped = 1;
+        job_print(idx, "Stopped");
+        return;
+    }
+    j->active = 0;
+    write_str("fg: exit status ");
+    write_u64(st);
+    write_str("\n");
+}
+
+static void cmd_bg(int argc, char **argv) {
+    int idx = job_select(argc, argv, "bg");
+    if (idx < 0) return;
+    Job *j = &jobs[idx];
+    if (j->stopped) {
+        syscall3(SYS_KILL, (u64)(-(i64)j->pgid), SIGCONT, 0);
+        j->stopped = 0;
+    }
+    job_print(idx, "Running");
+}
+
+static void foreground_wait(i64 pid, const char *label, const char *prefix) {
+    u64 st = 0;
+    i64 w = syscall3(SYS_WAIT, (u64)pid, (u64)&st, WAIT_STOPPED_OPT);
+    set_foreground(shell_pgid);
+    if (w < 0) {
+        print_error(prefix, 0, w);
+        return;
+    }
+    if ((st & WAIT_STOPPED_TAG) != 0) {
+        int idx = job_add(pid, make_group_leader(pid), 1, label);
+        if (idx >= 0) job_print(idx, "Stopped");
+        return;
+    }
+    write_str(prefix);
+    write_str(": exit status ");
+    write_u64(st);
+    write_str("\n");
+}
+
+static void shell_init_job_control(void) {
+    syscall3(SYS_SIGNAL, SIGINT, SIG_IGN, 0);
+    syscall3(SYS_SIGNAL, SIGQUIT, SIG_IGN, 0);
+    syscall3(SYS_SIGNAL, SIGTSTP, SIG_IGN, 0);
+    shell_pid = syscall3(SYS_GETPID, 0, 0, 0);
+    i64 sid = syscall3(SYS_SETSID, 0, 0, 0);
+    if (sid >= 0) {
+        shell_pgid = shell_pid;
+    } else {
+        shell_pgid = syscall3(SYS_GETPGID, 0, 0, 0);
+        if (shell_pgid <= 0) shell_pgid = shell_pid;
+    }
+    set_foreground(shell_pgid);
+}
+
 static void cmd_pwd(int argc, char **argv) {
     (void)argc;
     (void)argv;
@@ -273,7 +506,7 @@ static void cmd_cd(int argc, char **argv) {
     if (err < 0) print_error("cd", path, err);
 }
 
-static void cmd_run(int argc, char **argv) {
+static void cmd_run(int argc, char **argv, const char *label) {
     if (argc < 2) {
         write_str("run: usage: run <path> [args...]\n");
         return;
@@ -289,15 +522,9 @@ static void cmd_run(int argc, char **argv) {
         print_error("run", argv[1], pid);
         return;
     }
-    u64 status = 0;
-    i64 waited = syscall3(SYS_WAIT, (u64)pid, (u64)&status, 0);
-    if (waited < 0) {
-        print_error("run", argv[1], waited);
-        return;
-    }
-    write_str("run: exit status ");
-    write_u64(status);
-    write_str("\n");
+    make_group_leader(pid);
+    set_foreground(pid);
+    foreground_wait(pid, label, "run");
 }
 
 static i64 exec_command(int argc, char **argv) {
@@ -375,7 +602,7 @@ static void end_redirect2(int saved_in, int saved_out) {
 }
 
 static void cmd_run_redirect2(int argc, char **argv, const char *in_path,
-                              const char *out_path) {
+                              const char *out_path, const char *label) {
     if (argc < 2) {
         write_str("run: usage: run <path> [args...]\n");
         return;
@@ -420,15 +647,9 @@ static void cmd_run_redirect2(int argc, char **argv, const char *in_path,
         syscall3(SYS_EXIT, 127, 0, 0);
         for (;;) { }
     }
-    u64 status = 0;
-    i64 waited = syscall3(SYS_WAIT, (u64)pid, (u64)&status, 0);
-    if (waited < 0) {
-        print_error("run", argv[1], waited);
-        return;
-    }
-    write_str("run: exit status ");
-    write_u64(status);
-    write_str("\n");
+    make_group_leader(pid);
+    set_foreground(pid);
+    foreground_wait(pid, label, "run");
 }
 
 static void cmd_exec_redirect2(int argc, char **argv, const char *in_path,
@@ -557,9 +778,10 @@ static void cmd_clear(void) {
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
               "rm <path> cat [path] run <path> [args...] "
-              "exec <path> [args...] echo ... clear help exit; "
+              "exec <path> [args...] echo ... clear help exit "
+              "jobs fg [id] bg [id]; "
               "< <path> input redirect, > <path> output redirect, "
-              "| pipeline\n");
+              "| pipeline, & background\n");
 }
 
 static void run_builtin(int argc, char **argv) {
@@ -583,6 +805,12 @@ static void run_builtin(int argc, char **argv) {
         cmd_clear();
     } else if (str_eq(argv[0], "help")) {
         cmd_help();
+    } else if (str_eq(argv[0], "jobs")) {
+        cmd_jobs();
+    } else if (str_eq(argv[0], "fg")) {
+        cmd_fg(argc, argv);
+    } else if (str_eq(argv[0], "bg")) {
+        cmd_bg(argc, argv);
     } else {
         write_str("sh: unknown command: ");
         write_str(argv[0]);
@@ -605,6 +833,10 @@ static int parse_pipeline(char **tokens, int ntokens, Stage *stages,
         s->out_path = 0;
         for (;;) {
             if (i >= ntokens) break;
+            if (str_eq(tokens[i], "&")) {
+                write_str("sh: & must follow a command\n");
+                return -1;
+            }
             if (str_eq(tokens[i], "|")) {
                 if (s->argc == 0) {
                     write_str("sh: empty pipeline stage\n");
@@ -680,7 +912,7 @@ static void pipeline_exec_stage(Stage *stage) {
     run_builtin(stage->argc, stage->argv);
 }
 
-static void cmd_pipeline(Stage *stages, int nstages) {
+static void pipeline_body(Stage *stages, int nstages) {
     int pids[MAX_STAGES];
     int npids = 0;
     int prev_read = -1;
@@ -785,7 +1017,106 @@ static void cmd_pipeline(Stage *stages, int nstages) {
     }
 }
 
-static void run_single(Stage *stage) {
+static void stage_exec_child(Stage *stage) {
+    if (stage->in_path != 0) {
+        i64 fd = syscall3(SYS_OPEN, (u64)stage->in_path, 0, 0);
+        if (fd < 0) {
+            print_error("<", stage->in_path, fd);
+            syscall3(SYS_EXIT, 125, 0, 0);
+            for (;;) { }
+        }
+        syscall3(SYS_DUP2, (u64)fd, 0, 0);
+        syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+    }
+    if (stage->out_path != 0) {
+        i64 fd = syscall3(SYS_OPEN, (u64)stage->out_path,
+                          O_WRONLY | O_CREAT | O_TRUNC, 0);
+        if (fd < 0) {
+            print_error(">", stage->out_path, fd);
+            syscall3(SYS_EXIT, 125, 0, 0);
+            for (;;) { }
+        }
+        syscall3(SYS_DUP2, (u64)fd, 1, 0);
+        syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+    }
+    pipeline_exec_stage(stage);
+    syscall3(SYS_EXIT, 0, 0, 0);
+    for (;;) { }
+}
+
+static void cmd_pipeline(Stage *stages, int nstages, const char *label) {
+    i64 pid = syscall3(SYS_FORK, 0, 0, 0);
+    if (pid < 0) {
+        print_error("fork", 0, pid);
+        return;
+    }
+    if (pid == 0) {
+        make_group_leader(0);
+        pipeline_body(stages, nstages);
+        syscall3(SYS_EXIT, 0, 0, 0);
+        for (;;) { }
+    }
+    make_group_leader(pid);
+    set_foreground(pid);
+    u64 st = 0;
+    i64 w = syscall3(SYS_WAIT, (u64)pid, (u64)&st, WAIT_STOPPED_OPT);
+    set_foreground(shell_pgid);
+    if (w < 0) {
+        print_error("wait", 0, w);
+        return;
+    }
+    if ((st & WAIT_STOPPED_TAG) != 0) {
+        int idx = job_add(pid, make_group_leader(pid), 1, label);
+        if (idx >= 0) job_print(idx, "Stopped");
+    }
+}
+
+static void cmd_background_single(Stage *stage, const char *label) {
+    i64 pid = syscall3(SYS_FORK, 0, 0, 0);
+    if (pid < 0) {
+        print_error("fork", 0, pid);
+        return;
+    }
+    if (pid == 0) {
+        make_group_leader(0);
+        stage_exec_child(stage);
+    }
+    make_group_leader(pid);
+    int idx = job_add(pid, pid, 0, label);
+    if (idx >= 0) {
+        write_str("[");
+        write_u64((u64)(idx + 1));
+        write_str("] ");
+        write_u64((u64)pid);
+        write_str("\n");
+    }
+}
+
+static void cmd_background_pipeline(Stage *stages, int nstages,
+                                    const char *label) {
+    i64 pid = syscall3(SYS_FORK, 0, 0, 0);
+    if (pid < 0) {
+        print_error("fork", 0, pid);
+        return;
+    }
+    if (pid == 0) {
+        make_group_leader(0);
+        pipeline_body(stages, nstages);
+        syscall3(SYS_EXIT, 0, 0, 0);
+        for (;;) { }
+    }
+    make_group_leader(pid);
+    int idx = job_add(pid, pid, 0, label);
+    if (idx >= 0) {
+        write_str("[");
+        write_u64((u64)(idx + 1));
+        write_str("] ");
+        write_u64((u64)pid);
+        write_str("\n");
+    }
+}
+
+static void run_single(Stage *stage, const char *label) {
     int argc = stage->argc;
     char **argv = stage->argv;
     const char *in_path = stage->in_path;
@@ -793,9 +1124,9 @@ static void run_single(Stage *stage) {
     int has_redir = (in_path != 0 || out_path != 0);
     if (str_eq(argv[0], "run")) {
         if (has_redir) {
-            cmd_run_redirect2(argc, argv, in_path, out_path);
+            cmd_run_redirect2(argc, argv, in_path, out_path, label);
         } else {
-            cmd_run(argc, argv);
+            cmd_run(argc, argv, label);
         }
         return;
     }
@@ -824,27 +1155,45 @@ static void shell_main(void) {
     char line[MAX_LINE];
     char *tokens[MAX_TOKENS];
     Stage stages[MAX_STAGES];
+    char label[JOB_LABEL];
     for (;;) {
+        job_poll(1);
         print_prompt();
         int len = read_line(line, (int)sizeof(line));
         if (len == 0) continue;
         int ntokens = tokenize(line, tokens, MAX_TOKENS);
         if (ntokens == 0) continue;
+        int background = 0;
+        if (str_eq(tokens[ntokens - 1], "&")) {
+            background = 1;
+            ntokens--;
+            if (ntokens == 0) {
+                write_str("sh: & must follow a command\n");
+                continue;
+            }
+        }
+        job_label_build(tokens, ntokens, label, JOB_LABEL);
         int nstages = parse_pipeline(tokens, ntokens, stages, MAX_STAGES);
         if (nstages <= 0) continue;
-        if (nstages == 1) {
-            run_single(&stages[0]);
+        if (background) {
+            if (nstages == 1) {
+                cmd_background_single(&stages[0], label);
+            } else {
+                cmd_background_pipeline(stages, nstages, label);
+            }
+        } else if (nstages == 1) {
+            run_single(&stages[0], label);
         } else {
-            cmd_pipeline(stages, nstages);
+            cmd_pipeline(stages, nstages, label);
         }
     }
 }
 
 void _start(void) {
-    /* Interactive shell ignores SIGINT so Ctrl-C cancels a line or child
-     * without terminating the shell. Forked/spawned children start with the
-     * default action and therefore terminate on Ctrl-C. */
-    syscall3(SYS_SIGNAL, SIGINT, SIG_IGN, 0);
+    /* Interactive shell ignores SIGINT/SIGQUIT/SIGTSTP and owns the
+     * controlling terminal as a session leader. Forked/spawned children start
+     * with default actions and their own process groups for foreground jobs. */
+    shell_init_job_control();
     shell_main();
     syscall3(SYS_EXIT, 0, 0, 0);
     for (;;) { }

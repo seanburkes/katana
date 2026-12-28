@@ -8,6 +8,7 @@ import ./fs
 import ./fs2
 import ./usermode
 import ./consoleinput
+import ./tty
 import ./ioapic
 import ./tasks
 import ./scheduler
@@ -223,6 +224,7 @@ proc runPositive() =
   framesBefore = freeFrameCount()
   if consoleInputInit() != ciOk:
     fail("console input initialization failed")
+  ttyInit()
   consoleInputResetForTest()
   if not consoleInputReady():
     fail("console input not ready")

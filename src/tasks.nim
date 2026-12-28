@@ -30,6 +30,7 @@ type
     tsReady,
     tsRunning,
     tsBlocked,
+    tsStopped,
     tsDone
 
   TaskAudit* = object
@@ -48,6 +49,11 @@ type
     signalsSent*: uint64
     signalsIgnored*: uint64
     signalsTerminated*: uint64
+    signalsStopped*: uint64
+    signalsContinued*: uint64
+    pgrpChanges*: uint64
+    sessionsCreated*: uint64
+    groupSignalMembers*: uint64
     sched*: SchedAudit
 
   Task = object
@@ -64,7 +70,11 @@ type
     waitingOn: pointer
     waitingChild: TaskId
     parentId: TaskId
+    pgid: TaskId
+    sid: TaskId
     exitStatus: uint64
+    stopSignal: uint64
+    stopReported: bool
     pendingSignals: uint64
     ignoredSignals: uint64
 
@@ -93,6 +103,11 @@ var
   signalSentCountValue {.volatile.}: uint64 = 0
   signalIgnoredCountValue {.volatile.}: uint64 = 0
   signalTerminateCountValue {.volatile.}: uint64 = 0
+  signalStoppedCountValue {.volatile.}: uint64 = 0
+  signalContinuedCountValue {.volatile.}: uint64 = 0
+  pgrpChangeCountValue {.volatile.}: uint64 = 0
+  sessionCreateCountValue {.volatile.}: uint64 = 0
+  groupSignalMemberCountValue {.volatile.}: uint64 = 0
 
 type
   TaskFsCloseProc* = proc(owner: TaskId) {.nimcall.}
@@ -100,12 +115,20 @@ type
   TaskFsInitProc* = proc(owner: TaskId): bool {.nimcall.}
   TaskFsForkProc* = proc(child, parent: TaskId): bool {.nimcall.}
 
+type
+  TrapAuxProc* = proc() {.nimcall.}
+
 var
+  trapAuxProc: TrapAuxProc = nil
+
   taskFsCloseAll: TaskFsCloseProc = nil
   taskFsInheritCwd: TaskFsPairProc = nil
   taskFsResetCwd: TaskFsCloseProc = nil
   taskFsInitFds: TaskFsInitProc = nil
   taskFsForkFds: TaskFsForkProc = nil
+
+proc setTrapAuxHook*(hook: TrapAuxProc) =
+  trapAuxProc = hook
 
 proc setTaskFsHooks*(closeAll: TaskFsCloseProc, inheritCwd: TaskFsPairProc,
     resetCwd: TaskFsCloseProc, initFds: TaskFsInitProc,
@@ -277,6 +300,11 @@ proc taskAuditSnapshot*(): TaskAudit =
   result.signalsSent = signalSentCountValue
   result.signalsIgnored = signalIgnoredCountValue
   result.signalsTerminated = signalTerminateCountValue
+  result.signalsStopped = signalStoppedCountValue
+  result.signalsContinued = signalContinuedCountValue
+  result.pgrpChanges = pgrpChangeCountValue
+  result.sessionsCreated = sessionCreateCountValue
+  result.groupSignalMembers = groupSignalMemberCountValue
   result.sched = schedAuditSnapshot()
   irqUnlock(guard)
 
@@ -360,6 +388,10 @@ proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
   tasks[slot] = Task()
   tasks[slot].state = tsReady
   tasks[slot].parentId = parentId
+  if parentId != 0'u32 and parentId < TaskId(MaxTasks) and
+      tasks[int(parentId)].isUser:
+    tasks[slot].pgid = tasks[int(parentId)].pgid
+    tasks[slot].sid = tasks[int(parentId)].sid
   tasks[slot].aspace = aspace
   hookInheritCwd(TaskId(slot), parentId)
   initStackCanary(slot)
@@ -425,6 +457,8 @@ proc taskForkCurrent*(frame: ptr ExceptionFrame, outChild: var TaskId):
 
   tasks[slot] = Task()
   tasks[slot].parentId = TaskId(cur)
+  tasks[slot].pgid = tasks[cur].pgid
+  tasks[slot].sid = tasks[cur].sid
   tasks[slot].aspace = childAspace
   tasks[slot].state = tsReady
   initStackCanary(slot)
@@ -608,9 +642,9 @@ type
     tsoIgnored
 
 proc taskSetSignalAction*(sig, action: uint64): bool =
-  ## Set default/ignore action for the current ring-3 task. Only a small
-  ## fixed set of signals is supported; SIGKILL cannot be ignored.
-  if not signalIsSupported(sig) or sig == SignalKill:
+  ## Set default/ignore action for the current ring-3 task. SIGKILL, SIGSTOP,
+  ## and SIGCONT cannot be ignored or changed.
+  if not signalIsSupported(sig) or signalCannotIgnore(sig):
     return false
   if action != SignalDefaultAction and action != SignalIgnoreAction:
     return false
@@ -630,9 +664,9 @@ proc taskSetSignalAction*(sig, action: uint64): bool =
   true
 
 proc taskSendSignal*(id: TaskId, sig: uint64): TaskSignalOutcome =
-  ## Queue a supported signal for a live ring-3 task and wake it if blocked.
-  ## Ignored signals succeed without becoming pending. SIGKILL cannot be
-  ## ignored.
+  ## Queue a supported signal for a live ring-3 task and wake it if blocked or
+  ## stopped by a terminating signal. SIGCONT resumes a stopped task and
+  ## clears pending stop signals; ignored signals succeed without pending.
   if not signalIsSupported(sig):
     return tsoInvalid
   if id == 0'u32 or int(id) >= MaxTasksInt:
@@ -643,7 +677,21 @@ proc taskSendSignal*(id: TaskId, sig: uint64): TaskSignalOutcome =
     irqUnlock(guard)
     return tsoInvalid
   let bit = signalBit(sig)
-  if sig != SignalKill and (t.ignoredSignals and bit) != 0'u64:
+  if sig == SignalCont:
+    t.pendingSignals = t.pendingSignals and
+      not (signalBit(SignalStop) or signalBit(SignalTstp))
+    if t.state == tsStopped:
+      t.state = tsReady
+      t.stopSignal = 0'u64
+      t.stopReported = false
+      schedPolicyOnWake(id, monotonicNsRaw())
+      signalContinuedCountValue = signalContinuedCountValue + 1'u64
+      trapSchedulePending = true
+    signalSentCountValue = signalSentCountValue + 1'u64
+    irqUnlock(guard)
+    return tsoQueued
+  if sig != SignalKill and sig != SignalStop and
+      (t.ignoredSignals and bit) != 0'u64:
     signalIgnoredCountValue = signalIgnoredCountValue + 1'u64
     irqUnlock(guard)
     return tsoIgnored
@@ -655,13 +703,20 @@ proc taskSendSignal*(id: TaskId, sig: uint64): TaskSignalOutcome =
     t.state = tsReady
     schedPolicyOnWake(id, monotonicNsRaw())
     trapSchedulePending = true
+  elif t.state == tsStopped and signalDefaultTerminates(sig):
+    t.state = tsReady
+    t.stopReported = false
+    schedPolicyOnWake(id, monotonicNsRaw())
+    trapSchedulePending = true
   irqUnlock(guard)
   tsoQueued
 
-proc taskDeliverPendingSignalInTrap*(): bool =
-  ## Deliver a pending default-terminate signal for the current ring-3 task.
-  ## Called at syscall entry (so retried syscalls observe the signal) and on
-  ## every trap return. There are no custom user handlers in this milestone.
+proc taskApplyPendingSignalInTrap*(frame: ptr ExceptionFrame,
+    rewindToSyscall: bool): bool =
+  ## Deliver a pending default-action signal for the current ring-3 task.
+  ## Termination and stop both leave the task runnable/stopped via the
+  ## scheduler decision on this trap return; stop rewinds the syscall when
+  ## invoked at syscall entry so the syscall retries after SIGCONT.
   if not schedulerReady or not irqInInterruptContext():
     return false
   let cur = int(currentTaskIdValue)
@@ -680,10 +735,169 @@ proc taskDeliverPendingSignalInTrap*(): bool =
       break
   if sig == 0'u64:
     return false
-  t.pendingSignals = 0'u64
-  signalTerminateCountValue = signalTerminateCountValue + 1'u64
-  taskTerminateCurrentInTrap(signalExitStatus(sig))
+  t.pendingSignals = t.pendingSignals and not signalBit(sig)
+  if signalDefaultTerminates(sig):
+    signalTerminateCountValue = signalTerminateCountValue + 1'u64
+    taskTerminateCurrentInTrap(signalExitStatus(sig))
+    return true
+  if signalDefaultStops(sig):
+    if rewindToSyscall and not frame.isNil:
+      frame.rip = frame.rip - 2'u64
+    t.state = tsStopped
+    t.stopSignal = sig
+    t.stopReported = false
+    signalStoppedCountValue = signalStoppedCountValue + 1'u64
+    wakeWaitersFor(TaskId(cur))
+    trapSchedulePending = true
+    return true
+  false
+
+proc taskPeekStoppedStatus*(id: TaskId, outStatus: var uint64): bool =
+  ## Peek a child's not-yet-reported stopped status without consuming it.
+  if id == 0'u32 or int(id) >= MaxTasksInt:
+    return false
+  var guard = irqLock()
+  let t = addr tasks[int(id)]
+  if not t.isUser or t.state != tsStopped or t.stopReported:
+    irqUnlock(guard)
+    return false
+  outStatus = WaitStoppedTag or t.stopSignal
+  irqUnlock(guard)
   true
+
+proc taskMarkStoppedReported*(id: TaskId) =
+  if id == 0'u32 or int(id) >= MaxTasksInt:
+    return
+  var guard = irqLock()
+  if tasks[int(id)].state == tsStopped:
+    tasks[int(id)].stopReported = true
+  irqUnlock(guard)
+
+type
+  TaskPgidOutcome* = enum
+    tpgoOk,
+    tpgoNoSuch,
+    tpgoPerm
+
+  TaskGroupSignalResult* = object
+    found*: bool
+    queued*: uint64
+    ignored*: uint64
+
+proc taskLiveUser(id: TaskId): bool {.inline.} =
+  if id == 0'u32 or int(id) >= MaxTasksInt:
+    return false
+  let st = tasks[int(id)].state
+  tasks[int(id)].isUser and st != tsFree and st != tsDone
+
+proc taskGetPgid*(id: TaskId, outPgid: var TaskId): bool =
+  outPgid = 0'u32
+  var guard = irqLock()
+  if not taskLiveUser(id):
+    irqUnlock(guard)
+    return false
+  outPgid = tasks[int(id)].pgid
+  irqUnlock(guard)
+  true
+
+proc taskGetSid*(id: TaskId, outSid: var TaskId): bool =
+  outSid = 0'u32
+  var guard = irqLock()
+  if not taskLiveUser(id):
+    irqUnlock(guard)
+    return false
+  outSid = tasks[int(id)].sid
+  irqUnlock(guard)
+  true
+
+proc taskSetPgid*(caller, target, pgid: TaskId,
+    outPgid: var TaskId): TaskPgidOutcome =
+  outPgid = 0'u32
+  var guard = irqLock()
+  if not taskLiveUser(caller):
+    irqUnlock(guard)
+    return tpgoNoSuch
+  if not taskLiveUser(target):
+    irqUnlock(guard)
+    return tpgoNoSuch
+  if target != caller and tasks[int(target)].parentId != caller:
+    irqUnlock(guard)
+    return tpgoPerm
+  if tasks[int(target)].sid == target:
+    irqUnlock(guard)
+    return tpgoPerm
+  let targetSid = tasks[int(target)].sid
+  var newPgid = if pgid == 0'u32: target else: pgid
+  if newPgid != target:
+    var found = false
+    for i in 1 ..< MaxTasksInt:
+      let id = TaskId(i)
+      if taskLiveUser(id) and tasks[i].sid == targetSid and
+          tasks[i].pgid == newPgid:
+        found = true
+        break
+    if not found:
+      irqUnlock(guard)
+      return tpgoPerm
+  tasks[int(target)].pgid = newPgid
+  pgrpChangeCountValue = pgrpChangeCountValue + 1'u64
+  outPgid = newPgid
+  irqUnlock(guard)
+  tpgoOk
+
+proc taskCreateSession*(caller: TaskId, outSid: var TaskId): bool =
+  outSid = 0'u32
+  var guard = irqLock()
+  if not taskLiveUser(caller):
+    irqUnlock(guard)
+    return false
+  if tasks[int(caller)].sid == caller:
+    irqUnlock(guard)
+    return false
+  tasks[int(caller)].sid = caller
+  tasks[int(caller)].pgid = caller
+  sessionCreateCountValue = sessionCreateCountValue + 1'u64
+  outSid = caller
+  irqUnlock(guard)
+  true
+
+proc taskSendSignalToGroup*(pgid: TaskId,
+    sig: uint64): TaskGroupSignalResult =
+  result = TaskGroupSignalResult()
+  if pgid == 0'u32 or not signalIsSupported(sig):
+    return
+  for i in 1 ..< MaxTasksInt:
+    let id = TaskId(i)
+    var live = false
+    var member = false
+    var guard = irqLock()
+    if taskLiveUser(id) and tasks[i].pgid == pgid:
+      live = true
+      member = true
+    irqUnlock(guard)
+    if live and member:
+      result.found = true
+      case taskSendSignal(id, sig)
+      of tsoQueued:
+        result.queued = result.queued + 1'u64
+        groupSignalMemberCountValue = groupSignalMemberCountValue + 1'u64
+      of tsoIgnored:
+        result.ignored = result.ignored + 1'u64
+        groupSignalMemberCountValue = groupSignalMemberCountValue + 1'u64
+      of tsoInvalid:
+        discard
+
+proc taskPgidLiveInSession*(pgid, sid: TaskId): bool =
+  if pgid == 0'u32 or sid == 0'u32:
+    return false
+  var guard = irqLock()
+  for i in 1 ..< MaxTasksInt:
+    let id = TaskId(i)
+    if taskLiveUser(id) and tasks[i].sid == sid and tasks[i].pgid == pgid:
+      irqUnlock(guard)
+      return true
+  irqUnlock(guard)
+  false
 
 proc taskExitStatus*(id: TaskId): uint64 =
   if id == 0'u32 or int(id) >= MaxTasksInt:
@@ -833,7 +1047,7 @@ proc scheduleFromTrap(frame: ptr ExceptionFrame,
   if not stackCanaryIntact(curId):
     taskFail("stack canary corrupt")
   if tasks[curId].state != tsRunning and tasks[curId].state != tsBlocked and
-      tasks[curId].state != tsDone:
+      tasks[curId].state != tsStopped and tasks[curId].state != tsDone:
     taskFail("trap return from unexpected task state")
   let cur = addr tasks[curId]
   let nowNs = monotonicNsRaw()
@@ -847,7 +1061,7 @@ proc scheduleFromTrap(frame: ptr ExceptionFrame,
   case cur.state
   of tsReady:
     discard
-  of tsBlocked:
+  of tsBlocked, tsStopped:
     schedPolicyOnBlock(TaskId(curId))
   of tsDone:
     schedPolicyOnDone(TaskId(curId))
@@ -912,7 +1126,9 @@ proc taskTrapReturnHook(frame: ptr ExceptionFrame,
     vector: int): ptr ExceptionFrame {.nimcall.} =
   if not schedulerReady:
     return frame
-  discard taskDeliverPendingSignalInTrap()
+  if not trapAuxProc.isNil:
+    trapAuxProc()
+  discard taskApplyPendingSignalInTrap(frame, false)
   if trapSchedulePending:
     trapSchedulePending = false
     return scheduleFromTrap(frame, false)

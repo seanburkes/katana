@@ -17,6 +17,8 @@ const
   KeyboardIsrDrainLimit = 64
 
 type
+  ConsoleInputByteHook* = proc(value: uint8): bool {.nimcall.}
+
   ConsoleInputError* = enum
     ciOk,
     ciNoIoApic,
@@ -73,6 +75,10 @@ var
   consoleIrqVectorValue {.volatile.}: uint8 = 0'u8
   keyboardIrqHandle: IrqHandle
   keyboardIrqVectorValue {.volatile.}: uint8 = 0'u8
+  inputByteHook: ConsoleInputByteHook = nil
+
+proc setConsoleInputByteHook*(hook: ConsoleInputByteHook) =
+  inputByteHook = hook
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -120,7 +126,11 @@ proc consoleIrqHandler(frame: ptr ExceptionFrame,
   var drained = 0
   while drained < ConsoleIsrDrainLimit and serial.rxReady():
     let b = serial.readByteNow()
-    if ringPushLocked(b):
+    if not inputByteHook.isNil and inputByteHook(b):
+      rxByteCountValue = rxByteCountValue + 1'u64
+      consumedByteCountValue = consumedByteCountValue + 1'u64
+      pushed = true
+    elif ringPushLocked(b):
       rxByteCountValue = rxByteCountValue + 1'u64
       pushed = true
     inc drained
@@ -139,7 +149,12 @@ proc keyboardIrqHandler(frame: ptr ExceptionFrame,
     keyboardScancodeCountValue = keyboardScancodeCountValue + 1'u64
     let translated = keyboard.keyboardHandleScancode(keyboardState, scan)
     if translated >= 0:
-      if ringPushLocked(uint8(translated)):
+      let b = uint8(translated)
+      if not inputByteHook.isNil and inputByteHook(b):
+        keyboardByteCountValue = keyboardByteCountValue + 1'u64
+        consumedByteCountValue = consumedByteCountValue + 1'u64
+        pushed = true
+      elif ringPushLocked(b):
         keyboardByteCountValue = keyboardByteCountValue + 1'u64
         pushed = true
       else:
