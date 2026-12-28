@@ -1,7 +1,8 @@
-## Interrupt-driven COM1 console input: a bounded byte ring fed by the serial
-## IRQ top half and drained by blocking SYS_READ on fd 0.
+## Interrupt-driven console input: one bounded byte ring fed by the COM1 UART
+## and PS/2 keyboard IRQ top halves and drained by blocking SYS_READ on fd 0.
 
 import ./serial
+import ./keyboard
 import ./acpi
 import ./ioapic
 import ./irq
@@ -11,8 +12,9 @@ import ./tasks
 const
   ConsoleRingSize* = 256
   ConsoleCom1Gsi* = 4'u32
+  ConsoleKeyboardIrq* = 1'u8
   ConsoleIsrDrainLimit = 64
-  ConsoleGsi = ConsoleCom1Gsi
+  KeyboardIsrDrainLimit = 64
 
 type
   ConsoleInputError* = enum
@@ -33,6 +35,14 @@ type
     consumedBytes*: uint64
     irqVector*: uint8
     gsi*: uint32
+    keyboardIrqs*: uint64
+    keyboardBytes*: uint64
+    keyboardScancodes*: uint64
+    keyboardDrops*: uint64
+    keyboardReady*: bool
+    keyboardError*: uint32
+    keyboardIrqVector*: uint8
+    keyboardGsi*: uint32
 
 var
   consoleRing: array[ConsoleRingSize, uint8]
@@ -41,6 +51,11 @@ var
   ringCount = 0'u32
   consoleWaitChannel: uint32 = 0'u32
   consoleInputReadyValue = false
+  consoleGsiValue = ConsoleCom1Gsi
+  keyboardState: KeyboardState
+  keyboardReadyValue = false
+  keyboardErrorValue = 0'u32
+  keyboardGsiValue = uint32(ConsoleKeyboardIrq)
 
   rxIrqCountValue {.volatile.}: uint64 = 0
   rxByteCountValue {.volatile.}: uint64 = 0
@@ -49,9 +64,15 @@ var
   consoleWaitBlockCountValue {.volatile.}: uint64 = 0
   consoleWakeCountValue {.volatile.}: uint64 = 0
   consumedByteCountValue {.volatile.}: uint64 = 0
+  keyboardIrqCountValue {.volatile.}: uint64 = 0
+  keyboardByteCountValue {.volatile.}: uint64 = 0
+  keyboardScancodeCountValue {.volatile.}: uint64 = 0
+  keyboardDropCountValue {.volatile.}: uint64 = 0
 
   consoleIrqHandle: IrqHandle
   consoleIrqVectorValue {.volatile.}: uint8 = 0'u8
+  keyboardIrqHandle: IrqHandle
+  keyboardIrqVectorValue {.volatile.}: uint8 = 0'u8
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -85,6 +106,11 @@ proc ringPopLocked(): int =
   ringHead = (ringHead + 1'u32) mod uint32(ConsoleRingSize)
   ringCount = ringCount - 1'u32
 
+proc wakeConsoleReaders() =
+  let woke = taskWakeChannelFromIrq(addr consoleWaitChannel)
+  if woke > 0'u64:
+    consoleWakeCountValue = consoleWakeCountValue + woke
+
 proc consoleIrqHandler(frame: ptr ExceptionFrame,
     ctx: pointer) {.nimcall.} =
   discard frame
@@ -99,13 +125,79 @@ proc consoleIrqHandler(frame: ptr ExceptionFrame,
       pushed = true
     inc drained
   if pushed:
-    let woke = taskWakeChannelFromIrq(addr consoleWaitChannel)
-    if woke > 0'u64:
-      consoleWakeCountValue = consoleWakeCountValue + woke
+    wakeConsoleReaders()
+
+proc keyboardIrqHandler(frame: ptr ExceptionFrame,
+    ctx: pointer) {.nimcall.} =
+  discard frame
+  discard ctx
+  keyboardIrqCountValue = keyboardIrqCountValue + 1'u64
+  var pushed = false
+  var drained = 0
+  while drained < KeyboardIsrDrainLimit and keyboard.keyboardHasOutput():
+    let scan = keyboard.keyboardReadScancode()
+    keyboardScancodeCountValue = keyboardScancodeCountValue + 1'u64
+    let translated = keyboard.keyboardHandleScancode(keyboardState, scan)
+    if translated >= 0:
+      if ringPushLocked(uint8(translated)):
+        keyboardByteCountValue = keyboardByteCountValue + 1'u64
+        pushed = true
+      else:
+        keyboardDropCountValue = keyboardDropCountValue + 1'u64
+    inc drained
+  if pushed:
+    wakeConsoleReaders()
 
 proc consoleIrqMaskHook(ctx: pointer, masked: bool): bool {.nimcall.} =
   discard ctx
-  ioapicSetGsiMasked(ConsoleGsi, masked)
+  ioapicSetGsiMasked(consoleGsiValue, masked)
+
+proc keyboardIrqMaskHook(ctx: pointer, masked: bool): bool {.nimcall.} =
+  discard ctx
+  ioapicSetGsiMasked(keyboardGsiValue, masked)
+
+proc resolveIrq(madt: MadtInfo, sourceIrq: uint8,
+    outGsi: var uint32, outActiveLow, outLevel: var bool): bool =
+  var flags = 0'u16
+  if not madtResolveLegacyIrq(madt, sourceIrq, outGsi, flags):
+    return false
+  if not madtDecodeIrqTrigger(flags, outActiveLow, outLevel):
+    return false
+  outGsi >= madt.ioApicGsiBase
+
+proc setupKeyboardInput(madt: MadtInfo) =
+  ## Initialize the PS/2 keyboard and its IRQ route as an optional input source.
+  ## Failure disables the controller and leaves the serial shell usable.
+  keyboardErrorValue = uint32(ord(keyboard.keyboardInit()))
+  if keyboardErrorValue != 0'u32:
+    return
+  keyboardResetState(keyboardState)
+  var gsi = 0'u32
+  var activeLow = false
+  var level = false
+  if not resolveIrq(madt, ConsoleKeyboardIrq, gsi, activeLow, level):
+    keyboardErrorValue = 0x100'u32
+    keyboard.keyboardShutdown()
+    return
+  keyboardGsiValue = gsi
+  if irqAlloc(irqOwnerKeyboard, keyboardIrqHandler, nil, keyboardIrqMaskHook,
+      nil, keyboardIrqHandle) != ieOk:
+    keyboardErrorValue = 0x100'u32
+    keyboard.keyboardShutdown()
+    return
+  let vector = irqVector(keyboardIrqHandle)
+  if ioapicRouteGsiEx(gsi, vector, madt.bspApicId, activeLow, level) != iaOk:
+    keyboardErrorValue = 0x100'u32
+    discard irqRelease(keyboardIrqHandle)
+    keyboard.keyboardShutdown()
+    return
+  keyboardIrqVectorValue = vector
+  if irqUnmask(keyboardIrqHandle) != ieOk:
+    keyboardErrorValue = 0x100'u32
+    discard irqRelease(keyboardIrqHandle)
+    keyboard.keyboardShutdown()
+    return
+  keyboardReadyValue = true
 
 proc consoleInputInit*(): ConsoleInputError =
   if consoleInputReadyValue:
@@ -115,13 +207,17 @@ proc consoleInputInit*(): ConsoleInputError =
     return ciNoIoApic
   if ioapicInit(madt.ioApicPhys, madt.ioApicGsiBase) != iaOk:
     return ciIoApicFailed
-  if ConsoleGsi < madt.ioApicGsiBase:
+  var gsi = 0'u32
+  var activeLow = false
+  var level = false
+  if not resolveIrq(madt, uint8(ConsoleCom1Gsi), gsi, activeLow, level):
     return ciRouteFailed
+  consoleGsiValue = gsi
   if irqAlloc(irqOwnerConsole, consoleIrqHandler, nil, consoleIrqMaskHook,
       nil, consoleIrqHandle) != ieOk:
     return ciIrqFailed
   let vector = irqVector(consoleIrqHandle)
-  if ioapicRouteGsi(ConsoleGsi, vector, madt.bspApicId) != iaOk:
+  if ioapicRouteGsiEx(gsi, vector, madt.bspApicId, activeLow, level) != iaOk:
     discard irqRelease(consoleIrqHandle)
     return ciRouteFailed
   consoleIrqVectorValue = vector
@@ -131,6 +227,7 @@ proc consoleInputInit*(): ConsoleInputError =
     discard irqMask(consoleIrqHandle)
     discard irqRelease(consoleIrqHandle)
     return ciUnmaskFailed
+  setupKeyboardInput(madt)
   consoleInputReadyValue = true
   ciOk
 
@@ -190,7 +287,15 @@ proc consoleInputAudit*(): ConsoleInputAudit =
   result.wakeups = consoleWakeCountValue
   result.consumedBytes = consumedByteCountValue
   result.irqVector = consoleIrqVectorValue
-  result.gsi = ConsoleGsi
+  result.gsi = consoleGsiValue
+  result.keyboardIrqs = keyboardIrqCountValue
+  result.keyboardBytes = keyboardByteCountValue
+  result.keyboardScancodes = keyboardScancodeCountValue
+  result.keyboardDrops = keyboardDropCountValue
+  result.keyboardReady = keyboardReadyValue
+  result.keyboardError = keyboardErrorValue
+  result.keyboardIrqVector = keyboardIrqVectorValue
+  result.keyboardGsi = keyboardGsiValue
   irqUnlock(guard)
 
 proc consoleInputResetForTest*() =
@@ -205,11 +310,32 @@ proc consoleInputResetForTest*() =
   consoleWaitBlockCountValue = 0'u64
   consoleWakeCountValue = 0'u64
   consumedByteCountValue = 0'u64
+  keyboardIrqCountValue = 0'u64
+  keyboardByteCountValue = 0'u64
+  keyboardScancodeCountValue = 0'u64
+  keyboardDropCountValue = 0'u64
+  keyboardResetState(keyboardState)
   irqUnlock(guard)
 
 proc consoleInputInjectForTest*(value: uint8): bool =
   var guard = irqLock()
   result = ringPushLocked(value)
+  irqUnlock(guard)
+
+proc consoleInputInjectScancodeForTest*(scancode: uint8): int =
+  ## Drive the keyboard model into the shared ring; returns the pushed byte,
+  ## -1 when the scancode produced no character, or -2 when the ring was full.
+  var guard = irqLock()
+  keyboardScancodeCountValue = keyboardScancodeCountValue + 1'u64
+  let translated = keyboard.keyboardHandleScancode(keyboardState, scancode)
+  if translated < 0:
+    result = -1
+  elif ringPushLocked(uint8(translated)):
+    keyboardByteCountValue = keyboardByteCountValue + 1'u64
+    result = translated
+  else:
+    keyboardDropCountValue = keyboardDropCountValue + 1'u64
+    result = -2
   irqUnlock(guard)
 
 proc consoleInputTakeForTest*(): int =

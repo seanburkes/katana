@@ -16,7 +16,9 @@ const
 
   RedirMask = 1'u32 shl 16
   RedirEdge = 0'u32 shl 15
+  RedirLevel = 1'u32 shl 15
   RedirActiveHigh = 0'u32 shl 13
+  RedirActiveLow = 1'u32 shl 13
 
 type
   IoApicError* = enum
@@ -84,8 +86,8 @@ proc ioapicInit*(phys: uint64, gsiBase: uint32): IoApicError =
   ioApicReadyValue = true
   iaOk
 
-proc ioapicRouteGsi*(gsi: uint32, vector: uint8,
-    destApicId: uint8): IoApicError =
+proc ioapicRouteGsiEx*(gsi: uint32, vector: uint8, destApicId: uint8,
+    activeLow, levelTriggered: bool): IoApicError =
   if not ioApicReadyValue:
     return iaNotReady
   if gsi < ioApicGsiBaseValue:
@@ -96,11 +98,18 @@ proc ioapicRouteGsi*(gsi: uint32, vector: uint8,
   if vector < 32'u8:
     return iaBadGsi
   let reg = IoApicRegRedirBase + pin * 2'u32
+  let low = (if activeLow: RedirActiveLow else: RedirActiveHigh) or
+    (if levelTriggered: RedirLevel else: RedirEdge) or
+    RedirMask or uint32(vector)
   var guard = irqLock()
   writeReg(reg + 1'u32, uint32(destApicId) shl 24)
-  writeReg(reg, RedirActiveHigh or RedirEdge or RedirMask or uint32(vector))
+  writeReg(reg, low)
   irqUnlock(guard)
   iaOk
+
+proc ioapicRouteGsi*(gsi: uint32, vector: uint8,
+    destApicId: uint8): IoApicError =
+  ioapicRouteGsiEx(gsi, vector, destApicId, false, false)
 
 proc ioapicSetGsiMasked*(gsi: uint32, masked: bool): bool =
   if not ioApicReadyValue or gsi < ioApicGsiBaseValue:

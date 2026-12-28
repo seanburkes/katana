@@ -10,6 +10,7 @@ import ./exceptions
 import ./uaccess
 import ./memory
 import ./paging
+import ./console
 import ./fs
 import ./consoleinput
 import ./acpi
@@ -35,6 +36,7 @@ import ./shelltest
 import ./fs2test
 import ./exectest
 import ./forktest
+import ./keyboardtest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -183,6 +185,11 @@ proc kmain() {.exportc, cdecl.} =
     runForkTest(forkTest)
     katanaHalt()
 
+  let keyboardTest = keyboardTestVariant()
+  if keyboardTest >= 0:
+    runKeyboardTest(keyboardTest)
+    katanaHalt()
+
   if memTestRequested():
     runMemorySelfTest()
 
@@ -194,6 +201,7 @@ proc kmain() {.exportc, cdecl.} =
   if pagingTest >= 0:
     runPagingTest(pagingTest)
 
+  discard consoleInit()
   let consoleErr = consoleInputInit()
   if consoleErr != ciOk:
     bootFailConsole(consoleErr)

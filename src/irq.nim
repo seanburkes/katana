@@ -21,7 +21,8 @@ type
     irqOwnerNone,
     irqOwnerTest,
     irqOwnerVirtioBlk,
-    irqOwnerConsole
+    irqOwnerConsole,
+    irqOwnerKeyboard
 
   IrqState* = enum
     irqStateFree,

@@ -322,6 +322,10 @@ test-exec:
 test-fork:
     @tools/boot/test-fork.sh
 
+# Build and boot keyboard/terminal self-tests with QEMU monitor key injection.
+test-terminal:
+    @tools/boot/test-terminal.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

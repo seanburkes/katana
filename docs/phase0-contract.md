@@ -109,9 +109,15 @@ The flags are load-bearing:
   test windows come from a fixed-capacity first-fit allocator (`src/va.nim`) in the
   64 GiB arena at `0x0000004000000000`; no fixed per-device VA constants remain.
 - **Console:** ASCII 8x16 bitmap font over the framebuffer with newline/carriage-
-  return/tab, bounded clipping, and row scrolling; serial fallback when the
-  framebuffer is unavailable. Console initialization is explicit and task-context
-  only; normal boot stays unchanged.
+  return/tab/backspace (including DEL) handling, bounded clipping, row scrolling,
+  a bounded cell shadow (320x128 cells), inverse-video cursor rendering/erase,
+  clear-line/clear-screen operations, and serial fallback when the framebuffer
+  is unavailable. Console initialization is explicit and task-context only;
+  normal boot initializes it before `/bin/init` spawns. `SYS_WRITE` routes user
+  output through `consoleWriteTerminalChar`: framebuffer glyphs plus a
+  byte-exact COM1 mirror when framebuffer mode is active, or serial-only once
+  when uninitialized/serial fallback. Kernel boot/panic diagnostics stay direct
+  on COM1.
 - **User mode and address spaces:** Address spaces are PML4 roots that share the
   kernel's higher half and low-half VA arena and own PML4 index 1
   (`0x0000008000000000..0x000000FFFFFFFFFF`). User mappings carry the U/S bit on
@@ -223,24 +229,45 @@ The flags are load-bearing:
   termination releases its descriptor references; children of exiting tasks
   reparent to task 0, and the kernel idle loop reaps finished orphaned user
   tasks with an `orphanReaps` audit counter.
-- **Console input, I/O APIC, and init:** `src/acpi.nim` captures the first MADT
-  I/O APIC address and GSI base. `src/ioapic.nim` maps the I/O APIC MMIO window
-  through the VA allocator, masks all redirection entries at boot, and programs
-  GSI 4 (COM1/ISA IRQ4) as an active-high edge entry targeting the BSP. The
-  console claims its IDT vector through `src/irq.nim` (`irqOwnerConsole`) with a
-  mask hook that toggles the redirection mask bit. `src/serial.nim` enables the
-  UART received-data interrupt (`IER = 0x01`) with a 1-byte FIFO RX trigger
-  (`FCR = 0x07`). The bounded top half in `src/consoleinput.nim` drains the
-  UART into a 256-byte ring, never prints, and wakes a blocked reader on the
-  console wait channel. `SYS_READ` on fd 0 blocks by rewinding RIP to
-  `int $0x80` and retrying when the IRQ wakes the task; bytes are peeked and
-  consumed only after `copyToUser` succeeds. Normal boot initializes the console
-  input path, selects the round-robin scheduler for the interactive idle loop,
-  spawns `/bin/init` from the initramfs as a child of task 0 via the shared
-  path-spawn helper, yields into it, and enters a yield/reap/`sti; hlt` idle loop.
-  The initramfs ships a freestanding C shell fixture (`tools/fixtures/init.c`)
-  compiled with `-mcmodel=large` and the `int $0x80` ABI. Its terminal is COM1;
-  framebuffer mirroring is not implemented.
+- **Console input, keyboard, I/O APIC, and init:** `src/acpi.nim` captures the
+  first MADT I/O APIC address/GSI base and retains up to 16 Interrupt Source
+  Override records (bus/source IRQ/GSI/flags, validating polarity/trigger and
+  rejecting duplicates/reserved encodings). `madtResolveLegacyIrq` maps ISA
+  IRQ4 (COM1) and IRQ1 (PS/2 keyboard) to their GSI/flags, defaulting to an
+  identity active-high edge mapping when no override exists.
+  `src/ioapic.nim` maps the I/O APIC MMIO window through the VA allocator,
+  masks all redirection entries at boot, and programs active-high/active-low
+  edge/level entries according to the decoded MADT flags. The console claims
+  its IDT vector through `src/irq.nim` (`irqOwnerConsole`) with a mask hook that
+  toggles its GSI mask bit. `src/serial.nim` enables the UART received-data
+  interrupt (`IER = 0x01`) with a 1-byte FIFO RX trigger (`FCR = 0x07`). The
+  bounded COM1 top half in `src/consoleinput.nim` drains the UART into a
+  256-byte ring, never prints, and wakes blocked readers.
+- **PS/2 keyboard:** `src/keyboard.nim` performs bounded i8042 port 0x60/0x64
+  initialization (IRQ1 + translation config, scanning enable `0xF4`,
+  ACK/timeout checks) and provides a pure scan-code-set-1 encoder state machine
+  (make/break, Shift/Caps Lock, Ctrl/Alt, US punctuation/digits/letters, Enter,
+  Backspace, Tab, Esc, E0/E1 prefix consumption). The keyboard claims
+  `irqOwnerKeyboard`, routes its resolved GSI with a mask hook, and uses a
+  bounded IRQ top half that translates scancodes and pushes bytes into the same
+  input ring as COM1. Keyboard initialization failure disables the port and
+  leaves the COM1 shell usable; audit counters report ready/error/IRQ/byte/
+  scancode/drop state. `src/consoleinput.nim` keeps source-tagged counters
+  (`rxIrqs`/`rxBytes` for COM1, `keyboardIrqs`/`keyboardBytes`/`keyboardScancodes`/
+  `keyboardDrops` for PS/2) and mixed FIFO ordering. `SYS_READ` on fd 0 blocks
+  by rewinding RIP to `int $0x80` and retrying when either IRQ wakes the task;
+  bytes are peeked and consumed only after `copyToUser` succeeds. Normal boot
+  initializes the framebuffer console and input paths, selects round-robin,
+  spawns `/bin/init` from the initramfs as a child of task 0, yields into it,
+  and enters a yield/reap/`sti; hlt` idle loop. The initramfs ships a
+  freestanding C shell fixture (`tools/fixtures/init.c`) compiled with
+  `-mcmodel=large` and the `int $0x80` ABI; its terminal is now both the
+  framebuffer console and COM1 mirror, with PS/2 + COM1 input.
+- **QEMU monitor test seam:** `tools/boot/run-qemu.sh` keeps `-monitor none` by
+  default and accepts `KATANA_QEMU_MONITOR` to attach a monitor URL (for example
+  a Unix socket). `tools/boot/qemu_monitor.py` sends bounded HMP `sendkey` and
+  `screendump` commands for PS/2 input and framebuffer screenshots without new
+  host dependencies.
 - **Writable KATFS2 on a dedicated data disk:** `tools/boot/mkimage.sh` formats a
   fresh 16 MiB raw `build/data.img` with `tools/boot/katfs2.py` and
   `tools/boot/run-qemu.sh` attaches it as a second `virtio-blk` drive.
@@ -296,6 +323,15 @@ The flags are load-bearing:
   immediately, hide missing reference-count/teardown bugs, and leave no natural
   path to later demand paging; the COW model exercises `#PF` handling and
   shared-frame release now.
+- **Parsing ANSI/VT escape sequences in the terminal-foundation milestone:**
+  deferred. The foundation first establishes the PS/2/IRQ/ring/console seam and
+  a pixel-correct cursor/backspace/scroll model; an explicit CSI state machine,
+  colors, and cursor addressing belong to the follow-up terminal-control
+  milestone so parser state does not complicate the hardware integration.
+- **Using a polling keyboard loop or USB HID first:** rejected for this
+  milestone because Q35 exposes a legacy i8042 PS/2 controller with IRQ1/GSI1
+  that exercises the existing IRQ ownership and I/O APIC layers directly; USB
+  enumeration would add a controller stack before proving the terminal seam.
 - **Retrying `copyToUser` inside the kernel `#PF` hook for COW pages:** rejected
   because `rep movsb` restart state is subtle and the hook already has a
   fail-closed fixup contract. `copyToUser()` instead breaks COW for its
@@ -373,7 +409,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-irq` | Build and boot the IRQ ownership/deferred-work self-test and the MSI-X virtio-blk completion self-test, asserting `KATANA: IRQ OK` once per variant, and verifying the interrupt-mode test disk and MSI-X entry diagnostics on the host. |
 | `just test-notify` | Build and boot the notification policy/counter model self-test and the live poll/interrupt/hybrid virtio-blk mode tests, asserting `KATANA: NOTIFY OK` once per variant and verifying the mode diagnostics and disposable test disk on the host. |
 | `just test-queue` | Build and boot the multi-entry virtqueue model self-test and live multi-inflight/multi-sector/flush/timeout-recovery virtio-blk tests, asserting `KATANA: QUEUE OK` once per variant and verifying the diagnostics and disposable test disk on the host. |
-| `just test-console` | Build and boot the VA-allocator/PAT/console model, live write-combining framebuffer console, and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
+| `just test-console` | Build and boot the VA-allocator/PAT/console model, live write-combining framebuffer console (including cursor, Backspace, clear-line, and scroll pixels), and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
 | `just test-user` | Build and boot the ring-3 syscall/fault/preemption address-space self-test and the negative stack-canary variant, asserting `KATANA: USER OK` or `KATANA: TASK FAIL: stack canary corrupt` once. |
 | `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
@@ -382,6 +418,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
+| `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear and serial mirroring; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

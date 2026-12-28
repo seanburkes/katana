@@ -146,6 +146,19 @@ proc checkModel() =
   require(consolePutCharLayout(wide, '\t', x, y) == coNone and
     wide.col == 8'u64, "model tab advance wrong")
 
+  var bs = consoleLayoutInit(4'u64, 2'u64)
+  require(consolePutCharLayout(bs, 'A', x, y) == coDraw and bs.col == 1'u64,
+    "backspace model setup failed")
+  require(consolePutCharLayout(bs, 'B', x, y) == coDraw and bs.col == 2'u64,
+    "backspace model second char failed")
+  require(consolePutCharLayout(bs, '\b', x, y) == coNone and bs.col == 1'u64,
+    "backspace model did not move left")
+  require(consolePutCharLayout(bs, char(127), x, y) == coNone and
+      bs.col == 0'u64 and bs.row == 0'u64,
+    "DEL/backspace model did not clamp at line start")
+  require(consolePutCharLayout(bs, '\b', x, y) == coNone and bs.col == 0'u64,
+    "backspace at column zero wrapped or failed")
+
   discard serial.writeString("CONSOLE: model ok\n")
 
 proc checkGlyphCell(col, row: uint64, ch: char) =
@@ -165,6 +178,26 @@ proc checkGlyphCell(col, row: uint64, ch: char) =
         else: bg
       if raw != expected:
         consoleTestFail("console glyph pixel mismatch")
+      inc gx
+    inc gy
+
+proc checkCursorCell(col, row: uint64, ch: char) =
+  let fg = encodePixel(ConsoleForeground)
+  let bg = encodePixel(ConsoleBackground)
+  var gy = 0
+  while gy < FontHeight:
+    let bits = glyphRow(ch, gy)
+    var gx = 0
+    while gx < FontWidth:
+      var raw = 0'u32
+      let px = col * uint64(FontWidth) + uint64(gx)
+      let py = row * uint64(FontHeight) + uint64(gy)
+      require(readPixel(px, py, raw), "cursor pixel read failed")
+      let expected =
+        if (bits and (1'u8 shl (7 - gx))) != 0'u8: bg
+        else: fg
+      if raw != expected:
+        consoleTestFail("cursor pixel mismatch")
       inc gx
     inc gy
 
@@ -221,6 +254,30 @@ proc checkFramebufferConsole() =
   checkGlyphCell(0'u64, 0'u64, 'B')
   let afterScroll = consoleLayout()
   require(afterScroll.scrolls == 1'u64, "console scroll count wrong")
+
+  require(consoleClearScreen(), "console clear screen failed")
+  checkCursorCell(0'u64, 0'u64, ' ')
+  require(consoleWriteString("AB"), "console cursor setup write failed")
+  checkGlyphCell(0'u64, 0'u64, 'A')
+  checkGlyphCell(1'u64, 0'u64, 'B')
+  checkCursorCell(2'u64, 0'u64, ' ')
+  require(consoleWriteChar('\b'), "console backspace failed")
+  checkGlyphCell(2'u64, 0'u64, ' ')
+  checkCursorCell(1'u64, 0'u64, 'B')
+  require(consoleWriteChar(' '), "console backspace erase failed")
+  checkGlyphCell(1'u64, 0'u64, ' ')
+  checkCursorCell(2'u64, 0'u64, ' ')
+  require(consoleWriteChar('\b'), "console second backspace failed")
+  require(consoleWriteChar('X'), "console overwrite failed")
+  checkGlyphCell(1'u64, 0'u64, 'X')
+  checkCursorCell(2'u64, 0'u64, ' ')
+  require(consoleWriteChar('\r'), "console carriage return cursor failed")
+  checkGlyphCell(2'u64, 0'u64, ' ')
+  checkCursorCell(0'u64, 0'u64, 'A')
+  require(consoleClearLine(), "console clear line failed")
+  checkCursorCell(0'u64, 0'u64, ' ')
+  checkGlyphCell(1'u64, 0'u64, ' ')
+  checkGlyphCell(2'u64, 0'u64, ' ')
 
   discard serial.writeString("CONSOLE: fb ok\n")
 

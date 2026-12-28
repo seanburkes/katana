@@ -12,6 +12,11 @@ vars_copy="build/OVMF_VARS.fd"
 [[ -f build/data.img ]] || { echo "run-qemu: missing build/data.img (run just build)" >&2; exit 1; }
 cp "$ovmf_vars" "$vars_copy"
 
+monitor_args=(-monitor none)
+if [[ -n "${KATANA_QEMU_MONITOR:-}" ]]; then
+    monitor_args=(-monitor "$KATANA_QEMU_MONITOR")
+fi
+
 exec qemu-system-x86_64 \
     -machine q35 \
     -cpu qemu64 \
@@ -23,7 +28,7 @@ exec qemu-system-x86_64 \
     -drive if=virtio,format=raw,file=build/katana.img \
     -drive if=virtio,format=raw,file=build/data.img \
     -serial stdio \
-    -monitor none \
+    "${monitor_args[@]}" \
     -no-reboot \
     -no-shutdown \
     "$@"

@@ -20,6 +20,7 @@ import ./exceptions
 import ./uaccess
 import ./elf
 import ./fs
+import ./console
 import ./consoleinput
 import ./tasks
 import ./scheduler
@@ -548,7 +549,7 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       return
     var i = 0'u64
     while i < length:
-      discard serial.writeByte(writeBounce[i])
+      discard consoleWriteTerminalChar(char(writeBounce[i]))
       i = i + 1'u64
     writeCountValue = writeCountValue + 1'u64
     frame.rax = length

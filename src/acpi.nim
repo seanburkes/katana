@@ -20,6 +20,7 @@ const
   McfgHeaderSize = 44'u64
   McfgEntrySize = 16'u64
   MaxMcfgAllocations* = 16
+  MaxMadtOverrides* = 16
   EcamBusBytes = 0x100000'u64
 
 type
@@ -53,11 +54,20 @@ type
     acMadtX2ApicUnsupported,
     acMadtBadLapicBase,
     acMadtDuplicateLapicOverride,
+    acMadtTooManyOverrides,
+    acMadtDuplicateOverride,
+    acMadtBadOverrideFlags,
     acDuplicateMcfg,
     acMcfgBadLength,
     acMcfgBadBase,
     acMcfgBadBusRange,
     acMcfgTooManyAllocations
+
+  MadtOverride* = object
+    bus*: uint8
+    sourceIrq*: uint8
+    gsi*: uint32
+    flags*: uint16
 
   MadtInfo* = object
     lapicPhys*: uint64
@@ -67,6 +77,7 @@ type
     ioApicPhys*: uint64
     ioApicGsiBase*: uint32
     overrideCount*: uint32
+    overrides*: array[MaxMadtOverrides, MadtOverride]
     flags*: uint32
     lapicOverridden*: bool
 
@@ -89,6 +100,10 @@ proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
 proc loadU8(base: uint64, off: uint64): uint8 {.inline.} =
   cast[ptr UncheckedArray[uint8]](base)[int(off)]
+
+proc loadU16(base: uint64, off: uint64): uint16 {.inline.} =
+  uint16(loadU8(base, off)) or
+    (uint16(loadU8(base, off + 1'u64)) shl 8)
 
 proc loadU32(base: uint64, off: uint64): uint32 {.inline.} =
   uint32(loadU8(base, off)) or
@@ -189,6 +204,24 @@ proc parseMadt(madtVa: uint64, length: uint64,
     of 2'u8: # Interrupt Source Override
       if entryLen != 10'u64:
         return acMadtBadEntryLength
+      let idx = int(info.overrideCount)
+      if idx >= MaxMadtOverrides:
+        return acMadtTooManyOverrides
+      let bus = loadU8(madtVa, pos + 2'u64)
+      let sourceIrq = loadU8(madtVa, pos + 3'u64)
+      let gsi = loadU32(madtVa, pos + 4'u64)
+      let flags = loadU16(madtVa, pos + 8'u64)
+      let polarity = flags and 3'u16
+      let trigger = (flags shr 2) and 3'u16
+      if polarity == 2'u16 or trigger == 2'u16 or
+          (flags and not 0xF'u16) != 0'u16:
+        return acMadtBadOverrideFlags
+      for j in 0 ..< idx:
+        if info.overrides[j].bus == bus and
+            info.overrides[j].sourceIrq == sourceIrq:
+          return acMadtDuplicateOverride
+      info.overrides[idx] = MadtOverride(bus: bus, sourceIrq: sourceIrq,
+        gsi: gsi, flags: flags)
       inc info.overrideCount
     of 3'u8: # NMI Source
       if entryLen != 6'u64:
@@ -397,6 +430,36 @@ proc acpiInitialized*(): bool {.inline.} =
 proc madtInfo*(): MadtInfo {.inline.} =
   madtInfoValue
 
+proc madtResolveLegacyIrq*(info: MadtInfo, sourceIrq: uint8,
+    outGsi: var uint32, outFlags: var uint16): bool =
+  ## Resolve a legacy bus-0 ISA IRQ to its GSI and ACPI override flags.
+  ## Identity mapping with conforming active-high edge flags is returned when
+  ## no Interrupt Source Override exists.
+  outGsi = uint32(sourceIrq)
+  outFlags = 0'u16
+  if info.overrideCount > uint32(MaxMadtOverrides):
+    return false
+  for i in 0 ..< int(info.overrideCount):
+    let o = info.overrides[i]
+    if o.bus == 0'u8 and o.sourceIrq == sourceIrq:
+      outGsi = o.gsi
+      outFlags = o.flags
+      return true
+  true
+
+proc madtDecodeIrqTrigger*(flags: uint16, activeLow: var bool,
+    levelTriggered: var bool): bool =
+  ## Decode ACPI MADT interrupt-source override flags. Polarity/trigger value
+  ## 2 is reserved; conforming (0) uses the ISA default (active-high edge).
+  let polarity = flags and 3'u16
+  let trigger = (flags shr 2) and 3'u16
+  if polarity == 2'u16 or trigger == 2'u16 or
+      (flags and not 0xF'u16) != 0'u16:
+    return false
+  activeLow = polarity == 3'u16
+  levelTriggered = trigger == 3'u16
+  true
+
 proc mcfgInfo*(): McfgInfo {.inline.} =
   mcfgInfoValue
 
@@ -496,6 +559,76 @@ proc acpiSelfTest*() =
   if info.lapicPhys != 0xFEE00000'u64 or info.cpuCount != 1'u32 or
       info.bspApicId != 0'u8 or info.flags != 1'u32:
     acpiTestFail("valid synthetic MADT fields mismatch")
+
+  buildValidTables(frameVa, frame)
+  storeU32(madtVa, 4'u64, 62'u32)
+  storeU8(madtVa, 52'u64, 2'u8) # Interrupt Source Override
+  storeU8(madtVa, 53'u64, 10'u8)
+  storeU8(madtVa, 54'u64, 0'u8)
+  storeU8(madtVa, 55'u64, 1'u8)
+  storeU32(madtVa, 56'u64, 9'u32)
+  storeU16(madtVa, 60'u64, 0x000D'u16)
+  fixTableChecksum(madtVa)
+  if parseAcpiRoot(rsdpVa, info) != acOk:
+    acpiTestFail("valid MADT interrupt override rejected")
+  if info.overrideCount != 1'u32 or info.overrides[0].bus != 0'u8 or
+      info.overrides[0].sourceIrq != 1'u8 or
+      info.overrides[0].gsi != 9'u32 or
+      info.overrides[0].flags != 0x000D'u16:
+    acpiTestFail("valid MADT interrupt override fields mismatch")
+  var resolvedGsi = 0'u32
+  var resolvedFlags = 0'u16
+  if not madtResolveLegacyIrq(info, 1'u8, resolvedGsi, resolvedFlags) or
+      resolvedGsi != 9'u32 or resolvedFlags != 0x000D'u16:
+    acpiTestFail("MADT override lookup mismatch")
+  if not madtResolveLegacyIrq(info, 4'u8, resolvedGsi, resolvedFlags) or
+      resolvedGsi != 4'u32 or resolvedFlags != 0'u16:
+    acpiTestFail("MADT identity fallback mismatch")
+  var activeLow = false
+  var levelTriggered = false
+  if not madtDecodeIrqTrigger(0x000D'u16, activeLow, levelTriggered) or
+      activeLow or not levelTriggered:
+    acpiTestFail("MADT override flag decode mismatch")
+
+  buildValidTables(frameVa, frame)
+  storeU32(madtVa, 4'u64, 62'u32)
+  storeU8(madtVa, 52'u64, 2'u8)
+  storeU8(madtVa, 53'u64, 10'u8)
+  storeU8(madtVa, 54'u64, 0'u8)
+  storeU8(madtVa, 55'u64, 1'u8)
+  storeU32(madtVa, 56'u64, 9'u32)
+  storeU16(madtVa, 60'u64, 0x0002'u16) # reserved polarity
+  fixTableChecksum(madtVa)
+  expectParse(acMadtBadOverrideFlags,
+    "MADT override with reserved flags accepted")
+
+  buildValidTables(frameVa, frame)
+  storeU32(madtVa, 4'u64, 72'u32)
+  for i in 0 ..< 2:
+    let off = 52'u64 + uint64(i) * 10'u64
+    storeU8(madtVa, off, 2'u8)
+    storeU8(madtVa, off + 1'u64, 10'u8)
+    storeU8(madtVa, off + 2'u64, 0'u8)
+    storeU8(madtVa, off + 3'u64, 1'u8)
+    storeU32(madtVa, off + 4'u64, 9'u32)
+    storeU16(madtVa, off + 8'u64, 0'u16)
+  fixTableChecksum(madtVa)
+  expectParse(acMadtDuplicateOverride,
+    "MADT duplicate interrupt override accepted")
+
+  buildValidTables(frameVa, frame)
+  storeU32(madtVa, 4'u64, uint32(52 + (MaxMadtOverrides + 1) * 10))
+  for i in 0 .. MaxMadtOverrides:
+    let off = 52'u64 + uint64(i) * 10'u64
+    storeU8(madtVa, off, 2'u8)
+    storeU8(madtVa, off + 1'u64, 10'u8)
+    storeU8(madtVa, off + 2'u64, 0'u8)
+    storeU8(madtVa, off + 3'u64, uint8(i + 1))
+    storeU32(madtVa, off + 4'u64, uint32(i + 1))
+    storeU16(madtVa, off + 8'u64, 0'u16)
+  fixTableChecksum(madtVa)
+  expectParse(acMadtTooManyOverrides,
+    "MADT with too many interrupt overrides accepted")
 
   buildValidTables(frameVa, frame)
   storeU8(rsdpVa, 0'u64, uint8(ord('X')))
@@ -730,6 +863,12 @@ proc bootFailAcpi*(err: AcpiError) {.noreturn.} =
     discard serial.writeString("MADT Local APIC base is invalid")
   of acMadtDuplicateLapicOverride:
     discard serial.writeString("MADT has duplicate Local APIC overrides")
+  of acMadtTooManyOverrides:
+    discard serial.writeString("MADT has too many interrupt source overrides")
+  of acMadtDuplicateOverride:
+    discard serial.writeString("MADT has duplicate interrupt source overrides")
+  of acMadtBadOverrideFlags:
+    discard serial.writeString("MADT interrupt source override flags are invalid")
   of acDuplicateMcfg:
     discard serial.writeString("ACPI has multiple MCFG tables")
   of acMcfgBadLength:
