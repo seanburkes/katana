@@ -11,6 +11,7 @@ cflags=(
     --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie
     -mno-red-zone -mgeneral-regs-only -fno-stack-protector -fno-builtin
     -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -O2
+    -mcmodel=large
 )
 
 build_one() { # name source
@@ -25,8 +26,10 @@ build_one parent  tools/fixtures/parent.S
 build_one fault   tools/fixtures/fault.S
 build_one fsprobe tools/fixtures/fsprobe.S
 build_one orphan  tools/fixtures/orphan.S
+build_one init    tools/fixtures/init.c
+build_one cwdprobe tools/fixtures/cwdprobe.S
 
-for name in child parent fault fsprobe orphan; do
+for name in child parent fault fsprobe orphan init cwdprobe; do
     elf="$out/$name.elf"
     header="$(readelf -hW "$elf")"
     grep -qE 'Class:[[:space:]]+ELF64' <<<"$header"

@@ -20,7 +20,8 @@ type
   IrqOwner* = enum
     irqOwnerNone,
     irqOwnerTest,
-    irqOwnerVirtioBlk
+    irqOwnerVirtioBlk,
+    irqOwnerConsole
 
   IrqState* = enum
     irqStateFree,

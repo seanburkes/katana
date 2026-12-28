@@ -282,6 +282,7 @@ proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
   tasks[slot].state = tsReady
   tasks[slot].parentId = parentId
   tasks[slot].aspace = aspace
+  fsInheritCwdForTask(TaskId(slot), parentId)
   initStackCanary(slot)
   initUserTaskFrame(slot, entry, initialRsp, arg)
   schedPolicyLockSelection()
@@ -382,6 +383,34 @@ proc taskBlockOnChild*(child: TaskId) =
   waitBlockCountValue = waitBlockCountValue + 1'u64
   trapSchedulePending = true
 
+proc taskBlockOnChannelInTrap*(channel: pointer) =
+  ## Block the current ring-3 task inside a syscall until an IRQ wakes it on
+  ## `channel`. The syscall handler rewinds RIP to int 0x80 so the syscall is
+  ## retried after wakeup.
+  if not schedulerReady or not irqInInterruptContext():
+    taskFail("channel block outside interrupt context")
+  if channel.isNil:
+    taskFail("channel block with nil channel")
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt:
+    taskFail("boot task cannot channel block")
+  if tasks[cur].state != tsRunning or not tasks[cur].isUser:
+    taskFail("channel block from non-user or non-running task")
+  tasks[cur].state = tsBlocked
+  tasks[cur].waitingOn = channel
+  trapSchedulePending = true
+
+proc taskWakeChannelFromIrq*(channel: pointer): uint64 =
+  ## Wake tasks blocked on `channel` from an interrupt top half and request a
+  ## scheduler decision on that interrupt's return path.
+  if channel.isNil:
+    return 0'u64
+  var guard = irqLock()
+  result = taskWakeAll(channel)
+  irqUnlock(guard)
+  if result > 0'u64:
+    trapSchedulePending = true
+
 proc taskTerminateCurrentInTrap*(status: uint64 = 0'u64) =
   ## Terminate the current ring-3 task from a syscall or user-fault handler.
   ## The trap-return hook performs the actual context switch.
@@ -421,6 +450,7 @@ proc taskReap*(id: TaskId, outStatus: var uint64): bool =
     return false
   outStatus = tasks[slot].exitStatus
   fsCloseAllForTask(id)
+  fsResetCwdForTask(id)
   tasks[slot] = Task()
   reapCountValue = reapCountValue + 1'u64
   true

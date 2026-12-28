@@ -306,6 +306,10 @@ test-elf:
 test-fs:
     @tools/boot/test-fs.sh
 
+# Build and boot console shell and init self-test, driving COM1 interactively.
+test-shell:
+    @tools/boot/test-shell.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

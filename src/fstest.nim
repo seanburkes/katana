@@ -97,7 +97,7 @@ proc testArchiveValidation() =
     fail("embedded archive did not validate")
   if not fsReady():
     fail("filesystem not ready after boot init")
-  if fsEntryCount() != 9:
+  if fsEntryCount() != 11:
     fail("unexpected embedded archive entry count")
   if fsArchiveBytes() != archiveLen():
     fail("embedded archive size mismatch")
@@ -331,15 +331,17 @@ proc testFdModel() =
   if fsCloseForTask(owner, fd) != fsOk:
     fail("model directory close failed")
 
-  var fds: array[MaxFdsPerTask, int]
-  for i in 0 ..< MaxFdsPerTask:
+  var fds: array[MaxOpenFilesPerTask, int]
+  for i in 0 ..< MaxOpenFilesPerTask:
     if openLiteral(owner, "/data/hello.txt", fds[i]) != fsOk:
       fail("model fill open failed")
+    if fds[i] < FirstFileFd:
+      fail("file open returned reserved console descriptor")
   if openLiteral(owner, "/data/hello.txt", fd) != fsTooManyFiles:
     fail("model fd exhaustion not EMFILE")
-  if fsOpenHandleCount() != MaxFdsPerTask:
+  if fsOpenHandleCount() != MaxOpenFilesPerTask:
     fail("model handle count mismatch after fill")
-  for i in 0 ..< MaxFdsPerTask:
+  for i in 0 ..< MaxOpenFilesPerTask:
     if fsCloseForTask(owner, fds[i]) != fsOk:
       fail("model fill close failed")
   if fsOpenHandleCount() != 0:
@@ -485,7 +487,7 @@ proc runPositive() =
   if tssRsp0() != 0'u64:
     fail("TSS rsp0 not cleared for boot task")
   discard serial.writeString(
-    "FS: summary malformed=21 entries=9 opens=6 reads=3 dirReads=5 spawns=2 orphans=1\n")
+    "FS: summary malformed=21 entries=11 opens=6 reads=3 dirReads=5 spawns=2 orphans=1\n")
   discard serial.writeString("KATANA: FS OK\n")
   katanaHalt()
 

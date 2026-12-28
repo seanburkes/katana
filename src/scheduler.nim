@@ -190,6 +190,16 @@ proc schedPolicyOnDone*(id: TaskId) =
   weightedHasLastIn[slot] = false
   weightedLastMinVruntime = weightedMinActive(weightedLastMinVruntime)
 
+proc schedAnyReadyExcept*(id: TaskId): bool =
+  ## True when any task other than `id` is currently runnable. Used by the boot
+  ## idle loop so it never sleeps while another task is waiting for CPU.
+  if id >= TaskId(MaxTasks):
+    return false
+  let mask =
+    if policyIdValue == spRoundRobin: roundRobinReady
+    else: weightedReady
+  (mask and not bitOf(int(id))) != 0'u32
+
 proc schedPolicyOnSwitchOut*(id: TaskId, nowNs: uint64) =
   if policyIdValue != spWeightedFair or id >= TaskId(MaxTasks):
     return

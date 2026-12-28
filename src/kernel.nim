@@ -11,11 +11,13 @@ import ./uaccess
 import ./memory
 import ./paging
 import ./fs
+import ./consoleinput
 import ./acpi
 import ./apic
 import ./timer
 import ./irqsafety
 import ./tasks
+import ./scheduler
 import ./concurrency
 import ./schedtest
 import ./hwtest
@@ -29,6 +31,7 @@ import ./usertest
 import ./uaucctest
 import ./elftest
 import ./fstest
+import ./shelltest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -157,6 +160,11 @@ proc kmain() {.exportc, cdecl.} =
     runFsTest(fsTest)
     katanaHalt()
 
+  let shellTest = shellTestVariant()
+  if shellTest >= 0:
+    runShellTest(shellTest)
+    katanaHalt()
+
   if memTestRequested():
     runMemorySelfTest()
 
@@ -168,4 +176,16 @@ proc kmain() {.exportc, cdecl.} =
   if pagingTest >= 0:
     runPagingTest(pagingTest)
 
-  timerIdleLoop()
+  let consoleErr = consoleInputInit()
+  if consoleErr != ciOk:
+    bootFailConsole(consoleErr)
+  discard schedSelectPolicy(spRoundRobin)
+  var initErr = 0'u64
+  if spawnInitProcess("/bin/init", initErr) == 0'u32:
+    fail("could not spawn /bin/init")
+  while true:
+    discard taskReapOrphans()
+    taskYield()
+    while schedAnyReadyExcept(0'u32):
+      taskYield()
+    timerIdleWaitOnce()

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Boot build/katana.img under QEMU and require exactly one
-# "KATANA: BOOT OK\n" line on COM1. The kernel halts and keeps QEMU alive, so
-# poll serial output with a bounded timeout instead of waiting for QEMU to exit.
+# Boot build/katana.img under QEMU and require exactly one "KATANA: BOOT OK"
+# line on COM1. Normal boot then launches /bin/init, which prints a shell prompt
+# and waits for input; poll serial output with a bounded timeout and leave QEMU
+# alive instead of waiting for it to exit.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -25,7 +26,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-ok_hex="4b4154414e413a20424f4f54204f4b0a" # 16 bytes: "KATANA: BOOT OK\n"
 deadline=$(( SECONDS + timeout_s ))
 result="timeout"
 
@@ -35,11 +35,8 @@ while (( SECONDS < deadline )); do
         break
     fi
     if grep -aqF 'KATANA: BOOT OK' "$out"; then
-        suffix_hex="$(tail -c 16 "$out" | od -An -tx1 | tr -d ' \n')"
-        if [[ "$suffix_hex" == "$ok_hex" ]]; then
-            result=ok
-            break
-        fi
+        result=ok
+        break
     fi
     if ! kill -0 "$qemu_pid" 2>/dev/null; then
         result="qemu exited early"

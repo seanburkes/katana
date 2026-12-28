@@ -64,6 +64,8 @@ type
     cpuCount*: uint32
     bspApicId*: uint8
     ioApicCount*: uint32
+    ioApicPhys*: uint64
+    ioApicGsiBase*: uint32
     overrideCount*: uint32
     flags*: uint32
     lapicOverridden*: bool
@@ -180,6 +182,9 @@ proc parseMadt(madtVa: uint64, length: uint64,
     of 1'u8: # I/O APIC
       if entryLen != 12'u64:
         return acMadtBadEntryLength
+      if info.ioApicCount == 0'u32:
+        info.ioApicPhys = uint64(loadU32(madtVa, pos + 4'u64))
+        info.ioApicGsiBase = loadU32(madtVa, pos + 8'u64)
       inc info.ioApicCount
     of 2'u8: # Interrupt Source Override
       if entryLen != 10'u64:

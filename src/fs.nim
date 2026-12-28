@@ -19,8 +19,11 @@ const
   DirEntrySize* = 64
   StatSize* = 16
   MaxFdsPerTask* = 8
+  FirstFileFd* = 3
+  MaxOpenFilesPerTask* = MaxFdsPerTask - FirstFileFd
   MaxDirBatch* = 16
   MaxFsReadChunk* = 4096'u64
+  TaskPathMaxInput = 192
 
   ArchiveHeaderSize = 32'u64
   ArchiveEntrySize = 64'u64
@@ -83,6 +86,8 @@ var
   entryCountValue: int = 0
   fsReadyValue = false
   openSlots: array[MaxTasks, array[MaxFdsPerTask, OpenSlot]]
+  cwdPaths: array[MaxTasks, array[MaxFsPathBuffer, uint8]]
+  cwdLens: array[MaxTasks, int]
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -281,6 +286,9 @@ proc fsInit*(): FsError =
   for owner in 0 ..< int(MaxTasks):
     for fd in 0 ..< MaxFdsPerTask:
       openSlots[owner][fd] = OpenSlot()
+    cwdLens[owner] = 0
+    for k in 0 ..< MaxFsPathBuffer:
+      cwdPaths[owner][k] = 0'u8
   archiveBase = start
   archiveLengthValue = length
   entryCountValue = int(rd32(start, HeaderCountOffset))
@@ -343,22 +351,39 @@ proc normalizePath(src: ptr uint8, srcLen: uint64,
   outLen = dstLen
   fsOk
 
-proc fsResolveBytes*(path: ptr uint8, pathLen: uint64,
-    outNode: var int): FsError =
-  ## Resolve a path relative to the archive root. `outNode` is -1 for the root
-  ## directory, otherwise an archive entry index.
-  outNode = -1
+proc normalizeForTask(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    dst: var array[MaxFsPathBuffer, uint8], outLen: var int): FsError =
+  outLen = 0
   if not fsReadyValue:
     return fsInvalidArchive
   if path.isNil or pathLen == 0'u64:
     return fsBadPath
-  var norm: array[MaxFsPathBuffer, uint8]
-  var normLen = 0
-  let nerr = normalizePath(path, pathLen, norm, normLen)
-  if nerr != fsOk:
-    return nerr
+  let s = cast[ptr UncheckedArray[uint8]](path)
+  if s[0] == uint8(ord('/')):
+    return normalizePath(path, pathLen, dst, outLen)
+  let idx = int(owner)
+  if idx < 0 or idx >= int(MaxTasks):
+    return fsBadHandle
+  let cwdLen = cwdLens[idx]
+  var combined: array[TaskPathMaxInput, uint8]
+  var total = 0
+  if cwdLen > 0:
+    for k in 0 ..< cwdLen:
+      combined[total] = cwdPaths[idx][k]
+      inc total
+    combined[total] = uint8(ord('/'))
+    inc total
+  if pathLen > uint64(TaskPathMaxInput - total):
+    return fsNameTooLong
+  for k in 0 ..< int(pathLen):
+    combined[total + k] = s[k]
+  total += int(pathLen)
+  normalizePath(addr combined[0], uint64(total), dst, outLen)
+
+proc resolveNormalized(norm: var array[MaxFsPathBuffer, uint8],
+    normLen: int, outNode: var int): FsError =
+  outNode = -1
   if normLen == 0:
-    outNode = -1
     return fsOk
   var pos = 0
   while pos < normLen:
@@ -376,6 +401,100 @@ proc fsResolveBytes*(path: ptr uint8, pathLen: uint64,
       return fsOk
     pos = stop + 1
   fsNotFound
+
+proc fsResolveBytes*(path: ptr uint8, pathLen: uint64,
+    outNode: var int): FsError =
+  ## Resolve a path relative to the archive root. `outNode` is -1 for the root
+  ## directory, otherwise an archive entry index.
+  outNode = -1
+  if not fsReadyValue:
+    return fsInvalidArchive
+  if path.isNil or pathLen == 0'u64:
+    return fsBadPath
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  let nerr = normalizePath(path, pathLen, norm, normLen)
+  if nerr != fsOk:
+    return nerr
+  resolveNormalized(norm, normLen, outNode)
+
+proc fsResolveForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    outNode: var int): FsError =
+  ## Resolve a path against the task's working directory. Absolute paths start
+  ## at the archive root; relative paths are joined to the task's cwd first.
+  outNode = -1
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
+  if nerr != fsOk:
+    return nerr
+  resolveNormalized(norm, normLen, outNode)
+
+proc fsNodeStat*(node: int, outStat: var FsStat): FsError
+
+proc fsChdirForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64): FsError =
+  let idx = int(owner)
+  if idx < 0 or idx >= int(MaxTasks):
+    return fsBadHandle
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
+  if nerr != fsOk:
+    return nerr
+  var node = -1
+  let rerr = resolveNormalized(norm, normLen, node)
+  if rerr != fsOk:
+    return rerr
+  var stat: FsStat
+  let serr = fsNodeStat(node, stat)
+  if serr != fsOk:
+    return serr
+  if stat.kind != fkDir:
+    return fsNotDir
+  cwdLens[idx] = normLen
+  for k in 0 ..< MaxFsPathBuffer:
+    cwdPaths[idx][k] = if k < normLen: norm[k] else: 0'u8
+  fsOk
+
+proc fsGetCwdForTask*(owner: TaskId, dst: ptr uint8, dstSize: uint64,
+    outLen: var uint64): FsError =
+  outLen = 0'u64
+  let idx = int(owner)
+  if idx < 0 or idx >= int(MaxTasks) or not fsReadyValue:
+    return fsBadHandle
+  let cwdLen = cwdLens[idx]
+  let displayLen = if cwdLen == 0: 1 else: cwdLen + 1
+  let need = uint64(displayLen) + 1'u64
+  if dst.isNil or dstSize < need:
+    return fsBadArgument
+  let d = cast[ptr UncheckedArray[uint8]](dst)
+  d[0] = uint8(ord('/'))
+  for k in 0 ..< cwdLen:
+    d[1 + k] = cwdPaths[idx][k]
+  d[displayLen] = 0'u8
+  outLen = uint64(displayLen)
+  fsOk
+
+proc fsResetCwdForTask*(owner: TaskId) =
+  let idx = int(owner)
+  if idx < 0 or idx >= int(MaxTasks):
+    return
+  cwdLens[idx] = 0
+  for k in 0 ..< MaxFsPathBuffer:
+    cwdPaths[idx][k] = 0'u8
+
+proc fsInheritCwdForTask*(child, parent: TaskId) =
+  let ci = int(child)
+  if ci < 0 or ci >= int(MaxTasks):
+    return
+  fsResetCwdForTask(child)
+  let pi = int(parent)
+  if pi < 0 or pi >= int(MaxTasks):
+    return
+  let plen = cwdLens[pi]
+  cwdLens[ci] = plen
+  for k in 0 ..< plen:
+    cwdPaths[ci][k] = cwdPaths[pi][k]
 
 proc fsNodeStat*(node: int, outStat: var FsStat): FsError =
   if not fsReadyValue:
@@ -408,7 +527,7 @@ proc fsNodeData*(node: int, outPtr: var ptr uint8,
   fsOk
 
 proc validSlot(owner: TaskId, fd: int): bool {.inline.} =
-  owner < TaskId(MaxTasks) and fd >= 0 and fd < MaxFdsPerTask and
+  owner < TaskId(MaxTasks) and fd >= FirstFileFd and fd < MaxFdsPerTask and
     openSlots[int(owner)][fd].inUse and
     openSlots[int(owner)][fd].owner == owner
 
@@ -418,11 +537,11 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
   if owner >= TaskId(MaxTasks):
     return fsBadHandle
   var node = -1
-  let err = fsResolveBytes(path, pathLen, node)
+  let err = fsResolveForTask(owner, path, pathLen, node)
   if err != fsOk:
     return err
   var slot = -1
-  for fd in 0 ..< MaxFdsPerTask:
+  for fd in FirstFileFd ..< MaxFdsPerTask:
     if not openSlots[int(owner)][fd].inUse:
       slot = fd
       break

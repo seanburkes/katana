@@ -149,14 +149,35 @@ The flags are load-bearing:
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`.
   `src/fs.nim` validates the whole image before publishing it, normalizes
-  kernel-copied user paths (`.`, `..`, duplicate/trailing slashes, resolved
-  against the archive root), and exposes a fixed per-task descriptor table
-  (`MaxFdsPerTask = 8`) with `SYS_OPEN`/`SYS_READ`/`SYS_CLOSE`/`SYS_STAT`/
-  `SYS_GETDENTS` and 4 KiB/16-entry `MaxDirBatch` kernel bounce buffers. Paths
-  are root-relative until per-process working directories exist. Task
-  termination closes its descriptors; children of exiting tasks reparent to
-  task 0, and the kernel idle loop reaps finished orphaned user tasks with an
-  `orphanReaps` audit counter.
+  kernel-copied user paths (`.`, `..`, duplicate/trailing slashes), and exposes
+  a fixed per-task descriptor table (`MaxFdsPerTask = 8`). Descriptors 0/1/2 are
+  reserved for stdin/stdout/stderr console slots; archive files allocate
+  descriptors 3..7 (`MaxOpenFilesPerTask = 5`). The table supports `SYS_OPEN`/
+  `SYS_READ`/`SYS_CLOSE`/`SYS_STAT`/`SYS_GETDENTS` and 4 KiB/16-entry
+  `MaxDirBatch` kernel bounce buffers. Each task owns a canonical cwd path
+  inherited from its parent and reset on reap; relative paths resolve against
+  the cwd and absolute paths against the archive root, with `SYS_CHDIR` (11)
+  and `SYS_GETCWD` (12) as the path state interface. Task termination closes its
+  descriptors; children of exiting tasks reparent to task 0, and the kernel idle
+  loop reaps finished orphaned user tasks with an `orphanReaps` audit counter.
+- **Console input, I/O APIC, and init:** `src/acpi.nim` captures the first MADT
+  I/O APIC address and GSI base. `src/ioapic.nim` maps the I/O APIC MMIO window
+  through the VA allocator, masks all redirection entries at boot, and programs
+  GSI 4 (COM1/ISA IRQ4) as an active-high edge entry targeting the BSP. The
+  console claims its IDT vector through `src/irq.nim` (`irqOwnerConsole`) with a
+  mask hook that toggles the redirection mask bit. `src/serial.nim` enables the
+  UART received-data interrupt (`IER = 0x01`) with a 1-byte FIFO RX trigger
+  (`FCR = 0x07`). The bounded top half in `src/consoleinput.nim` drains the
+  UART into a 256-byte ring, never prints, and wakes a blocked reader on the
+  console wait channel. `SYS_READ` on fd 0 blocks by rewinding RIP to
+  `int $0x80` and retrying when the IRQ wakes the task; bytes are peeked and
+  consumed only after `copyToUser` succeeds. Normal boot initializes the console
+  input path, selects the round-robin scheduler for the interactive idle loop,
+  spawns `/bin/init` from the initramfs as a child of task 0 via the shared
+  path-spawn helper, yields into it, and enters a yield/reap/`sti; hlt` idle loop.
+  The initramfs ships a freestanding C shell fixture (`tools/fixtures/init.c`)
+  compiled with `-mcmodel=large` and the `int $0x80` ABI. Its terminal is COM1;
+  framebuffer mirroring is not implemented.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -196,9 +217,21 @@ The flags are load-bearing:
   rejected because there is no kernel heap under `--mm:none`; the archive is
   already mapped in kernel rodata, so path spawn hands the existing
   `loadElf64Kernel` reader a direct pointer to the validated file slice.
-- **Per-process current working directory in the first filesystem milestone:**
-  deferred; all paths resolve against the archive root now so the descriptor
-  and path layer exist before `SYS_CHDIR`, `cd`, and per-task cwd state.
+- **Polled serial input in the kernel idle loop:** rejected because a polled
+  loop would spin or require a synthetic timer while the shell waits for a
+  keypress; COM1 instead uses the I/O APIC GSI 4 route, UART RX interrupt, and
+  the same trap-retry blocking pattern as `SYS_WAIT`. The 16550 FIFO trigger is
+  set to 1 byte so a single typed character asserts RDA without waiting for a
+  14-byte FIFO timeout.
+- **Per-process working directory before the shell milestone:** deferred in the
+  read-only initramfs milestone (all paths resolved at `/`) and implemented in
+  the console shell milestone as a canonical cwd path per task with
+  `SYS_CHDIR`/`SYS_GETCWD`.
+- **Initial address-space shell as assembly only:** the init/shell fixture is
+  freestanding C instead of hand-written assembly so line editing, tokenizing,
+  and directory formatting remain readable; it is built with the same
+  no-relocation, W^X fixture contract and avoids libc via its own helpers and
+  syscall stubs.
 
 ## Interface Contract
 
@@ -228,6 +261,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
 | `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |
+| `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

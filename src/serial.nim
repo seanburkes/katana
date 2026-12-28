@@ -41,13 +41,26 @@ proc writeString*(s: string): bool =
       return false
   true
 
+proc rxReady*(): bool {.inline.} =
+  (inb(RegLsr) and LsrDataReady) != 0'u8
+
+proc readByteNow*(): uint8 {.inline.} =
+  inb(RegData)
+
+proc enableRxIrq*() =
+  ## Enable only the received-data-available interrupt on COM1.
+  outb(RegIer, 0x01'u8)
+
+proc disableRxIrq*() =
+  outb(RegIer, 0x00'u8)
+
 proc serialInit*(): bool =
   outb(RegIer, 0x00'u8)   # disable all UART interrupts
   outb(RegLcr, 0x80'u8)   # DLAB on
   outb(RegData, 0x01'u8)  # divisor low: 115200 / 115200 = 1
   outb(RegIer, 0x00'u8)   # divisor high
   outb(RegLcr, 0x03'u8)   # 8N1, DLAB off
-  outb(RegFcr, 0xC7'u8)   # enable and flush FIFOs
+  outb(RegFcr, 0x07'u8)   # enable/flush FIFOs, 1-byte RX trigger
   outb(RegMcr, 0x0B'u8)   # DTR, RTS, OUT2
 
   # Bounded loopback self-test distinguishes a present UART from an absent one.
