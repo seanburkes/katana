@@ -314,6 +314,10 @@ test-shell:
 test-fs2:
     @tools/boot/test-fs2.sh
 
+# Build and boot exec/writable-ELF self-test (two boots, same disk).
+test-exec:
+    @tools/boot/test-exec.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

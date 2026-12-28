@@ -28,6 +28,7 @@ typedef unsigned char u8;
 #define SYS_SEEK     14
 #define SYS_MKDIR    15
 #define SYS_UNLINK   16
+#define SYS_EXEC     17
 
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -286,6 +287,21 @@ static void cmd_run(int argc, char **argv) {
     write_str("\n");
 }
 
+static void cmd_exec(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("exec: usage: exec <path> [args...]\n");
+        return;
+    }
+    char *child_argv[MAX_ARGS];
+    int child_argc = 0;
+    for (int i = 2; i < argc && child_argc < MAX_ARGS; i++) {
+        child_argv[child_argc++] = argv[i];
+    }
+    i64 err = syscall3(SYS_EXEC, (u64)argv[1], (u64)child_argv,
+                       (u64)child_argc);
+    print_error("exec", argv[1], err);
+}
+
 static void cmd_echo(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (i > 1) write_char(' ');
@@ -376,7 +392,8 @@ static void cmd_cat(int argc, char **argv) {
 
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
-              "rm <path> cat <path> run <path> [args...] echo ... help exit\n");
+              "rm <path> cat <path> run <path> [args...] "
+              "exec <path> [args...] echo ... help exit\n");
 }
 
 static void shell_main(void) {
@@ -404,6 +421,8 @@ static void shell_main(void) {
             cmd_cat(argc, argv);
         } else if (str_eq(argv[0], "run")) {
             cmd_run(argc, argv);
+        } else if (str_eq(argv[0], "exec")) {
+            cmd_exec(argc, argv);
         } else if (str_eq(argv[0], "echo")) {
             cmd_echo(argc, argv);
         } else if (str_eq(argv[0], "help")) {

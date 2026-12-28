@@ -56,6 +56,7 @@ type
     elfBadEntry,
     elfOutOfMemory,
     elfImageFault,
+    elfReadError,
     elfTooManyArguments,
     elfArgumentTooLong,
     elfStackBuildFailed
@@ -443,3 +444,9 @@ proc loadElf64User*(imageVa, imageLen: uint64,
     args: ptr UncheckedArray[ElfArg], argc: int): ElfLoadResult =
   var ctx = UserImageCtx(imageVa: imageVa, length: imageLen)
   loadElfWithReader(userReader, addr ctx, imageLen, args, argc)
+
+proc loadElf64Reader*(reader: ImageReader, ctx: pointer, imageLen: uint64,
+    args: ptr UncheckedArray[ElfArg], argc: int): ElfLoadResult =
+  ## Load an ELF whose bytes are supplied by a bounded reader callback. The
+  ## caller interprets reader failures through its own context.
+  loadElfWithReader(reader, ctx, imageLen, args, argc)

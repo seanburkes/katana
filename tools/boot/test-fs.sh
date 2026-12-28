@@ -41,7 +41,7 @@ else
     kill "$qemu_pid" 2>/dev/null || true
     wait "$qemu_pid" 2>/dev/null || true
 
-    summary='FS: summary malformed=21 entries=12 opens=6 reads=3 dirReads=5 spawns=2 orphans=1'
+    summary='FS: summary malformed=21 entries=13 opens=6 reads=3 dirReads=5 spawns=2 orphans=1'
     if (( ! found )); then
         bad "positive: missing 'KATANA: FS OK' in $out"
         tail -n 40 "$out" >&2 || true

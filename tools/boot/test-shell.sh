@@ -110,6 +110,21 @@ steps = [
     (b"cd ..\n", b"cd ..\nkatana:/> "),
     (b"rm work\n",
      b"rm work\nrm: is a directory: work (errno 21)\nkatana:/> "),
+    (b"cp /bin/execprobe /work/execprobe\n",
+     b"cp /bin/execprobe /work/execprobe\nkatana:/> "),
+    (b"run /work/execprobe plain spawned\n",
+     b"run /work/execprobe plain spawned\n"
+     b"EXEC: probe argc=2 argv=plain,spawned cwd=/\n"
+     b"run: exit status 0\nkatana:/> "),
+    (b"run /bin/init\n", b"run /bin/init\nkatana:/> "),
+    (b"exec /work/missing\n",
+     b"exec /work/missing\n"
+     b"exec: no such file or directory: /work/missing (errno 2)\n"
+     b"katana:/> "),
+    (b"exec /work/execprobe plain replaced\n",
+     b"exec /work/execprobe plain replaced\n"
+     b"EXEC: probe argc=2 argv=plain,replaced cwd=/\n"
+     b"run: exit status 0\nkatana:/> "),
     (b"exit\n", b"exit\nbye\n"),
 ]
 
@@ -142,7 +157,7 @@ PY
             bad "positive: model ok count != 1"
         else
             summary="$(grep -aoE 'SHELL: summary .*' "$out" | tail -n1 | tr -d '\r')"
-            expected='SHELL: summary rxBytes=203 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=203 chdirs=4 spawns=2 waits=2 fsErrors=2'
+            expected='SHELL: summary rxBytes=340 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=340 chdirs=4 spawns=4 waits=4 fsErrors=2 execs=1 execFaults=1'
             if [[ -z "$summary" ]]; then
                 bad "positive: missing SHELL summary"
             elif ! grep -qE "^${expected}$" <<<"$summary"; then
@@ -156,6 +171,9 @@ PY
                     'run: exit status 42' \
                     'cd: no such file or directory: missing (errno 2)' \
                     'sh: unknown command: badcmd' \
+                    'EXEC: probe argc=2 argv=plain,spawned cwd=/' \
+                    'EXEC: probe argc=2 argv=plain,replaced cwd=/' \
+                    'exec: no such file or directory: /work/missing (errno 2)' \
                     'bye'; do
                     if [[ "$(grep -aoF "$line" "$out" | wc -l | tr -d ' ')" != "1" ]]; then
                         bad "positive: diagnostic '$line' count != 1"

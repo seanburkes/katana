@@ -709,6 +709,53 @@ proc fsNodeData*(node: int, outPtr: var ptr uint8,
   outLen = entryDataLen(archiveBase, node)
   fsOk
 
+proc fsNodeReadAt*(node: int, offset: uint64, dst: ptr uint8,
+    maxLen: uint64, outN: var uint64): FsError =
+  ## Read up to `maxLen` bytes from any VFS file node at `offset`, without
+  ## requiring the whole file to be contiguous in kernel memory. Archive files
+  ## copy directly from the embedded image; writable files stream sectors
+  ## through `fs2ReadEntry`.
+  outN = 0'u64
+  if not fsReadyValue:
+    return fsInvalidArchive
+  if node == -1:
+    return fsIsDir
+  if isWritableNode(node):
+    let idx = writableIndex(node)
+    if idx < 0 or idx >= Fs2MaxEntries:
+      return fsNotFound
+    let kind = fs2EntryKind(idx)
+    if kind == 2'u32:
+      return fsIsDir
+    if kind != 1'u32 and kind != 3'u32:
+      return fsNotFound
+    let err = fs2ReadEntry(idx, offset, dst, maxLen, outN)
+    if err != f2Ok:
+      return fs2ToFsError(err)
+    return fsOk
+  if node < 0 or node >= entryCountValue:
+    return fsNotFound
+  if entryType(archiveBase, node) == EntryTypeDir:
+    return fsIsDir
+  let size = entryDataLen(archiveBase, node)
+  if offset >= size or maxLen == 0'u64:
+    return fsOk
+  var n = maxLen
+  if n > size - offset:
+    n = size - offset
+  if dst.isNil:
+    return fsBadArgument
+  let src = cast[uint64](archiveBase) + entryDataOffset(archiveBase, node) +
+    offset
+  let s = cast[ptr UncheckedArray[uint8]](src)
+  let d = cast[ptr UncheckedArray[uint8]](dst)
+  var i = 0'u64
+  while i < n:
+    d[int(i)] = s[int(i)]
+    i = i + 1'u64
+  outN = n
+  fsOk
+
 proc validSlot(owner: TaskId, fd: int): bool {.inline.} =
   owner < TaskId(MaxTasks) and fd >= FirstFileFd and fd < MaxFdsPerTask and
     openSlots[int(owner)][fd].inUse and

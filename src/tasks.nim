@@ -372,6 +372,32 @@ proc taskCurrentAspaceRoot*(): uint64 {.inline.} =
     return 0'u64
   tasks[cur].aspace.rootPhys
 
+proc taskReplaceCurrentAddressSpace*(newAspace: var AddressSpace): bool =
+  ## Install `newAspace` as the current ring-3 task's address space and destroy
+  ## the old image. Must be called from a syscall/fault trap context; the
+  ## current task's kernel stack and TSS rsp0 stay unchanged. On a rejected
+  ## pre-switch argument the caller still owns and must destroy `newAspace`.
+  if not schedulerReady or not irqInInterruptContext():
+    taskFail("address-space replace outside interrupt context")
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt:
+    taskFail("boot task cannot replace address space")
+  if tasks[cur].state != tsRunning or not tasks[cur].isUser:
+    taskFail("address-space replace from invalid task")
+  if newAspace.rootPhys == 0'u64 or newAspace.rootPhys == pagingRootPhys():
+    return false
+  let oldAspace = tasks[cur].aspace
+  if oldAspace.rootPhys == 0'u64 or oldAspace.rootPhys == pagingRootPhys():
+    taskFail("address-space replace without old image")
+  if switchAddressSpace(newAspace.rootPhys) != pgOk:
+    taskFail("address-space replace switch failed")
+  tasks[cur].aspace = newAspace
+  newAspace.rootPhys = 0'u64
+  var old = oldAspace
+  if destroyAddressSpace(old) != pgOk:
+    taskFail("address-space replace teardown failed")
+  true
+
 proc taskRequestTrapSchedule*() =
   ## Called by syscall/fault handlers running inside a trap frame to request a
   ## scheduler decision on that trap's return path.

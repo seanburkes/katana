@@ -178,7 +178,7 @@ proc testCwdModel() =
   expectCwd(owner, "/")
 
 proc printSummary(rxBytes, rxIrqs, ringOverflows, waitBlocks, wakeups,
-    consumed, chdirs, spawns, waits, fsErrors: uint64) =
+    consumed, chdirs, spawns, waits, fsErrors, execs, execFaults: uint64) =
   discard serial.writeString("SHELL: summary rxBytes=")
   writeU64(rxBytes)
   discard serial.writeString(" rxIrqs=")
@@ -199,6 +199,10 @@ proc printSummary(rxBytes, rxIrqs, ringOverflows, waitBlocks, wakeups,
   writeU64(waits)
   discard serial.writeString(" fsErrors=")
   writeU64(fsErrors)
+  discard serial.writeString(" execs=")
+  writeU64(execs)
+  discard serial.writeString(" execFaults=")
+  writeU64(execFaults)
   discard serial.writeString("\n")
 
 proc runPositive() =
@@ -290,35 +294,52 @@ proc runPositive() =
   let fileWrites = userAfter.fileWrites - userBefore.fileWrites
   let mkdirs = userAfter.mkdirs - userBefore.mkdirs
   let unlinks = userAfter.unlinks - userBefore.unlinks
+  let execs = userAfter.execs - userBefore.execs
+  let execFaults = userAfter.execFaults - userBefore.execFaults
+
+  var probeNode = -1
+  var probeStat: FsStat
+  if resolveLit(TaskId(0), "/bin/execprobe", probeNode) != fsOk or
+      fsNodeStat(probeNode, probeStat) != fsOk or
+      probeStat.kind != fkFile or probeStat.size == 0'u64:
+    fail("archive execprobe stat failed")
+  let probeSize = probeStat.size
+  let probeBlocks = (probeSize + 511'u64) div 512'u64
+  let expectedFileWrites = 1'u64 + (probeSize + 511'u64) div 512'u64
+
   if chdirs != 4'u64:
     fail("chdir audit mismatch")
-  if spawns != 2'u64:
+  if spawns != 4'u64:
     fail("spawn audit mismatch")
-  if waits != 2'u64:
+  if waits != 4'u64:
     fail("wait audit mismatch")
   if fsErrors != 2'u64:
     fail("fs error audit mismatch")
-  if fileWrites != 1'u64:
+  if fileWrites != expectedFileWrites:
     fail("file write audit mismatch")
   if mkdirs != 1'u64:
     fail("mkdir audit mismatch")
   if unlinks != 1'u64:
     fail("unlink audit mismatch")
+  if execs != 1'u64:
+    fail("exec success audit mismatch")
+  if execFaults != 1'u64:
+    fail("exec failure audit mismatch")
   if userAfter.consoleReads <= userBefore.consoleReads:
     fail("console read audit did not advance")
   if userAfter.getcwds <= userBefore.getcwds:
     fail("getcwd audit did not advance")
   let f2a = fs2Audit()
-  if f2a.usedBlocks != 0'u64 or f2a.liveEntries != 1:
+  if f2a.usedBlocks != probeBlocks or f2a.liveEntries != 2:
     fail("fs2 shell state mismatch")
-  if f2a.writes != 17'u64 or f2a.creates != 2'u64 or
+  if f2a.writes != 17'u64 + probeSize or f2a.creates != 3'u64 or
       f2a.unlinks != 1'u64 or f2a.frees < 1'u64:
     fail("fs2 shell audit mismatch")
 
   discard serial.writeString("SHELL: model ok\n")
   printSummary(audit.rxBytes, audit.rxIrqs, audit.ringOverflows,
     audit.waitBlocks, audit.wakeups, audit.consumedBytes, chdirs, spawns,
-    waits, fsErrors)
+    waits, fsErrors, execs, execFaults)
   discard serial.writeString("KATANA: SHELL OK\n")
   katanaHalt()
 

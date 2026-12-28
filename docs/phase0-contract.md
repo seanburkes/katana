@@ -133,17 +133,48 @@ The flags are load-bearing:
   supervisor mapping cannot hide inside user-pages space. `SYS_WRITE` stages up
   to 4 KiB through a kernel bounce buffer before emitting serial bytes.
 - **ELF64 processes:** `src/elf.nim` validates and loads bounded little-endian
-  x86-64 `ET_EXEC` images from either kernel memory or a user pointer (via
-  fault-safe copies). Every `PT_LOAD` is checked for bounds, congruence, W^X,
-  overlap, and stack-window collision before a fresh address space is populated;
-  file bytes are copied and `p_memsz - p_filesz` is zeroed. The initial stack is
-  a four-page window ending at `0x8000100000` (bottom `0x80000FC000`) with
-  System V-style `[argc][argv...][NULL]` and a 16-byte-aligned `rsp`; no `envp`
-  or auxv yet. Task IDs serve as process IDs with `parentId` and `exitStatus`;
-  user tasks stay `tsDone` zombies until `taskReap`, `SYS_WAIT` blocks by
-  re-executing `int 0x80` after wakeup, fault termination records
+  x86-64 `ET_EXEC` images from kernel memory, a user pointer, or an arbitrary
+  `ImageReader` callback (via fault-safe copies). Every `PT_LOAD` is checked
+  for bounds, congruence, W^X, overlap, and stack-window collision before a
+  fresh address space is populated; file bytes are copied and
+  `p_memsz - p_filesz` is zeroed. The initial stack is a four-page window ending
+  at `0x8000100000` (bottom `0x80000FC000`) with System V-style
+  `[argc][argv...][NULL]` and a 16-byte-aligned `rsp`; no `envp` or auxv yet.
+  Task IDs serve as process IDs with `parentId` and `exitStatus`; user tasks
+  stay `tsDone` zombies until `taskReap`, `SYS_WAIT` blocks by re-executing
+  `int 0x80` after wakeup, fault termination records
   `0x8000000000000000 | vector`, and path-based `SYS_SPAWN` resolves a file in
-  the read-only initramfs and streams it into the same ELF loader.
+  the overlay VFS and streams it through the file-backed reader. Loader/read
+  failures map to negative errnos through `errnoForElf`/`errnoForFs`
+  (`-EINVAL` for malformed/unsupported/oversized images, `-EFAULT` for user
+  copy/image faults, `-EIO` for block/read errors, `-ENOMEM` for frame or
+  address-space exhaustion, `-EISDIR`/`-ENOENT` for path kinds).
+- **In-place `SYS_EXEC` (17):** `SYS_EXEC(path, argv, argc)` copies path and
+  argv with the existing user-copy helpers, resolves through the caller's cwd,
+  and loads any readable VFS file (initramfs or writable KATFS2) into a fresh
+  address space while the old image is still active. On any failure the new
+  space is destroyed and the caller sees a negative errno with its old image,
+  registers, fds, and cwd untouched. On success `taskReplaceCurrentAddressSpace`
+  switches CR3 to the new root, updates the task's stored space, and destroys
+  the now-inactive old root; the syscall handler rewrites the live trap frame
+  (`rip`/`rsp` from the loader, GPRs cleared, user `rsp`/`ss` in the 16-byte
+  `iretq` tail) and returns through the existing `iretq` path. The task keeps
+  its id, parent, scheduler state/weight, cwd, and fd table (including offsets
+  and unlinked-open lifetimes; there is no `O_CLOEXEC`); `CR0.TS` still traps
+  ring-3 FP/SIMD. `SYS_EXEC` is single-threaded, trap-only, and preserves the
+  task's kernel stack and TSS `rsp0`. Audit counters track successful `execs`
+  and failed `execFaults`.
+- **File-backed ELF loading:** `src/fs.nim:fsNodeReadAt` reads bounded chunks
+  at arbitrary offsets from any VFS file node: archive files copy from the
+  embedded image slice, writable KATFS2 files stream sectors through
+  `fs2ReadEntry`. `src/usermode.nim:loadElfPathForTask` wraps that in an
+  `ImageReader` for both `SYS_SPAWN` and `SYS_EXEC`, so no contiguous kernel
+  buffer or heap copy is needed. KATFS2 files are capped at 64 KiB
+  (`Fs2MaxFileBytes`), which equals `MaxElfImageBytes`; a valid ELF padded to
+  exactly 64 KiB loads, while malformed/truncated/empty files and directories
+  fail with no leaked frames. The initramfs shell gains `exec <path> [args...]`
+  (replaces the shell on success; reports the error and continues on failure)
+  while `run` keeps using `SYS_SPAWN`.
 - **Read-only initramfs and VFS:** `tools/boot/build-initramfs.sh` packs a
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
@@ -183,9 +214,9 @@ The flags are load-bearing:
   `tools/boot/run-qemu.sh` attaches it as a second `virtio-blk` drive.
   `src/blockdev.nim` selects the data disk by capacity (32768 sectors) and
   capacity-probes PCI before `virtioBlkInit` in poll mode; storage is mounted
-  only on normal boot, the shell test, and `KatanaFs2Test`, after all
-  compile-selected self-test branches so existing DMA-lease and queue baselines
-  are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
+  only on normal boot, the shell test, `KatanaFs2Test`, and `KatanaExecTest`,
+  after all compile-selected self-test branches so existing DMA-lease and queue
+  baselines are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
   sector size, total sectors, entry capacity/size, area offsets, data count),
   32 fixed 128-byte path entries (kind, pathLen, size, contiguous extent
   start/count, path[40], reserved zero), a bit-per-data-sector allocation
@@ -200,7 +231,7 @@ The flags are load-bearing:
   create/truncate flags (flag 0 remains read-only); `SYS_FWRITE` (13),
   `SYS_SEEK` (14), `SYS_MKDIR` (15), and `SYS_UNLINK` (16) are added while the
   old stdout `SYS_WRITE` ABI is unchanged. The initramfs shell adds `mkdir`,
-  `cp`, `rm`, and `cat`.
+  `cp`, `rm`, and `cat`, then later `exec` on top of the file-backed loader.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -225,7 +256,8 @@ The flags are load-bearing:
   real `#PF` to `uaFault`; user-arena kernel mappings are forbidden separately.
 - **Staging whole ELF images in kernel memory:** no general kernel heap exists
   under `--mm:none`; an `ImageReader` streams headers and segments from the
-  fixture bytes or from user memory directly into the new address space's frames.
+  fixture bytes, from user memory, or from a VFS node (archive slice or KATFS2
+  sectors) directly into the new address space's frames.
 - **Blocking `SYS_WAIT` by returning from the syscall stack:** the trap return
   path switches tasks by replacing the saved frame, not by resuming a C call
   stack. On a not-yet-done child the handler marks the task blocked and rewinds
@@ -237,9 +269,15 @@ The flags are load-bearing:
   is deterministic and the byte format is documented in
   `tools/boot/mkinitramfs.py` and `src/fs.nim`.
 - **Demand-loading program bytes or staging whole ELF images in a heap:**
-  rejected because there is no kernel heap under `--mm:none`; the archive is
-  already mapped in kernel rodata, so path spawn hands the existing
-  `loadElf64Kernel` reader a direct pointer to the validated file slice.
+  rejected because there is no kernel heap under `--mm:none`; the shared
+  `ImageReader` path reads archive slices directly and streams writable KATFS2
+  sectors through the existing fixed `fs2` sector buffer into the new address
+  space's frames.
+- **Implementing `exec` as spawn-child then exit:** rejected for this milestone
+  because `SYS_EXEC` is a process-image replacement with distinct semantics:
+  it must return errors without killing the caller, preserve the calling task's
+  id/parent/cwd/fd table, and free the old image only after a successful load.
+  `fork`/clone plus exec composition is deferred to the next process milestone.
 - **Polled serial input in the kernel idle loop:** rejected because a polled
   loop would spin or require a synthetic timer while the shell waits for a
   keypress; COM1 instead uses the I/O APIC GSI 4 route, UART RX interrupt, and
@@ -297,9 +335,9 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
 | `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |
-| `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
-| `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
+| `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run`/`exec` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
 | `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
+| `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

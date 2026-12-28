@@ -47,6 +47,7 @@ const
   SysSeek* = 14'u64
   SysMkdir* = 15'u64
   SysUnlink* = 16'u64
+  SysExec* = 17'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -88,6 +89,8 @@ type
     badUserCopies*: uint64
     spawns*: uint64
     spawnFaults*: uint64
+    execs*: uint64
+    execFaults*: uint64
     waitBlocks*: uint64
     waits*: uint64
     waitErrors*: uint64
@@ -144,6 +147,8 @@ var
   badUserCopyCountValue {.volatile.}: uint64 = 0
   spawnCountValue {.volatile.}: uint64 = 0
   spawnFaultCountValue {.volatile.}: uint64 = 0
+  execCountValue {.volatile.}: uint64 = 0
+  execFaultCountValue {.volatile.}: uint64 = 0
   waitBlockCountValue {.volatile.}: uint64 = 0
   waitCountValue {.volatile.}: uint64 = 0
   waitErrorCountValue {.volatile.}: uint64 = 0
@@ -216,6 +221,8 @@ proc userAuditSnapshot*(): UserAudit =
   result.badUserCopies = badUserCopyCountValue
   result.spawns = spawnCountValue
   result.spawnFaults = spawnFaultCountValue
+  result.execs = execCountValue
+  result.execFaults = execFaultCountValue
   result.waitBlocks = waitBlockCountValue
   result.waits = waitCountValue
   result.waitErrors = waitErrorCountValue
@@ -348,6 +355,8 @@ proc errnoForElf(err: ElfError): uint64 =
   case err
   of elfImageFault:
     SysErrFault
+  of elfReadError:
+    SysErrIo
   of elfOutOfMemory:
     SysErrNoMem
   of elfTooManyArguments, elfArgumentTooLong, elfInvalidArgument:
@@ -376,34 +385,69 @@ proc copyPathFromUser(pathVa: uint64,
     outLen: var uint64): UaccessError =
   copyStringFromUser(addr dst[0], uint64(MaxUserPathLen), pathVa, outLen)
 
+type
+  FsImageCtx = object
+    node: int
+    length: uint64
+    readFailed: bool
+
+proc fsImageReader(ctx: pointer, offset: uint64, dst: ptr uint8,
+    length: uint64): bool {.nimcall.} =
+  let c = cast[ptr FsImageCtx](ctx)
+  if c.length < offset or length > c.length - offset:
+    c.readFailed = true
+    return false
+  if length == 0'u64:
+    return true
+  if dst.isNil:
+    c.readFailed = true
+    return false
+  var got = 0'u64
+  let err = fsNodeReadAt(c.node, offset, dst, length, got)
+  if err != fsOk or got != length:
+    c.readFailed = true
+    return false
+  true
+
+proc loadElfNode(node: int, imageLen: uint64,
+    args: ptr UncheckedArray[ElfArg], argc: int): ElfLoadResult =
+  var ctx = FsImageCtx(node: node, length: imageLen)
+  result = loadElf64Reader(fsImageReader, addr ctx, imageLen, args, argc)
+  if result.error == elfImageFault and ctx.readFailed:
+    result.error = elfReadError
+
+proc loadElfPathForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    args: ptr UncheckedArray[ElfArg], argc: int,
+    outError: var uint64): ElfLoadResult =
+  ## Resolve a path against `owner`'s cwd and load an ELF from any readable VFS
+  ## file node. `outError` is 0 on success or a negative syscall errno value;
+  ## on failure the returned result has no owned address space.
+  outError = 0'u64
+  result = ElfLoadResult(error: elfInvalidArgument)
+  var node = -1
+  let resolveErr = fsResolveForTask(owner, path, pathLen, node)
+  if resolveErr != fsOk:
+    outError = errnoForFs(resolveErr)
+    return
+  var stat: FsStat
+  let statErr = fsNodeStat(node, stat)
+  if statErr != fsOk:
+    outError = errnoForFs(statErr)
+    return
+  if stat.kind != fkFile:
+    outError = SysErrIsDir
+    return
+  result = loadElfNode(node, stat.size, args, argc)
+  if result.error != elfOk:
+    outError = errnoForElf(result.error)
+
 proc spawnPathForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
     args: ptr UncheckedArray[ElfArg], argc: int,
     outError: var uint64): TaskId =
   ## Resolve a path against `owner`'s cwd, load the ELF, and spawn it as a child
   ## of `owner`. `outError` is 0 on success or a negative syscall errno value.
-  outError = 0'u64
-  var node = -1
-  let resolveErr = fsResolveForTask(owner, path, pathLen, node)
-  if resolveErr != fsOk:
-    outError = errnoForFs(resolveErr)
-    return 0'u32
-  var stat: FsStat
-  let statErr = fsNodeStat(node, stat)
-  if statErr != fsOk:
-    outError = errnoForFs(statErr)
-    return 0'u32
-  if stat.kind != fkFile:
-    outError = SysErrIsDir
-    return 0'u32
-  var imagePtr: ptr uint8 = nil
-  var imageLen = 0'u64
-  let dataErr = fsNodeData(node, imagePtr, imageLen)
-  if dataErr != fsOk:
-    outError = errnoForFs(dataErr)
-    return 0'u32
-  var res = loadElf64Kernel(imagePtr, imageLen, args, argc)
-  if res.error != elfOk:
-    outError = errnoForElf(res.error)
+  var res = loadElfPathForTask(owner, path, pathLen, args, argc, outError)
+  if outError != 0'u64:
     return 0'u32
   let pid = spawnLoadedElf(res, owner)
   if pid == 0'u32:
@@ -443,6 +487,32 @@ proc copyArgvFromUser(argvVa: uint64, argc: uint64,
     args[int(i)].length = outLen
     i = i + 1'u64
   0'u64
+
+proc rewriteExecFrame(frame: ptr ExceptionFrame, entry, initialRsp: uint64) =
+  ## Rewrite a ring-3 syscall trap frame so iretq enters the new image with
+  ## zeroed general-purpose registers and the loader-built initial stack.
+  frame.r15 = 0'u64
+  frame.r14 = 0'u64
+  frame.r13 = 0'u64
+  frame.r12 = 0'u64
+  frame.r11 = 0'u64
+  frame.r10 = 0'u64
+  frame.r9 = 0'u64
+  frame.r8 = 0'u64
+  frame.rbp = 0'u64
+  frame.rdi = 0'u64
+  frame.rsi = 0'u64
+  frame.rdx = 0'u64
+  frame.rcx = 0'u64
+  frame.rbx = 0'u64
+  frame.rax = 0'u64
+  frame.rip = entry
+  # The CPU-pushed user rsp/ss follow the normalized ExceptionFrame on the
+  # kernel stack. Update them so the existing iretq path lands on the new stack.
+  let tail = cast[ptr UncheckedArray[uint64]](
+    cast[uint64](frame) + uint64(sizeof(ExceptionFrame)))
+  tail[0] = initialRsp
+  tail[1] = uint64(UserDataSelectorRpl3)
 
 proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
   syscallCountValue = syscallCountValue + 1'u64
@@ -823,6 +893,46 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       return
     unlinkCountValue = unlinkCountValue + 1'u64
     frame.rax = 0'u64
+  of SysExec:
+    let pathVa = frame.rdi
+    let argvVa = frame.rsi
+    let argc = frame.rdx
+    let cur = taskCurrentId()
+    if cur == 0'u32 or argc > uint64(MaxElfArgc):
+      execFaultCountValue = execFaultCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    var args: array[MaxElfArgc, ElfArg]
+    let argErr = copyArgvFromUser(argvVa, argc, args)
+    if argErr != 0'u64:
+      execFaultCountValue = execFaultCountValue + 1'u64
+      if argErr == SysErrFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = argErr
+      return
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(pathVa, pathBuf, pathLen)
+    if pathErr != uaOk:
+      execFaultCountValue = execFaultCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    var execErr = 0'u64
+    var res = loadElfPathForTask(cur, addr pathBuf[0], pathLen,
+      cast[ptr UncheckedArray[ElfArg]](addr args[0]), int(argc), execErr)
+    if execErr != 0'u64:
+      execFaultCountValue = execFaultCountValue + 1'u64
+      frame.rax = execErr
+      return
+    if not taskReplaceCurrentAddressSpace(res.aspace):
+      discard destroyAddressSpace(res.aspace)
+      execFaultCountValue = execFaultCountValue + 1'u64
+      frame.rax = SysErrNoMem
+      return
+    rewriteExecFrame(frame, res.entry, res.initialRsp)
+    execCountValue = execCountValue + 1'u64
   else:
     unknownSyscallCountValue = unknownSyscallCountValue + 1'u64
     frame.rax = SysErr
