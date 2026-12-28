@@ -114,3 +114,36 @@ katana_user_fault_fp_start:
     jmp .Lff_stop
 .global katana_user_fault_fp_end
 katana_user_fault_fp_end:
+
+.p2align 4
+/* Cross-page write must fail with -EFAULT, emit no partial serial output, and
+ * leave the task alive to print a message from its code page and exit 0. */
+.global katana_user_badwrite_start
+katana_user_badwrite_start:
+    movabsq $0x0000008000002ff8, %rax
+    movabsq $0x0a4c414954524150, %rdx  /* "PARTIAL\n" little-endian */
+    movq %rdx, (%rax)
+    movq %rax, %rdi
+    movl $16, %esi
+    movl $1, %eax
+    int $0x80
+    movq $-14, %rcx
+    cmpq %rcx, %rax
+    jne .Lbw_bad
+    movl $1, %eax
+    leaq .Lbw_msg(%rip), %rdi
+    movl $18, %esi
+    int $0x80
+    movl $2, %eax
+    xorl %edi, %edi
+    int $0x80
+.Lbw_bad:
+    movl $2, %eax
+    movl $9, %edi
+    int $0x80
+.Lbw_stop:
+    jmp .Lbw_stop
+.Lbw_msg:
+    .ascii "USER: badwrite ok\n"
+.global katana_user_badwrite_end
+katana_user_badwrite_end:

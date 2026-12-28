@@ -302,6 +302,8 @@ proc mapPageInternal(va, pa: uint64, perms: PagePerms,
   var err = validateAddress(va, pa, true)
   if err != pgOk:
     return err
+  if va >= UserAddressSpaceBase and va < UserAddressSpaceLimit:
+    return pgUserAddressRange
   err = validatePerms(perms, false)
   if err != pgOk:
     return err
@@ -334,6 +336,8 @@ proc remapPage*(va, pa: uint64, perms: PagePerms): PagingError =
   var err = validateAddress(va, pa, true)
   if err != pgOk:
     return err
+  if va >= UserAddressSpaceBase and va < UserAddressSpaceLimit:
+    return pgUserAddressRange
   err = validatePerms(perms, false)
   if err != pgOk:
     return err
@@ -440,6 +444,10 @@ proc pagingInitialized*(): bool {.inline.} =
 
 proc currentAddressSpaceRoot*(): uint64 {.inline.} =
   readCr3() and not PageMask
+
+proc isUserVirtual*(va: uint64): bool {.inline.} =
+  ## Canonical address inside the user arena, without requiring page alignment.
+  isCanonical(va) and va >= UserAddressSpaceBase and va < UserAddressSpaceLimit
 
 proc isUserAddress*(va: uint64): bool {.inline.} =
   isCanonical(va) and isPageAligned(va) and

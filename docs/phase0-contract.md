@@ -118,11 +118,32 @@ The flags are load-bearing:
   every level and stay W^X and write-back. `switchAddressSpace()` writes CR3 per
   switch; `invalidateRange()` is the single-CPU TLB seam; destroying an inactive
   space frees its user subtree and owned leaf frames. Ring 3 enters through a
-  DPL-3 `int 0x80` gate with syscalls `write`/`yield`/`exit`; the CPU uses TSS
-  `rsp0` to switch to the task's static kernel stack, and ring-3 faults terminate
-  only the offending task. No FP/SIMD state is saved: `CR0.TS` makes ring-3 FP
-  raise `#NM` until XSAVE support exists. Static kernel task stacks carry a
-  checked low-end canary.
+  DPL-3 `int 0x80` gate; the CPU uses TSS `rsp0` to switch to the task's static
+  kernel stack, and ring-3 faults terminate only the offending task. No FP/SIMD
+  state is saved: `CR0.TS` makes ring-3 FP raise `#NM` until XSAVE support
+  exists. Static kernel task stacks carry a checked low-end canary.
+- **Fault-safe user access:** Kernel access to user memory goes only through
+  `src/uaccess.nim` (`copyFromUser`/`copyToUser`/`copyStringFromUser`). Range
+  checks cover the user arena; copies run with maskable interrupts clear so the
+  active CR3 and page tables stay pinned; `src/boot/uaccess.S` runs `rep movsb`
+  with an active flag and fixup address. A kernel `#PF` while that flag is set is
+  redirected by `src/exceptions.nim`'s kernel fault hook to the fixup return, so
+  a bad user pointer becomes `uaFault`/`-EFAULT` instead of `KATANA: EXC`.
+  Kernel page mappings (`mapPage`/`remapPage`) refuse the user arena so a
+  supervisor mapping cannot hide inside user-pages space. `SYS_WRITE` stages up
+  to 4 KiB through a kernel bounce buffer before emitting serial bytes.
+- **ELF64 processes:** `src/elf.nim` validates and loads bounded little-endian
+  x86-64 `ET_EXEC` images from either kernel memory or a user pointer (via
+  fault-safe copies). Every `PT_LOAD` is checked for bounds, congruence, W^X,
+  overlap, and stack-window collision before a fresh address space is populated;
+  file bytes are copied and `p_memsz - p_filesz` is zeroed. The initial stack is
+  a four-page window ending at `0x8000100000` (bottom `0x80000FC000`) with
+  System V-style `[argc][argv...][NULL]` and a 16-byte-aligned `rsp`; no `envp`
+  or auxv yet. Task IDs serve as process IDs with `parentId` and `exitStatus`;
+  user tasks stay `tsDone` zombies until `taskReap`, `SYS_WAIT` blocks by
+  re-executing `int 0x80` after wakeup, fault termination records
+  `0x8000000000000000 | vector`, and `SYS_SPAWN` loads from an in-memory user
+  buffer as a temporary bridge until a filesystem exists.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -140,6 +161,19 @@ The flags are load-bearing:
   DPL-3 `int 0x80` interrupt gate. The gate reuses the verified normalized
   `ExceptionFrame` and `iretq` path; the syscall ABI is isolated in
   `src/usermode.nim` so a fast path can replace it later.
+- **Page-table prewalk instead of copy fault fixup:** rejected because hardware
+  protection bits (`#PF` on a read-only or absent page) would still need a
+  recovery path, and duplicating the walk invites divergence from hardware
+  semantics. The copy path checks range bounds, masks interrupts, and converts a
+  real `#PF` to `uaFault`; user-arena kernel mappings are forbidden separately.
+- **Staging whole ELF images in kernel memory:** no general kernel heap exists
+  under `--mm:none`; an `ImageReader` streams headers and segments from the
+  fixture bytes or from user memory directly into the new address space's frames.
+- **Blocking `SYS_WAIT` by returning from the syscall stack:** the trap return
+  path switches tasks by replacing the saved frame, not by resuming a C call
+  stack. On a not-yet-done child the handler marks the task blocked and rewinds
+  `rip` two bytes to the `int 0x80` instruction; the retried syscall completes
+  normally after the parent is woken.
 
 ## Interface Contract
 
@@ -148,7 +182,7 @@ Current targets, each backed by the exact commands recorded here.
 | Target | Purpose |
 | :--- | :--- |
 | `just doctor` | Verify the toolchain, firmware, checksums, and Nim recipe. |
-| `just build` | Generate C, compile freestanding objects, link `build/kernel.elf`. |
+| `just build` | Build ELF test fixtures, generate C, compile freestanding objects, and link `build/kernel.elf`. |
 | `just check-elf` | ELF/segment/section/request/symbol/map inspections (`tools/check/check-elf.sh`). |
 | `just test-boot` | Boot the FAT image under QEMU/OVMF and require exactly one `KATANA: BOOT OK\n`. |
 | `just test-exceptions` | Build and boot the deliberate-exception test variants, asserting each normalized diagnostic once. |
@@ -166,6 +200,8 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-queue` | Build and boot the multi-entry virtqueue model self-test and live multi-inflight/multi-sector/flush/timeout-recovery virtio-blk tests, asserting `KATANA: QUEUE OK` once per variant and verifying the diagnostics and disposable test disk on the host. |
 | `just test-console` | Build and boot the VA-allocator/PAT/console model, live write-combining framebuffer console, and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
 | `just test-user` | Build and boot the ring-3 syscall/fault/preemption address-space self-test and the negative stack-canary variant, asserting `KATANA: USER OK` or `KATANA: TASK FAIL: stack canary corrupt` once. |
+| `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
+| `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

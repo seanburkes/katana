@@ -56,6 +56,8 @@ type
   IrqHandler* = proc(frame: ptr ExceptionFrame) {.nimcall.}
   SyscallHandler* = proc(frame: ptr ExceptionFrame) {.nimcall.}
   UserFaultHook* = proc(frame: ptr ExceptionFrame, vector: int) {.nimcall.}
+  KernelFaultHook* = proc(frame: ptr ExceptionFrame, vector: int): bool
+    {.nimcall.}
   IrqWaitPredicate* = proc(ctx: pointer): bool {.nimcall.}
   TrapReturnHook* = proc(frame: ptr ExceptionFrame,
     vector: int): ptr ExceptionFrame {.nimcall.}
@@ -89,6 +91,7 @@ var
   irqHandlers: array[256, IrqHandler]
   syscallHandler: SyscallHandler
   userFaultHook: UserFaultHook
+  kernelFaultHook: KernelFaultHook
   trapReturnHook: TrapReturnHook
 
   irqDepthValue {.volatile.}: uint32 = 0
@@ -195,6 +198,9 @@ proc setSyscallHandler*(handler: SyscallHandler) =
 
 proc setUserFaultHook*(hook: UserFaultHook) =
   userFaultHook = hook
+
+proc setKernelFaultHook*(hook: KernelFaultHook) =
+  kernelFaultHook = hook
 
 proc setTssRsp0*(rsp: uint64) =
   ## Kernel stack top used by the CPU on CPL3 -> CPL0 interrupt entry.
@@ -466,6 +472,10 @@ proc katanaExceptionDispatch(frame: ptr ExceptionFrame): ptr ExceptionFrame
     writeDec(uint32(vector))
     discard serial.writeString(" UNHANDLED\n")
     katanaHalt()
+
+  if not kernelFaultHook.isNil and kernelFaultHook(frame, vector):
+    return finishDispatch(frame, vector, entryTsc,
+      previousContext, previousVector)
 
   discard serial.writeString("KATANA: EXC ")
   writeDec(uint32(vector))

@@ -41,6 +41,8 @@ type
     invalidSpawns*: uint64
     yieldInIrq*: uint64
     preemptTicks*: uint64
+    waitBlocks*: uint64
+    reaps*: uint64
     sched*: SchedAudit
 
   Task = object
@@ -55,6 +57,9 @@ type
     irqDepth: uint32
     irqSavedFlags: uint64
     waitingOn: pointer
+    waitingChild: TaskId
+    parentId: TaskId
+    exitStatus: uint64
 
 var
   tasks: array[MaxTasks, Task]
@@ -75,6 +80,8 @@ var
   invalidSpawnCountValue {.volatile.}: uint64 = 0
   yieldInIrqCountValue {.volatile.}: uint64 = 0
   preemptTickCountValue {.volatile.}: uint64 = 0
+  waitBlockCountValue {.volatile.}: uint64 = 0
+  reapCountValue {.volatile.}: uint64 = 0
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 proc katanaTaskTrap(): uint64 {.importc: "katana_task_trap", cdecl.}
@@ -136,7 +143,7 @@ proc initTaskFrame(id: int) =
   tasks[id].kernelStackTop = kernelTop
   tasks[id].isUser = false
 
-proc initUserTaskFrame(id: int, entry, stackTop, arg: uint64) =
+proc initUserTaskFrame(id: int, entry, initialRsp, arg: uint64) =
   let base = cast[uint64](addr taskStacks[id][0])
   let kernelTop = base + uint64(TaskStackSize)
   # Real CPL3 -> CPL0 trap entry pushes ss, rsp, rflags, cs, rip below the
@@ -151,7 +158,7 @@ proc initUserTaskFrame(id: int, entry, stackTop, arg: uint64) =
   frame.rflags = TaskInitialRflags
   let iretTail = cast[ptr UncheckedArray[uint64]](
     frameAddr + uint64(sizeof(ExceptionFrame)))
-  iretTail[0] = stackTop
+  iretTail[0] = initialRsp
   iretTail[1] = uint64(UserDataSelectorRpl3)
   tasks[id].savedRsp = frameAddr
   tasks[id].stackBase = base
@@ -186,6 +193,8 @@ proc taskAuditSnapshot*(): TaskAudit =
   result.invalidSpawns = invalidSpawnCountValue
   result.yieldInIrq = yieldInIrqCountValue
   result.preemptTicks = preemptTickCountValue
+  result.waitBlocks = waitBlockCountValue
+  result.reaps = reapCountValue
   result.sched = schedAuditSnapshot()
   irqUnlock(guard)
 
@@ -204,6 +213,13 @@ proc taskCount*(): int =
       inc count
   count
 
+proc slotReusable(i: int): bool {.inline.} =
+  ## Kernel tasks keep the original reusable-on-done slot behavior. User
+  ## tasks become zombies (tsDone) until their parent or the boot harness
+  ## reaps them with taskReap.
+  tasks[i].state == tsFree or
+    (tasks[i].state == tsDone and not tasks[i].isUser)
+
 proc taskSpawn*(entry: TaskProc, arg: pointer,
     weight: uint32 = TaskWeightDefault): TaskId =
   if not schedulerReady or entry.isNil or weight == 0'u32 or
@@ -213,7 +229,7 @@ proc taskSpawn*(entry: TaskProc, arg: pointer,
   var guard = irqLock()
   var slot = -1
   for i in 1 ..< MaxTasksInt:
-    if tasks[i].state == tsFree or tasks[i].state == tsDone:
+    if slotReusable(i):
       slot = i
       break
   if slot < 0:
@@ -232,21 +248,23 @@ proc taskSpawn*(entry: TaskProc, arg: pointer,
   irqUnlock(guard)
   TaskId(slot)
 
-proc taskSpawnUser*(entry, stackTop: uint64, aspace: AddressSpace,
-    arg: uint64 = 0'u64, weight: uint32 = TaskWeightDefault): TaskId =
+proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
+    arg: uint64 = 0'u64, weight: uint32 = TaskWeightDefault,
+    parentId: TaskId = 0'u32): TaskId =
   ## Spawn a ring-3 task whose page tables are `aspace`. Ownership of `aspace`
   ## transfers to the scheduler on success and is destroyed after the task
   ## terminates and another root is active. On failure the caller still owns it.
   if not schedulerReady or not pagingInitialized() or
       weight == 0'u32 or weight > TaskWeightMax or
       aspace.rootPhys == 0'u64 or aspace.rootPhys == pagingRootPhys() or
-      not isUserAddress(entry) or not isUserAddress(stackTop):
+      not isUserVirtual(entry) or not isUserVirtual(initialRsp) or
+      parentId >= TaskId(MaxTasks):
     invalidSpawnCountValue = invalidSpawnCountValue + 1'u64
     return 0'u32
   var guard = irqLock()
   var slot = -1
   for i in 1 ..< MaxTasksInt:
-    if tasks[i].state == tsFree or tasks[i].state == tsDone:
+    if slotReusable(i):
       slot = i
       break
   if slot < 0:
@@ -255,9 +273,10 @@ proc taskSpawnUser*(entry, stackTop: uint64, aspace: AddressSpace,
     return 0'u32
   tasks[slot] = Task()
   tasks[slot].state = tsReady
+  tasks[slot].parentId = parentId
   tasks[slot].aspace = aspace
   initStackCanary(slot)
-  initUserTaskFrame(slot, entry, stackTop, arg)
+  initUserTaskFrame(slot, entry, initialRsp, arg)
   schedPolicyLockSelection()
   schedPolicyOnSpawn(TaskId(slot), weight, monotonicNsRaw())
   spawnCountValue = spawnCountValue + 1'u64
@@ -324,7 +343,39 @@ proc taskRequestTrapSchedule*() =
   ## scheduler decision on that trap's return path.
   trapSchedulePending = true
 
-proc taskTerminateCurrentInTrap*() =
+proc wakeWaitersFor(child: TaskId) =
+  let nowNs = monotonicNsRaw()
+  for i in 1 ..< MaxTasksInt:
+    if tasks[i].state == tsBlocked and tasks[i].waitingChild == child:
+      tasks[i].state = tsReady
+      tasks[i].waitingChild = 0'u32
+      schedPolicyOnWake(TaskId(i), nowNs)
+
+proc reparentChildrenOf(parent: TaskId) =
+  for i in 1 ..< MaxTasksInt:
+    if tasks[i].state != tsFree and tasks[i].parentId == parent:
+      tasks[i].parentId = 0'u32
+
+proc taskBlockOnChild*(child: TaskId) =
+  ## Block the current ring-3 task inside its wait syscall until `child`
+  ## reaches tsDone. The syscall handler rewinds RIP to the int 0x80 instruction
+  ## so the syscall is re-executed when the waiter wakes.
+  if not schedulerReady or not irqInInterruptContext():
+    taskFail("wait block outside interrupt context")
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt:
+    taskFail("boot task cannot wait block")
+  if tasks[cur].state != tsRunning or not tasks[cur].isUser:
+    taskFail("wait block from non-user or non-running task")
+  if child == 0'u32 or int(child) >= MaxTasksInt or
+      child == TaskId(cur):
+    taskFail("wait block on invalid child")
+  tasks[cur].state = tsBlocked
+  tasks[cur].waitingChild = child
+  waitBlockCountValue = waitBlockCountValue + 1'u64
+  trapSchedulePending = true
+
+proc taskTerminateCurrentInTrap*(status: uint64 = 0'u64) =
   ## Terminate the current ring-3 task from a syscall or user-fault handler.
   ## The trap-return hook performs the actual context switch.
   if not schedulerReady or not irqInInterruptContext():
@@ -334,9 +385,36 @@ proc taskTerminateCurrentInTrap*() =
     taskFail("boot task cannot be terminated from a trap")
   if tasks[cur].state != tsRunning or not tasks[cur].isUser:
     taskFail("trap terminate from non-user or non-running task")
+  let id = TaskId(cur)
   tasks[cur].state = tsDone
+  tasks[cur].exitStatus = status
   exitCountValue = exitCountValue + 1'u64
+  wakeWaitersFor(id)
+  reparentChildrenOf(id)
   trapSchedulePending = true
+
+proc taskExitStatus*(id: TaskId): uint64 =
+  if id == 0'u32 or int(id) >= MaxTasksInt:
+    return 0'u64
+  tasks[int(id)].exitStatus
+
+proc taskParentId*(id: TaskId): TaskId =
+  if id == 0'u32 or int(id) >= MaxTasksInt:
+    return 0'u32
+  tasks[int(id)].parentId
+
+proc taskReap*(id: TaskId, outStatus: var uint64): bool =
+  ## Reclaim a finished user-task slot and return its recorded exit status.
+  ## The scheduler must already have switched away from its address space.
+  if not schedulerReady or id == 0'u32 or int(id) >= MaxTasksInt:
+    return false
+  let slot = int(id)
+  if tasks[slot].state != tsDone:
+    return false
+  outStatus = tasks[slot].exitStatus
+  tasks[slot] = Task()
+  reapCountValue = reapCountValue + 1'u64
+  true
 
 proc taskStackCanaryIntact*(id: TaskId): bool =
   stackCanaryIntact(int(id))
@@ -363,8 +441,12 @@ proc taskExit*() {.noreturn.} =
   if tasks[cur].state != tsRunning:
     irqUnlock(guard)
     taskFail("exit from non-running task")
+  let id = TaskId(cur)
   tasks[cur].state = tsDone
+  tasks[cur].exitStatus = 0'u64
   exitCountValue = exitCountValue + 1'u64
+  wakeWaitersFor(id)
+  reparentChildrenOf(id)
   discard katanaTaskTrap()
   taskFail("exited task resumed")
 

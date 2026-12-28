@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Build the small static ELF64 fixtures used by the ELF loader self-test.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+out="build/elf-fixtures"
+mkdir -p "$out"
+
+cflags=(
+    --target=x86_64-unknown-none -ffreestanding -fno-pic -fno-pie
+    -mno-red-zone -mgeneral-regs-only -fno-stack-protector -fno-builtin
+    -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -O2
+)
+
+build_one() { # name source
+    local name="$1" src="$2"
+    clang "${cflags[@]}" -c "$src" -o "$out/$name.o"
+    ld.lld -nostdlib -static -z max-page-size=0x1000 -z noexecstack \
+        -T tools/fixtures/elf.ld "$out/$name.o" -o "$out/$name.elf"
+}
+
+build_one child  tools/fixtures/child.S
+build_one parent tools/fixtures/parent.S
+build_one fault  tools/fixtures/fault.S
+
+for name in child parent fault; do
+    elf="$out/$name.elf"
+    header="$(readelf -hW "$elf")"
+    grep -qE 'Class:[[:space:]]+ELF64' <<<"$header"
+    grep -qE 'Type:[[:space:]]+EXEC([[:space:]]|$)' <<<"$header"
+    grep -qE 'Machine:[[:space:]]+Advanced Micro Devices X86-64' <<<"$header"
+    if readelf -rW "$elf" | grep -qE 'Relocation section|R_X86_64_'; then
+        echo "build-elf-fixtures: $elf has runtime relocations" >&2
+        exit 1
+    fi
+    if readelf -lW "$elf" | awk '$1 == "LOAD" { flags=""; for (i=7;i<NF;i++) flags=flags $i; if (flags ~ /W/ && flags ~ /E/) bad=1 } END { exit !bad }'; then
+        echo "build-elf-fixtures: $elf has a writable executable segment" >&2
+        exit 1
+    fi
+done

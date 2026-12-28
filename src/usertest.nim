@@ -78,6 +78,10 @@ proc waitTaskDone(id: TaskId, label: string) =
   if currentAddressSpaceRoot() != pagingRootPhys():
     userTestFail("kernel root not restored after user task")
 
+proc reapTask(id: TaskId, label: string): uint64 =
+  if not taskReap(id, result):
+    userTestFail(label)
+
 proc testAddressSpaces() =
   let kernelRoot = pagingRootPhys()
   let framesBefore = freeFrameCount()
@@ -175,6 +179,8 @@ proc runProbe() =
     userTestFail("probe faulted unexpectedly")
   if freeFrameCount() != framesBefore:
     userTestFail("probe teardown leaked frames")
+  if reapTask(id, "could not reap probe task") != 0'u64:
+    userTestFail("probe exit status was not zero")
 
 proc expectUserFault(image: UserImage, expectedVector: int, label: string) =
   let framesBefore = freeFrameCount()
@@ -196,6 +202,10 @@ proc expectUserFault(image: UserImage, expectedVector: int, label: string) =
     userTestFail(label)
   if freeFrameCount() != framesBefore:
     userTestFail("user fault teardown leaked frames")
+  let status = reapTask(id, "could not reap faulted task")
+  if (status and FaultExitTag) == 0'u64 or
+      int(status and 0x7FFF'u64) != expectedVector:
+    userTestFail("faulted task exit status tag mismatch")
 
 proc testUserFaults() =
   let baseline = userAuditSnapshot()
@@ -251,6 +261,9 @@ proc testUserPreemption() =
     userTestFail("kernel root not restored after preempted user tasks")
   if freeFrameCount() != framesBefore:
     userTestFail("preempted user task teardown leaked frames")
+  if reapTask(id1, "could not reap spinner 1") != 0'u64 or
+      reapTask(id2, "could not reap spinner 2") != 0'u64:
+    userTestFail("spinner exit status was not zero")
 
 proc printSummary() =
   let audit = userAuditSnapshot()

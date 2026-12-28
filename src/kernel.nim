@@ -7,6 +7,7 @@
 import ./serial
 import ./boot/limine
 import ./exceptions
+import ./uaccess
 import ./memory
 import ./paging
 import ./acpi
@@ -24,6 +25,8 @@ import ./queuetest
 import ./consoletest
 import ./usermode
 import ./usertest
+import ./uaucctest
+import ./elftest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -42,6 +45,7 @@ proc kmain() {.exportc, cdecl.} =
     fail("unsupported Limine base revision")
 
   exceptionsInit()
+  uaccessInit()
 
   let memoryError = memoryInit()
   if memoryError != meOk:
@@ -130,6 +134,16 @@ proc kmain() {.exportc, cdecl.} =
   let userTest = userTestVariant()
   if userTest >= 0:
     runUserTest(userTest)
+    katanaHalt()
+
+  let uaccessTest = uaccessTestVariant()
+  if uaccessTest >= 0:
+    runUaccessTest(uaccessTest)
+    katanaHalt()
+
+  let elfTest = elfTestVariant()
+  if elfTest >= 0:
+    runElfTest(elfTest)
     katanaHalt()
 
   if memTestRequested():

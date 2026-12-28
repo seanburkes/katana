@@ -181,6 +181,7 @@ build:
 
     rm -rf build/nimcache build/*.o build/kernel.elf build/kernel.map build/katana.img
     mkdir -p build
+    tools/boot/build-elf-fixtures.sh
 
     nim_defs=()
     if [[ -n "${KATANA_NIM_DEFINES:-}" ]]; then
@@ -291,6 +292,14 @@ test-console:
 # Build and boot ring-3 syscall/fault/preemption self-tests and canary variant.
 test-user:
     @tools/boot/test-user.sh
+
+# Build and boot fault-safe user-copy self-test and kernel-#PF negative variant.
+test-uaccess:
+    @tools/boot/test-uaccess.sh
+
+# Build and boot ELF64 loader and process lifecycle self-test.
+test-elf:
+    @tools/boot/test-elf.sh
 
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
