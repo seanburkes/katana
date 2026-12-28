@@ -32,19 +32,25 @@ typedef unsigned char u8;
 #define SYS_FORK     18
 #define SYS_DUP      19
 #define SYS_DUP2     20
+#define SYS_PIPE     21
+#define SYS_FCNTL    22
 
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 4
 #define O_TRUNC 8
+#define O_CLOEXEC 16
+#define O_NONBLOCK 32
 
 #define ENOENT 2
 #define EBADF  9
+#define EAGAIN 11
 #define EFAULT 14
 #define ENOTDIR 20
 #define EISDIR 21
 #define EINVAL 22
 #define EMFILE 24
+#define EPIPE  32
 #define ENAMETOOLONG 36
 #define EEXIST 17
 #define EFBIG 27
@@ -53,8 +59,17 @@ typedef unsigned char u8;
 
 #define MAX_LINE 120
 #define MAX_ARGS 8
+#define MAX_TOKENS 24
+#define MAX_STAGES 4
 #define DIRENT_SIZE 64
 #define DIRENT_BATCH 16
+
+typedef struct {
+    char *argv[MAX_ARGS];
+    int argc;
+    const char *in_path;
+    const char *out_path;
+} Stage;
 
 static i64 syscall3(u64 number, u64 a, u64 b, u64 c) {
     i64 ret;
@@ -122,7 +137,9 @@ static const char *errno_text(i64 err) {
         case ENOTDIR: return "not a directory";
         case EISDIR: return "is a directory";
         case EINVAL: return "invalid argument";
+        case EAGAIN: return "resource temporarily unavailable";
         case EMFILE: return "too many open files";
+        case EPIPE: return "broken pipe";
         case ENAMETOOLONG: return "name too long";
         case EEXIST: return "file exists";
         case EFBIG: return "file too large";
@@ -309,22 +326,22 @@ static void cmd_exec(int argc, char **argv) {
     print_error("exec", argv[1], err);
 }
 
-static int begin_redirect(const char *path, int *saved_out) {
-    *saved_out = -1;
+static int redirect_one(int target, const char *path, u64 flags,
+                        const char *op, int *saved_target) {
+    *saved_target = -1;
     if (path == 0) return 0;
-    i64 fd = syscall3(SYS_OPEN, (u64)path,
-                      O_WRONLY | O_CREAT | O_TRUNC, 0);
+    i64 fd = syscall3(SYS_OPEN, (u64)path, flags, 0);
     if (fd < 0) {
-        print_error(">", path, fd);
+        print_error(op, path, fd);
         return -1;
     }
-    i64 saved = syscall3(SYS_DUP, 1, 0, 0);
+    i64 saved = syscall3(SYS_DUP, (u64)target, 0, 0);
     if (saved < 0) {
         print_error("dup", 0, saved);
         syscall3(SYS_CLOSE, (u64)fd, 0, 0);
         return -1;
     }
-    i64 err = syscall3(SYS_DUP2, (u64)fd, 1, 0);
+    i64 err = syscall3(SYS_DUP2, (u64)fd, (u64)target, 0);
     if (err < 0) {
         print_error("dup2", path, err);
         syscall3(SYS_CLOSE, (u64)fd, 0, 0);
@@ -332,17 +349,40 @@ static int begin_redirect(const char *path, int *saved_out) {
         return -1;
     }
     syscall3(SYS_CLOSE, (u64)fd, 0, 0);
-    *saved_out = (int)saved;
+    *saved_target = (int)saved;
     return 0;
 }
 
-static void end_redirect(int saved_fd) {
-    if (saved_fd < 0) return;
-    syscall3(SYS_DUP2, (u64)saved_fd, 1, 0);
-    syscall3(SYS_CLOSE, (u64)saved_fd, 0, 0);
+static int begin_redirect2(const char *in_path, const char *out_path,
+                           int *saved_in, int *saved_out) {
+    *saved_in = -1;
+    *saved_out = -1;
+    if (redirect_one(0, in_path, 0, "<", saved_in) != 0) return -1;
+    if (redirect_one(1, out_path, O_WRONLY | O_CREAT | O_TRUNC, ">",
+                     saved_out) != 0) {
+        if (*saved_in >= 0) {
+            syscall3(SYS_DUP2, (u64)*saved_in, 0, 0);
+            syscall3(SYS_CLOSE, (u64)*saved_in, 0, 0);
+            *saved_in = -1;
+        }
+        return -1;
+    }
+    return 0;
 }
 
-static void cmd_run_redirect(int argc, char **argv, const char *redir) {
+static void end_redirect2(int saved_in, int saved_out) {
+    if (saved_out >= 0) {
+        syscall3(SYS_DUP2, (u64)saved_out, 1, 0);
+        syscall3(SYS_CLOSE, (u64)saved_out, 0, 0);
+    }
+    if (saved_in >= 0) {
+        syscall3(SYS_DUP2, (u64)saved_in, 0, 0);
+        syscall3(SYS_CLOSE, (u64)saved_in, 0, 0);
+    }
+}
+
+static void cmd_run_redirect2(int argc, char **argv, const char *in_path,
+                              const char *out_path) {
     if (argc < 2) {
         write_str("run: usage: run <path> [args...]\n");
         return;
@@ -353,20 +393,35 @@ static void cmd_run_redirect(int argc, char **argv, const char *redir) {
         return;
     }
     if (pid == 0) {
-        i64 fd = syscall3(SYS_OPEN, (u64)redir,
-                          O_WRONLY | O_CREAT | O_TRUNC, 0);
-        if (fd < 0) {
-            print_error("run", redir, fd);
-            syscall3(SYS_EXIT, 125, 0, 0);
-            for (;;) { }
+        if (in_path != 0) {
+            i64 fd = syscall3(SYS_OPEN, (u64)in_path, 0, 0);
+            if (fd < 0) {
+                print_error("run", in_path, fd);
+                syscall3(SYS_EXIT, 125, 0, 0);
+                for (;;) { }
+            }
+            if (syscall3(SYS_DUP2, (u64)fd, 0, 0) < 0) {
+                print_error("run", in_path, -EBADF);
+                syscall3(SYS_EXIT, 125, 0, 0);
+                for (;;) { }
+            }
+            syscall3(SYS_CLOSE, (u64)fd, 0, 0);
         }
-        i64 err = syscall3(SYS_DUP2, (u64)fd, 1, 0);
-        if (err < 0) {
-            print_error("run", redir, err);
-            syscall3(SYS_EXIT, 125, 0, 0);
-            for (;;) { }
+        if (out_path != 0) {
+            i64 fd = syscall3(SYS_OPEN, (u64)out_path,
+                              O_WRONLY | O_CREAT | O_TRUNC, 0);
+            if (fd < 0) {
+                print_error("run", out_path, fd);
+                syscall3(SYS_EXIT, 125, 0, 0);
+                for (;;) { }
+            }
+            if (syscall3(SYS_DUP2, (u64)fd, 1, 0) < 0) {
+                print_error("run", out_path, -EBADF);
+                syscall3(SYS_EXIT, 125, 0, 0);
+                for (;;) { }
+            }
+            syscall3(SYS_CLOSE, (u64)fd, 0, 0);
         }
-        syscall3(SYS_CLOSE, (u64)fd, 0, 0);
         i64 r = exec_command(argc, argv);
         print_error("run", argv[1], r);
         syscall3(SYS_EXIT, 127, 0, 0);
@@ -383,15 +438,17 @@ static void cmd_run_redirect(int argc, char **argv, const char *redir) {
     write_str("\n");
 }
 
-static void cmd_exec_redirect(int argc, char **argv, const char *redir) {
+static void cmd_exec_redirect2(int argc, char **argv, const char *in_path,
+                               const char *out_path) {
     if (argc < 2) {
         write_str("exec: usage: exec <path> [args...]\n");
         return;
     }
-    int saved = -1;
-    if (begin_redirect(redir, &saved) != 0) return;
+    int saved_in = -1;
+    int saved_out = -1;
+    if (begin_redirect2(in_path, out_path, &saved_in, &saved_out) != 0) return;
     i64 err = exec_command(argc, argv);
-    end_redirect(saved);
+    end_redirect2(saved_in, saved_out);
     print_error("exec", argv[1], err);
 }
 
@@ -460,27 +517,43 @@ static void cmd_rm(int argc, char **argv) {
     if (err < 0) print_error("rm", argv[1], err);
 }
 
-static void cmd_cat(int argc, char **argv) {
-    if (argc < 2) {
-        write_str("cat: usage: cat <path>\n");
-        return;
+static i64 write_all_stdout(const u8 *buf, u64 len) {
+    u64 off = 0;
+    while (off < len) {
+        i64 n = syscall3(SYS_WRITE, (u64)(buf + off), len - off, 0);
+        if (n < 0) return n;
+        if (n == 0) return -5;
+        off += (u64)n;
     }
-    i64 fd = syscall3(SYS_OPEN, (u64)argv[1], 0, 0);
-    if (fd < 0) {
-        print_error("cat", argv[1], fd);
-        return;
+    return (i64)off;
+}
+
+static void cmd_cat(int argc, char **argv) {
+    i64 fd = 0;
+    const char *path = 0;
+    if (argc >= 2) {
+        path = argv[1];
+        fd = syscall3(SYS_OPEN, (u64)path, 0, 0);
+        if (fd < 0) {
+            print_error("cat", path, fd);
+            return;
+        }
     }
     u8 buf[512];
     for (;;) {
         i64 n = syscall3(SYS_READ, (u64)fd, (u64)buf, sizeof(buf));
         if (n < 0) {
-            print_error("cat", argv[1], n);
+            print_error("cat", path != 0 ? path : "stdin", n);
             break;
         }
         if (n == 0) break;
-        sys_write((const char *)buf, (u64)n);
+        i64 w = write_all_stdout(buf, (u64)n);
+        if (w < 0) {
+            print_error("cat", path != 0 ? path : "stdin", w);
+            break;
+        }
     }
-    syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+    if (argc >= 2) syscall3(SYS_CLOSE, (u64)fd, 0, 0);
 }
 
 static void cmd_clear(void) {
@@ -490,83 +563,287 @@ static void cmd_clear(void) {
 
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
-              "rm <path> cat <path> run <path> [args...] "
+              "rm <path> cat [path] run <path> [args...] "
               "exec <path> [args...] echo ... clear help exit; "
-              "append > <path> to redirect stdout\n");
+              "< <path> input redirect, > <path> output redirect, "
+              "| pipeline\n");
 }
 
-static int parse_redirect(int *argcp, char **argv, const char **redir_out) {
-    int argc = *argcp;
-    *redir_out = 0;
-    for (int i = 1; i < argc; i++) {
-        if (str_eq(argv[i], ">")) {
-            if (i + 2 != argc) {
-                write_str("sh: redirection must be: command ... > path\n");
+static void run_builtin(int argc, char **argv) {
+    if (str_eq(argv[0], "pwd")) {
+        cmd_pwd(argc, argv);
+    } else if (str_eq(argv[0], "ls")) {
+        cmd_ls(argc, argv);
+    } else if (str_eq(argv[0], "cd")) {
+        cmd_cd(argc, argv);
+    } else if (str_eq(argv[0], "mkdir")) {
+        cmd_mkdir(argc, argv);
+    } else if (str_eq(argv[0], "cp")) {
+        cmd_cp(argc, argv);
+    } else if (str_eq(argv[0], "rm")) {
+        cmd_rm(argc, argv);
+    } else if (str_eq(argv[0], "cat")) {
+        cmd_cat(argc, argv);
+    } else if (str_eq(argv[0], "echo")) {
+        cmd_echo(argc, argv);
+    } else if (str_eq(argv[0], "clear")) {
+        cmd_clear();
+    } else if (str_eq(argv[0], "help")) {
+        cmd_help();
+    } else {
+        write_str("sh: unknown command: ");
+        write_str(argv[0]);
+        write_str("\n");
+    }
+}
+
+static int parse_pipeline(char **tokens, int ntokens, Stage *stages,
+                          int max_stages) {
+    int nstages = 0;
+    int i = 0;
+    while (i < ntokens) {
+        if (nstages >= max_stages) {
+            write_str("sh: too many pipeline stages\n");
+            return -1;
+        }
+        Stage *s = &stages[nstages];
+        s->argc = 0;
+        s->in_path = 0;
+        s->out_path = 0;
+        for (;;) {
+            if (i >= ntokens) break;
+            if (str_eq(tokens[i], "|")) {
+                if (s->argc == 0) {
+                    write_str("sh: empty pipeline stage\n");
+                    return -1;
+                }
+                i++;
+                if (i >= ntokens) {
+                    write_str("sh: trailing pipe\n");
+                    return -1;
+                }
+                break;
+            }
+            if (str_eq(tokens[i], "<") || str_eq(tokens[i], ">")) {
+                int is_in = str_eq(tokens[i], "<");
+                if (i + 1 >= ntokens ||
+                    str_eq(tokens[i + 1], "|") ||
+                    str_eq(tokens[i + 1], "<") ||
+                    str_eq(tokens[i + 1], ">")) {
+                    write_str("sh: redirection requires a path\n");
+                    return -1;
+                }
+                if (is_in) {
+                    if (s->in_path != 0) {
+                        write_str("sh: duplicate input redirection\n");
+                        return -1;
+                    }
+                    s->in_path = tokens[i + 1];
+                } else {
+                    if (s->out_path != 0) {
+                        write_str("sh: duplicate output redirection\n");
+                        return -1;
+                    }
+                    s->out_path = tokens[i + 1];
+                }
+                i += 2;
+                continue;
+            }
+            if (s->argc >= MAX_ARGS) {
+                write_str("sh: too many arguments\n");
                 return -1;
             }
-            *redir_out = argv[i + 1];
-            *argcp = i;
-            return 0;
+            s->argv[s->argc++] = tokens[i];
+            i++;
+        }
+        if (s->argc == 0) {
+            write_str("sh: missing command\n");
+            return -1;
+        }
+        nstages++;
+    }
+    return nstages;
+}
+
+static void pipeline_exec_stage(Stage *stage) {
+    int is_run = str_eq(stage->argv[0], "run");
+    int is_exec = str_eq(stage->argv[0], "exec");
+    if (is_run || is_exec) {
+        if (stage->argc < 2) {
+            write_str(is_run ? "run: usage: run <path> [args...]\n"
+                             : "exec: usage: exec <path> [args...]\n");
+            syscall3(SYS_EXIT, 125, 0, 0);
+            for (;;) { }
+        }
+        i64 r = exec_command(stage->argc, stage->argv);
+        print_error(is_run ? "run" : "exec", stage->argv[1], r);
+        syscall3(SYS_EXIT, 127, 0, 0);
+        for (;;) { }
+    }
+    if (str_eq(stage->argv[0], "exit")) {
+        syscall3(SYS_EXIT, 0, 0, 0);
+        for (;;) { }
+    }
+    run_builtin(stage->argc, stage->argv);
+}
+
+static void cmd_pipeline(Stage *stages, int nstages) {
+    int pids[MAX_STAGES];
+    int npids = 0;
+    int prev_read = -1;
+    for (int i = 0; i < nstages; i++) {
+        int next_read = -1;
+        int next_write = -1;
+        if (i < nstages - 1) {
+            u64 fds[2];
+            fds[0] = 0;
+            fds[1] = 0;
+            i64 r = syscall3(SYS_PIPE, (u64)fds, 0, 0);
+            if (r < 0) {
+                print_error("pipe", 0, r);
+                if (prev_read >= 0) syscall3(SYS_CLOSE, (u64)prev_read, 0, 0);
+                for (int k = 0; k < npids; k++) {
+                    u64 st = 0;
+                    syscall3(SYS_WAIT, (u64)pids[k], (u64)&st, 0);
+                }
+                return;
+            }
+            next_read = (int)fds[0];
+            next_write = (int)fds[1];
+        }
+        i64 pid = syscall3(SYS_FORK, 0, 0, 0);
+        if (pid < 0) {
+            print_error("fork", 0, pid);
+            if (prev_read >= 0) syscall3(SYS_CLOSE, (u64)prev_read, 0, 0);
+            if (next_read >= 0) syscall3(SYS_CLOSE, (u64)next_read, 0, 0);
+            if (next_write >= 0) syscall3(SYS_CLOSE, (u64)next_write, 0, 0);
+            for (int k = 0; k < npids; k++) {
+                u64 st = 0;
+                syscall3(SYS_WAIT, (u64)pids[k], (u64)&st, 0);
+            }
+            return;
+        }
+        if (pid == 0) {
+            if (prev_read >= 0) {
+                if (syscall3(SYS_DUP2, (u64)prev_read, 0, 0) < 0) {
+                    syscall3(SYS_EXIT, 125, 0, 0);
+                    for (;;) { }
+                }
+                syscall3(SYS_CLOSE, (u64)prev_read, 0, 0);
+            }
+            if (next_write >= 0) {
+                if (syscall3(SYS_DUP2, (u64)next_write, 1, 0) < 0) {
+                    syscall3(SYS_EXIT, 125, 0, 0);
+                    for (;;) { }
+                }
+                syscall3(SYS_CLOSE, (u64)next_write, 0, 0);
+            }
+            if (next_read >= 0) syscall3(SYS_CLOSE, (u64)next_read, 0, 0);
+            if (stages[i].in_path != 0) {
+                i64 fd = syscall3(SYS_OPEN, (u64)stages[i].in_path, 0, 0);
+                if (fd < 0) {
+                    print_error("<", stages[i].in_path, fd);
+                    syscall3(SYS_EXIT, 125, 0, 0);
+                    for (;;) { }
+                }
+                syscall3(SYS_DUP2, (u64)fd, 0, 0);
+                syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+            }
+            if (stages[i].out_path != 0) {
+                i64 fd = syscall3(SYS_OPEN, (u64)stages[i].out_path,
+                                  O_WRONLY | O_CREAT | O_TRUNC, 0);
+                if (fd < 0) {
+                    print_error(">", stages[i].out_path, fd);
+                    syscall3(SYS_EXIT, 125, 0, 0);
+                    for (;;) { }
+                }
+                syscall3(SYS_DUP2, (u64)fd, 1, 0);
+                syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+            }
+            pipeline_exec_stage(&stages[i]);
+            syscall3(SYS_EXIT, 0, 0, 0);
+            for (;;) { }
+        }
+        if (prev_read >= 0) syscall3(SYS_CLOSE, (u64)prev_read, 0, 0);
+        if (next_write >= 0) syscall3(SYS_CLOSE, (u64)next_write, 0, 0);
+        prev_read = next_read;
+        pids[npids++] = (int)pid;
+    }
+    if (prev_read >= 0) syscall3(SYS_CLOSE, (u64)prev_read, 0, 0);
+    int failed = 0;
+    u64 last = 0;
+    for (int i = 0; i < npids; i++) {
+        u64 st = 0;
+        i64 w = syscall3(SYS_WAIT, (u64)pids[i], (u64)&st, 0);
+        if (w < 0) {
+            print_error("wait", 0, w);
+            failed = 1;
+            continue;
+        }
+        if (st != 0) {
+            failed = 1;
+            last = st;
         }
     }
-    return 0;
+    if (failed) {
+        write_str("sh: pipeline exit status ");
+        write_u64(last);
+        write_str("\n");
+    }
+}
+
+static void run_single(Stage *stage) {
+    int argc = stage->argc;
+    char **argv = stage->argv;
+    const char *in_path = stage->in_path;
+    const char *out_path = stage->out_path;
+    int has_redir = (in_path != 0 || out_path != 0);
+    if (str_eq(argv[0], "run")) {
+        if (has_redir) {
+            cmd_run_redirect2(argc, argv, in_path, out_path);
+        } else {
+            cmd_run(argc, argv);
+        }
+        return;
+    }
+    if (str_eq(argv[0], "exec") && has_redir) {
+        cmd_exec_redirect2(argc, argv, in_path, out_path);
+        return;
+    }
+    int saved_in = -1;
+    int saved_out = -1;
+    if (has_redir &&
+        begin_redirect2(in_path, out_path, &saved_in, &saved_out) != 0) {
+        return;
+    }
+    if (str_eq(argv[0], "exec")) {
+        cmd_exec(argc, argv);
+    } else if (str_eq(argv[0], "exit")) {
+        write_str("bye\n");
+        syscall3(SYS_EXIT, 0, 0, 0);
+    } else {
+        run_builtin(argc, argv);
+    }
+    end_redirect2(saved_in, saved_out);
 }
 
 static void shell_main(void) {
     char line[MAX_LINE];
-    char *argv[MAX_ARGS];
+    char *tokens[MAX_TOKENS];
+    Stage stages[MAX_STAGES];
     for (;;) {
         print_prompt();
         int len = read_line(line, (int)sizeof(line));
         if (len == 0) continue;
-        int argc = tokenize(line, argv, MAX_ARGS);
-        if (argc == 0) continue;
-        const char *redir = 0;
-        if (parse_redirect(&argc, argv, &redir) != 0) continue;
-        if (argc == 0) continue;
-        if (str_eq(argv[0], "run") && redir != 0) {
-            cmd_run_redirect(argc, argv, redir);
-            continue;
-        }
-        if (str_eq(argv[0], "exec") && redir != 0) {
-            cmd_exec_redirect(argc, argv, redir);
-            continue;
-        }
-        int saved = -1;
-        if (redir != 0 && begin_redirect(redir, &saved) != 0) continue;
-        if (str_eq(argv[0], "pwd")) {
-            cmd_pwd(argc, argv);
-        } else if (str_eq(argv[0], "ls")) {
-            cmd_ls(argc, argv);
-        } else if (str_eq(argv[0], "cd")) {
-            cmd_cd(argc, argv);
-        } else if (str_eq(argv[0], "mkdir")) {
-            cmd_mkdir(argc, argv);
-        } else if (str_eq(argv[0], "cp")) {
-            cmd_cp(argc, argv);
-        } else if (str_eq(argv[0], "rm")) {
-            cmd_rm(argc, argv);
-        } else if (str_eq(argv[0], "cat")) {
-            cmd_cat(argc, argv);
-        } else if (str_eq(argv[0], "run")) {
-            cmd_run(argc, argv);
-        } else if (str_eq(argv[0], "exec")) {
-            cmd_exec(argc, argv);
-        } else if (str_eq(argv[0], "echo")) {
-            cmd_echo(argc, argv);
-        } else if (str_eq(argv[0], "clear")) {
-            cmd_clear();
-        } else if (str_eq(argv[0], "help")) {
-            cmd_help();
-        } else if (str_eq(argv[0], "exit")) {
-            write_str("bye\n");
-            syscall3(SYS_EXIT, 0, 0, 0);
+        int ntokens = tokenize(line, tokens, MAX_TOKENS);
+        if (ntokens == 0) continue;
+        int nstages = parse_pipeline(tokens, ntokens, stages, MAX_STAGES);
+        if (nstages <= 0) continue;
+        if (nstages == 1) {
+            run_single(&stages[0]);
         } else {
-            write_str("sh: unknown command: ");
-            write_str(argv[0]);
-            write_str("\n");
+            cmd_pipeline(stages, nstages);
         }
-        end_redirect(saved);
     }
 }
 

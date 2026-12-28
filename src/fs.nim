@@ -9,18 +9,30 @@
 ## no writable storage in this milestone.
 
 import ./scheduler
+import ./exceptions
 import ./serial
 import ./fs2
 import ./tasks
 import ./tty
 
 const
-  MaxFsArchiveBytes* = 128'u64 * 1024'u64
+  MaxFsArchiveBytes* = 256'u64 * 1024'u64
   FsOpenWriteAccess* = 1'u64
   FsOpenReadWriteAccess* = 2'u64
   FsOpenAccessMask* = 3'u64
   FsOpenCreate* = 4'u64
   FsOpenTruncate* = 8'u64
+  FsOpenCloexec* = 16'u64
+  FsOpenNonblock* = 32'u64
+  FcntlDupFd* = 0'u64
+  FcntlGetFd* = 1'u64
+  FcntlSetFd* = 2'u64
+  FcntlGetFl* = 3'u64
+  FcntlSetFl* = 4'u64
+  FcntlDupFdCloexec* = 5'u64
+  FdFlagCloexec* = 1'u64
+  MaxPipes* = 8
+  PipeBufferSize* = 1024
   MaxFsSeekOffset* = 262144'u64
   MaxMergedChildren = 64
   MaxFsEntries* = 32
@@ -80,7 +92,9 @@ type
     fsPermission,
     fsIoError,
     fsNoDataDisk,
-    fsBadWritable
+    fsBadWritable,
+    fsWouldBlock,
+    fsBrokenPipe
 
   FsKind* = enum
     fkFile,
@@ -93,15 +107,18 @@ type
   FsFdKind* = enum
     fdkInvalid,
     fdkFile,
-    fdkTerminal
+    fdkTerminal,
+    fdkPipe
 
   OpenSlot = object
     inUse: bool
     desc: int
+    flags: uint64
 
   DescriptorKind = enum
     dkFile,
-    dkTerminal
+    dkTerminal,
+    dkPipe
 
   OpenDescription = object
     inUse: bool
@@ -110,6 +127,19 @@ type
     offset: uint64
     access: uint8
     refs: uint32
+    pipe: int
+    pipeWrite: bool
+    nonblock: bool
+
+  Pipe = object
+    inUse: bool
+    buffer: array[PipeBufferSize, uint8]
+    head: uint32
+    tail: uint32
+    count: uint32
+    readClosed: bool
+    writeClosed: bool
+    waitChannel: uint32
 
 var
   katanaInitramfsStart {.importc: "katana_initramfs_start".}: uint8
@@ -121,6 +151,7 @@ var
   fsReadyValue = false
   openSlots: array[MaxTasks, array[MaxFdsPerTask, OpenSlot]]
   descriptions: array[MaxOpenFilesSystem, OpenDescription]
+  pipes: array[MaxPipes, Pipe]
   cwdPaths: array[MaxTasks, array[MaxFsPathBuffer, uint8]]
   cwdLens: array[MaxTasks, int]
 
@@ -329,13 +360,16 @@ proc fsInit*(): FsError =
     return err
   for owner in 0 ..< int(MaxTasks):
     for fd in 0 ..< MaxFdsPerTask:
-      openSlots[owner][fd] = OpenSlot(inUse: false, desc: -1)
+      openSlots[owner][fd] = OpenSlot(inUse: false, desc: -1, flags: 0'u64)
     cwdLens[owner] = 0
     for k in 0 ..< MaxFsPathBuffer:
       cwdPaths[owner][k] = 0'u8
   for i in 0 ..< MaxOpenFilesSystem:
     descriptions[i] = OpenDescription(inUse: false, kind: dkFile, node: 0,
-      offset: 0'u64, access: 0'u8, refs: 0'u32)
+      offset: 0'u64, access: 0'u8, refs: 0'u32, pipe: -1,
+      pipeWrite: false, nonblock: false)
+  for i in 0 ..< MaxPipes:
+    pipes[i] = Pipe()
   archiveBase = start
   archiveLengthValue = length
   entryCountValue = int(rd32(start, HeaderCountOffset))
@@ -792,11 +826,18 @@ proc descForSlot(owner: TaskId, fd: int): ptr OpenDescription =
 proc validSlot(owner: TaskId, fd: int): bool {.inline.} =
   not descForSlot(owner, fd).isNil
 
-proc freeSlotFor(owner: TaskId): int =
-  for fd in 0 ..< MaxFdsPerTask:
+proc freeSlotFrom(owner: TaskId, startFd: int): int =
+  var fd = startFd
+  if fd < 0:
+    fd = 0
+  while fd < MaxFdsPerTask:
     if not openSlots[int(owner)][fd].inUse:
       return fd
+    inc fd
   -1
+
+proc freeSlotFor(owner: TaskId): int =
+  freeSlotFrom(owner, 0)
 
 proc freeDescriptionIndex(): int =
   for i in 0 ..< MaxOpenFilesSystem:
@@ -817,7 +858,32 @@ proc clearDescription(index: int) =
   if index < 0 or index >= MaxOpenFilesSystem:
     return
   descriptions[index] = OpenDescription(inUse: false, kind: dkFile,
-    node: 0, offset: 0'u64, access: 0'u8, refs: 0'u32)
+    node: 0, offset: 0'u64, access: 0'u8, refs: 0'u32, pipe: -1,
+    pipeWrite: false, nonblock: false)
+
+proc pipeWaitChannel(pipeIndex: int): pointer {.inline.} =
+  cast[pointer](addr pipes[pipeIndex].waitChannel)
+
+proc wakePipeWaiters(channel: pointer) =
+  var guard = irqLock()
+  let woke = taskWakeAll(channel)
+  if woke > 0'u64:
+    taskRequestTrapSchedule()
+  irqUnlock(guard)
+
+proc releasePipeEndpoint(pipeIndex: int, writeEnd: bool) =
+  if pipeIndex < 0 or pipeIndex >= MaxPipes or
+      not pipes[pipeIndex].inUse:
+    return
+  let p = addr pipes[pipeIndex]
+  if writeEnd:
+    p.writeClosed = true
+  else:
+    p.readClosed = true
+  let channel = pipeWaitChannel(pipeIndex)
+  if p.readClosed and p.writeClosed:
+    p[] = Pipe()
+  wakePipeWaiters(channel)
 
 proc releaseDescription(index: int): FsError =
   if index < 0 or index >= MaxOpenFilesSystem or
@@ -834,6 +900,12 @@ proc releaseDescription(index: int): FsError =
       let err = fs2ReleaseEntry(writableIndex(node))
       if err != f2Ok:
         return fs2ToFsError(err)
+    return fsOk
+  if d.kind == dkPipe:
+    let pipeIndex = d.pipe
+    let writeEnd = d.pipeWrite
+    clearDescription(index)
+    releasePipeEndpoint(pipeIndex, writeEnd)
     return fsOk
   clearDescription(index)
   fsOk
@@ -853,14 +925,16 @@ proc fsInitDefaultFdsForTask*(owner: TaskId): bool =
     let di = freeDescriptionIndex()
     if di < 0:
       for j in 0 ..< i:
-        openSlots[ownerIndex][j] = OpenSlot(inUse: false, desc: -1)
+        openSlots[ownerIndex][j] = OpenSlot(inUse: false, desc: -1,
+          flags: 0'u64)
         clearDescription(descs[j])
       return false
     descs[i] = di
     let access = if i == 0: tty.TtyAccessRead else: tty.TtyAccessWrite
     descriptions[di] = OpenDescription(inUse: true, kind: dkTerminal,
-      node: -1, offset: 0'u64, access: access, refs: 1'u32)
-    openSlots[ownerIndex][i] = OpenSlot(inUse: true, desc: di)
+      node: -1, offset: 0'u64, access: access, refs: 1'u32, pipe: -1,
+      pipeWrite: false, nonblock: false)
+    openSlots[ownerIndex][i] = OpenSlot(inUse: true, desc: di, flags: 0'u64)
   true
 
 proc fsFdInfoForTask*(owner: TaskId, fd: int, outKind: var FsFdKind,
@@ -870,10 +944,13 @@ proc fsFdInfoForTask*(owner: TaskId, fd: int, outKind: var FsFdKind,
   let d = descForSlot(owner, fd)
   if d.isNil:
     return false
-  if d.kind == dkTerminal:
+  case d.kind
+  of dkTerminal:
     outKind = fdkTerminal
-  else:
+  of dkFile:
     outKind = fdkFile
+  of dkPipe:
+    outKind = fdkPipe
   outAccess = d.access
   true
 
@@ -885,7 +962,7 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
   let access = flags and FsOpenAccessMask
   if access == 3'u64 or
       (flags and not (FsOpenAccessMask or FsOpenCreate or
-        FsOpenTruncate)) != 0'u64:
+        FsOpenTruncate or FsOpenCloexec or FsOpenNonblock)) != 0'u64:
     return fsBadArgument
   if (flags and FsOpenTruncate) != 0'u64 and access == 0'u64:
     return fsBadArgument
@@ -944,8 +1021,13 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
   if isWritableNode(node):
     fs2RetainEntry(writableIndex(node))
   descriptions[descSlot] = OpenDescription(inUse: true, kind: dkFile,
-    node: node, offset: 0'u64, access: uint8(access), refs: 1'u32)
-  openSlots[int(owner)][slot] = OpenSlot(inUse: true, desc: descSlot)
+    node: node, offset: 0'u64, access: uint8(access), refs: 1'u32,
+    pipe: -1, pipeWrite: false,
+    nonblock: (flags and FsOpenNonblock) != 0'u64)
+  let slotFlags = if (flags and FsOpenCloexec) != 0'u64: FdFlagCloexec
+    else: 0'u64
+  openSlots[int(owner)][slot] = OpenSlot(inUse: true, desc: descSlot,
+    flags: slotFlags)
   outFd = slot
   fsOk
 
@@ -954,7 +1036,7 @@ proc fsCloseForTask*(owner: TaskId, fd: int): FsError =
     return fsBadHandle
   let slot = addr openSlots[int(owner)][fd]
   let di = slot.desc
-  slot[] = OpenSlot(inUse: false, desc: -1)
+  slot[] = OpenSlot(inUse: false, desc: -1, flags: 0'u64)
   result = releaseDescription(di)
 
 proc fsDupForTask*(owner: TaskId, oldFd: int, outFd: var int): FsError =
@@ -968,7 +1050,27 @@ proc fsDupForTask*(owner: TaskId, oldFd: int, outFd: var int): FsError =
   let di = openSlots[int(owner)][oldFd].desc
   if not retainDescription(di):
     return fsTooManyFiles
-  openSlots[int(owner)][newFd] = OpenSlot(inUse: true, desc: di)
+  openSlots[int(owner)][newFd] = OpenSlot(inUse: true, desc: di, flags: 0'u64)
+  outFd = newFd
+  fsOk
+
+proc fsDupFromForTask*(owner: TaskId, oldFd, minFd: int,
+    cloexec: bool, outFd: var int): FsError =
+  outFd = -1
+  let oldDesc = descForSlot(owner, oldFd)
+  if oldDesc.isNil:
+    return fsBadHandle
+  if minFd < 0 or minFd >= MaxFdsPerTask:
+    return fsBadArgument
+  let newFd = freeSlotFrom(owner, minFd)
+  if newFd < 0:
+    return fsTooManyFiles
+  let di = openSlots[int(owner)][oldFd].desc
+  if not retainDescription(di):
+    return fsTooManyFiles
+  let slotFlags = if cloexec: FdFlagCloexec else: 0'u64
+  openSlots[int(owner)][newFd] = OpenSlot(inUse: true, desc: di,
+    flags: slotFlags)
   outFd = newFd
   fsOk
 
@@ -986,13 +1088,219 @@ proc fsDup2ForTask*(owner: TaskId, oldFd, newFd: int): FsError =
   let slot = addr openSlots[int(owner)][newFd]
   if slot.inUse:
     let oldNewDi = slot.desc
-    slot[] = OpenSlot(inUse: true, desc: oldDi)
+    slot[] = OpenSlot(inUse: true, desc: oldDi, flags: 0'u64)
     let err = releaseDescription(oldNewDi)
     if err != fsOk:
       return err
   else:
-    slot[] = OpenSlot(inUse: true, desc: oldDi)
+    slot[] = OpenSlot(inUse: true, desc: oldDi, flags: 0'u64)
   fsOk
+
+proc fsFdFlagsForTask*(owner: TaskId, fd: int,
+    outFlags: var uint64): FsError =
+  outFlags = 0'u64
+  if not validSlot(owner, fd):
+    return fsBadHandle
+  outFlags = openSlots[int(owner)][fd].flags
+  fsOk
+
+proc fsSetFdFlagsForTask*(owner: TaskId, fd: int,
+    flags: uint64): FsError =
+  if (flags and not FdFlagCloexec) != 0'u64:
+    return fsBadArgument
+  if not validSlot(owner, fd):
+    return fsBadHandle
+  openSlots[int(owner)][fd].flags = flags and FdFlagCloexec
+  fsOk
+
+proc fsGetStatusFlagsForTask*(owner: TaskId, fd: int,
+    outFlags: var uint64): FsError =
+  outFlags = 0'u64
+  let d = descForSlot(owner, fd)
+  if d.isNil:
+    return fsBadHandle
+  outFlags = uint64(d.access)
+  if d.nonblock:
+    outFlags = outFlags or FsOpenNonblock
+  fsOk
+
+proc fsSetStatusFlagsForTask*(owner: TaskId, fd: int,
+    flags: uint64): FsError =
+  let d = descForSlot(owner, fd)
+  if d.isNil:
+    return fsBadHandle
+  if (flags and not (FsOpenAccessMask or FsOpenNonblock)) != 0'u64:
+    return fsBadArgument
+  let accessArg = flags and FsOpenAccessMask
+  if accessArg != 0'u64 and accessArg != uint64(d.access):
+    return fsBadArgument
+  d.nonblock = (flags and FsOpenNonblock) != 0'u64
+  fsOk
+
+proc fsFdNonblockingForTask*(owner: TaskId, fd: int): bool =
+  let d = descForSlot(owner, fd)
+  if d.isNil:
+    return false
+  d.nonblock
+
+proc fsCloseOnExecForTask*(owner: TaskId): int =
+  if owner >= TaskId(MaxTasks):
+    return 0
+  for fd in 0 ..< MaxFdsPerTask:
+    let slot = addr openSlots[int(owner)][fd]
+    if slot.inUse and (slot.flags and FdFlagCloexec) != 0'u64:
+      let di = slot.desc
+      slot[] = OpenSlot(inUse: false, desc: -1, flags: 0'u64)
+      discard releaseDescription(di)
+      inc result
+
+proc fsPipeForTask*(owner: TaskId, outRead, outWrite: var int): FsError =
+  outRead = -1
+  outWrite = -1
+  if owner >= TaskId(MaxTasks):
+    return fsBadHandle
+  var slotRead = -1
+  var slotWrite = -1
+  for fd in 0 ..< MaxFdsPerTask:
+    if not openSlots[int(owner)][fd].inUse:
+      if slotRead < 0:
+        slotRead = fd
+      elif slotWrite < 0:
+        slotWrite = fd
+        break
+  if slotWrite < 0:
+    return fsTooManyFiles
+  var pipeIndex = -1
+  for i in 0 ..< MaxPipes:
+    if not pipes[i].inUse:
+      pipeIndex = i
+      break
+  if pipeIndex < 0:
+    return fsTooManyFiles
+  var readDi = -1
+  var writeDi = -1
+  for i in 0 ..< MaxOpenFilesSystem:
+    if not descriptions[i].inUse:
+      if readDi < 0:
+        readDi = i
+      elif writeDi < 0:
+        writeDi = i
+        break
+  if writeDi < 0:
+    return fsTooManyFiles
+  pipes[pipeIndex] = Pipe()
+  pipes[pipeIndex].inUse = true
+  descriptions[readDi] = OpenDescription(inUse: true, kind: dkPipe,
+    node: -1, offset: 0'u64, access: 0'u8, refs: 1'u32,
+    pipe: pipeIndex, pipeWrite: false, nonblock: false)
+  descriptions[writeDi] = OpenDescription(inUse: true, kind: dkPipe,
+    node: -1, offset: 0'u64, access: 1'u8, refs: 1'u32,
+    pipe: pipeIndex, pipeWrite: true, nonblock: false)
+  openSlots[int(owner)][slotRead] = OpenSlot(inUse: true, desc: readDi,
+    flags: 0'u64)
+  openSlots[int(owner)][slotWrite] = OpenSlot(inUse: true, desc: writeDi,
+    flags: 0'u64)
+  outRead = slotRead
+  outWrite = slotWrite
+  fsOk
+
+proc fsPipePeekForTask*(owner: TaskId, fd: int, dst: ptr uint8,
+    maxLen: uint64, outN: var uint64): FsError =
+  outN = 0'u64
+  let d = descForSlot(owner, fd)
+  if d.isNil:
+    return fsBadHandle
+  if d.kind != dkPipe or d.pipeWrite:
+    return fsBadHandle
+  if d.pipe < 0 or d.pipe >= MaxPipes or not pipes[d.pipe].inUse:
+    return fsBadHandle
+  if maxLen == 0'u64:
+    return fsOk
+  if dst.isNil:
+    return fsBadArgument
+  let p = addr pipes[d.pipe]
+  if p.count == 0'u32:
+    if p.writeClosed:
+      return fsOk
+    return fsWouldBlock
+  var n = maxLen
+  if n > uint64(p.count):
+    n = uint64(p.count)
+  let dest = cast[ptr UncheckedArray[uint8]](dst)
+  var i = 0'u64
+  while i < n:
+    let idx = int((uint64(p.head) + i) mod uint64(PipeBufferSize))
+    dest[int(i)] = p.buffer[idx]
+    i = i + 1'u64
+  outN = n
+  fsOk
+
+proc fsPipeConsumeForTask*(owner: TaskId, fd: int,
+    amount: uint64): FsError =
+  let d = descForSlot(owner, fd)
+  if d.isNil:
+    return fsBadHandle
+  if d.kind != dkPipe or d.pipeWrite:
+    return fsBadHandle
+  if d.pipe < 0 or d.pipe >= MaxPipes or not pipes[d.pipe].inUse:
+    return fsBadHandle
+  let p = addr pipes[d.pipe]
+  if amount > uint64(p.count):
+    return fsBadArgument
+  if amount == 0'u64:
+    return fsOk
+  p.head = uint32((uint64(p.head) + amount) mod uint64(PipeBufferSize))
+  p.count = p.count - uint32(amount)
+  wakePipeWaiters(pipeWaitChannel(d.pipe))
+  fsOk
+
+proc fsPipeWriteForTask*(owner: TaskId, fd: int, src: ptr uint8,
+    length: uint64, outN: var uint64): FsError =
+  outN = 0'u64
+  let d = descForSlot(owner, fd)
+  if d.isNil:
+    return fsBadHandle
+  if d.kind != dkPipe or not d.pipeWrite:
+    return fsBadHandle
+  if d.pipe < 0 or d.pipe >= MaxPipes or not pipes[d.pipe].inUse:
+    return fsBadHandle
+  if length == 0'u64:
+    return fsOk
+  if src.isNil:
+    return fsBadArgument
+  let p = addr pipes[d.pipe]
+  if p.readClosed:
+    return fsBrokenPipe
+  let avail = uint64(PipeBufferSize) - uint64(p.count)
+  if avail == 0'u64:
+    return fsWouldBlock
+  var n = length
+  if n > avail:
+    n = avail
+  let s = cast[ptr UncheckedArray[uint8]](src)
+  var i = 0'u64
+  while i < n:
+    let idx = int((uint64(p.tail) + i) mod uint64(PipeBufferSize))
+    p.buffer[idx] = s[int(i)]
+    i = i + 1'u64
+  p.tail = uint32((uint64(p.tail) + n) mod uint64(PipeBufferSize))
+  p.count = p.count + uint32(n)
+  outN = n
+  wakePipeWaiters(pipeWaitChannel(d.pipe))
+  fsOk
+
+proc fsPipeWaitChannelForTask*(owner: TaskId, fd: int): pointer =
+  let d = descForSlot(owner, fd)
+  if d.isNil or d.kind != dkPipe:
+    return nil
+  if d.pipe < 0 or d.pipe >= MaxPipes or not pipes[d.pipe].inUse:
+    return nil
+  pipeWaitChannel(d.pipe)
+
+proc fsOpenPipeCount*(): int =
+  for i in 0 ..< MaxPipes:
+    if pipes[i].inUse:
+      inc result
 
 proc fsReadForTask*(owner: TaskId, fd: int, dst: ptr uint8,
     maxLen: uint64, outN: var uint64): FsError =
@@ -1340,10 +1648,10 @@ proc fsCloseAllForTask*(owner: TaskId) =
     let slot = addr openSlots[int(owner)][fd]
     if slot.inUse:
       let di = slot.desc
-      slot[] = OpenSlot(inUse: false, desc: -1)
+      slot[] = OpenSlot(inUse: false, desc: -1, flags: 0'u64)
       discard releaseDescription(di)
     else:
-      slot[] = OpenSlot(inUse: false, desc: -1)
+      slot[] = OpenSlot(inUse: false, desc: -1, flags: 0'u64)
 
 proc fsForkForTask*(child, parent: TaskId): bool =
   ## Duplicate the parent's open descriptors into a fresh child slot table.
@@ -1366,10 +1674,11 @@ proc fsForkForTask*(child, parent: TaskId): bool =
         let cslot = addr openSlots[int(child)][k]
         if cslot.inUse:
           let cdi = cslot.desc
-          cslot[] = OpenSlot(inUse: false, desc: -1)
+          cslot[] = OpenSlot(inUse: false, desc: -1, flags: 0'u64)
           discard releaseDescription(cdi)
       return false
-    openSlots[int(child)][fd] = OpenSlot(inUse: true, desc: di)
+    openSlots[int(child)][fd] = OpenSlot(inUse: true, desc: di,
+      flags: pslot.flags)
   true
 
 proc fsOpenHandleCount*(): int =

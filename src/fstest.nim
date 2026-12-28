@@ -15,7 +15,7 @@ import ./serial
 const
   KatanaFsTest {.intdefine.} = -1
   MaxWaitYields = 1_000_000
-  ArchiveTestBufferSize = 128 * 1024
+  ArchiveTestBufferSize = 256 * 1024
   EntryOffset = 32
 
 var
@@ -97,7 +97,7 @@ proc testArchiveValidation() =
     fail("embedded archive did not validate")
   if not fsReady():
     fail("filesystem not ready after boot init")
-  if fsEntryCount() != 16:
+  if fsEntryCount() != 17:
     fail("unexpected embedded archive entry count")
   if fsArchiveBytes() != archiveLen():
     fail("embedded archive size mismatch")
@@ -487,7 +487,7 @@ proc runPositive() =
   if tssRsp0() != 0'u64:
     fail("TSS rsp0 not cleared for boot task")
   discard serial.writeString(
-    "FS: summary malformed=21 entries=16 opens=6 reads=3 dirReads=5 spawns=2 orphans=1\n")
+    "FS: summary malformed=21 entries=17 opens=6 reads=3 dirReads=5 spawns=2 orphans=1\n")
   discard serial.writeString("KATANA: FS OK\n")
   katanaHalt()
 

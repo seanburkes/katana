@@ -330,6 +330,10 @@ test-terminal:
 test-fd:
     @tools/boot/test-fd.sh
 
+# Build and boot pipe, fcntl, O_CLOEXEC, and shell pipeline/input-redirection tests.
+test-pipe:
+    @tools/boot/test-pipe.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

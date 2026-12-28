@@ -128,7 +128,7 @@ void _start(void) {
     CHECK(syscall3(SYS_OPEN, (u64)"/data/hello.txt", O_WRONLY, 0) == -EROFS,
           29);
     CHECK(syscall3(SYS_UNLINK, (u64)"/data/hello.txt", 0, 0) == -EROFS, 30);
-    CHECK(syscall3(SYS_OPEN, (u64)"/pdir", 16, 0) == -EINVAL, 31);
+    CHECK(syscall3(SYS_OPEN, (u64)"/pdir", 64, 0) == -EINVAL, 31);
 
     /* descriptor access and fault checks */
     fd = syscall3(SYS_OPEN, (u64)"/data/hello.txt", 0, 0);

@@ -220,8 +220,10 @@ The flags are load-bearing:
   unlinked-file tombstone lifetime, with FS2 entry release at the last
   description close. Audit counters track
   `forks`, `forkFaults`, `cowBreaks`, and `cowFaults`. `SYS_EXEC` still keeps
-  the descriptor table, and destroying an old image releases only its
-  references so a parent or sibling keeps shared frames alive.
+  the descriptor table except that descriptors marked `FD_CLOEXEC` are
+  closed only after a successful `SYS_EXEC` load and address-space switch, and
+  destroying an old image releases only its references so a parent or sibling
+  keeps shared frames alive.
 - **File-backed ELF loading:** `src/fs.nim:fsNodeReadAt` reads bounded chunks
   at arbitrary offsets from any VFS file node: archive files copy from the
   embedded image slice, writable KATFS2 files stream sectors through
@@ -237,7 +239,8 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (16 entries including `/bin/fdprobe`). `src/fs.nim` validates the whole image
+  (17 entries including `/bin/fdprobe` and `/bin/pipeprobe`; the validated
+  archive cap is 256 KiB). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
   descriptor table (`MaxFdsPerTask = 8`) whose slots reference shared
@@ -248,7 +251,8 @@ The flags are load-bearing:
   `SYS_FWRITE`/`SYS_CLOSE`/`SYS_SEEK`/`SYS_GETDENTS` validate descriptor
   kind/access: wrong kind returns `EINVAL` and closed/wrong-access slots
   return `EBADF`. `SYS_DUP` (19) and `SYS_DUP2` (20) share descriptions with
-  standard lowest-free/close-target/self-no-op semantics; audit counters track
+  standard lowest-free/close-target/self-no-op semantics and clear
+  `FD_CLOEXEC` on the new slot; audit counters track
   `dups`, `dup2s`, and `dupFaults`. The table supports `SYS_STAT` and 4 KiB/
   16-entry `MaxDirBatch` kernel bounce buffers. Each task owns a canonical cwd
   path inherited from its parent and reset on reap; relative paths resolve
@@ -257,6 +261,36 @@ The flags are load-bearing:
   termination/reap releases all descriptor references exactly once; children
   of exiting tasks reparent to task 0, and the kernel idle loop reaps finished
   orphaned user tasks with an `orphanReaps` audit counter.
+- **Pipes and descriptor control:** `src/fs.nim` adds a fixed pool of
+  `MaxPipes = 8` bounded 1024-byte ring pipes with reference-counted read and
+  write endpoint descriptions (`dkPipe`) in the same shared 48-description
+  pool; endpoint closes follow descriptor reference counts, close of the last
+  writer yields EOF on drain, and close of the last reader yields `EPIPE`
+  (`-32`) on write. `SYS_PIPE` (21) allocates two lowest-free slots and
+  returns the pair through the user pointer with rollback on copy fault.
+  `SYS_FCNTL` (22) implements `F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`,
+  `F_SETFD`, `F_GETFL`, and `F_SETFL` (`FD_CLOEXEC = 1`,
+  `O_CLOEXEC = 16`, `O_NONBLOCK = 32`); `F_GETFL` reports access mode plus
+  `O_NONBLOCK`, and `F_SETFL` can toggle `O_NONBLOCK` without changing the
+  access mode. Pipe reads/writes copy through the existing kernel bounce
+  buffers, consume/drain only after user copies succeed, return `EAGAIN`
+  (`-11`) when nonblocking, and otherwise block by rewinding RIP to
+  `int $0x80` and waiting on the pipe's wait channel until peer activity
+  wakes all waiters. `SYS_READ`/`SYS_WRITE`/`SYS_FWRITE` dispatch pipe
+  descriptors alongside terminal and file descriptors; `SYS_SEEK` and
+  `SYS_GETDENTS` reject them with `EINVAL`, and wrong-end operations return
+  `EBADF`. Descriptor flags live in the per-task slot; `O_CLOEXEC` sets
+  `FD_CLOEXEC` at open, `dup`/`dup2`/`F_DUPFD` clear it, `fork` copies
+  slots and flags, and successful `SYS_EXEC` closes only `FD_CLOEXEC` slots.
+  Audit counters track `pipes`, `pipeReads`, `pipeWrites`, `pipeFaults`,
+  `fcntls`, and `fcntlFaults`. The initramfs shell extends parsing to
+  `< <path>` stdin redirection and `|` pipelines (up to 4 stages):
+  single-command paths preserve `SYS_SPAWN` for unredirected `run` and fork +
+  exec for redirected `run`, while pipeline stages fork, wire `pipe`/
+  `dup2` endpoints, apply stage redirections, and either `SYS_EXEC` external
+  commands or run builtins in the child; `cat` without a path reads stdin.
+  `/bin/pipeprobe` exercises `SYS_PIPE`/`SYS_FCNTL`, blocking, `EPIPE`,
+  `O_CLOEXEC` across exec, and fork-shared pipe ends.
 - **Console input, keyboard, I/O APIC, and init:** `src/acpi.nim` captures the
   first MADT I/O APIC address/GSI base and retains up to 16 Interrupt Source
   Override records (bus/source IRQ/GSI/flags, validating polarity/trigger and
@@ -293,9 +327,11 @@ The flags are load-bearing:
   freestanding C shell fixture (`tools/fixtures/init.c`) compiled with
   `-mcmodel=large` and the `int $0x80` ABI; its terminal is both the
   framebuffer console and COM1 mirror, with PS/2 + COM1 input. The shell adds
-  `> <path>` stdout redirection using `dup`/`dup2`: builtins save/restore fd 1,
-  and redirected `run` uses fork + dup2 + exec + wait while unredirected `run`
-  keeps the `SYS_SPAWN` path. `/bin/fdprobe` exercises descriptors directly.
+  `> <path>` stdout redirection, `< <path>` stdin redirection, and `|`
+  pipelines using `dup`/`dup2`/`pipe`/`fork`/`exec`/`wait`: builtins
+  save/restore fd 0/1, and redirected `run` uses fork + dup2 + exec + wait
+  while unredirected `run` keeps the `SYS_SPAWN` path. `/bin/fdprobe` and
+  `/bin/pipeprobe` exercise descriptors and pipes directly.
 - **QEMU monitor test seam:** `tools/boot/run-qemu.sh` keeps `-monitor none` by
   default and accepts `KATANA_QEMU_MONITOR` to attach a monitor URL (for example
   a Unix socket). `tools/boot/qemu_monitor.py` sends bounded HMP `sendkey` and
@@ -307,7 +343,7 @@ The flags are load-bearing:
   `src/blockdev.nim` selects the data disk by capacity (32768 sectors) and
   capacity-probes PCI before `virtioBlkInit` in poll mode; storage is mounted
   only on normal boot, the shell test, `KatanaFs2Test`, `KatanaExecTest`,
-  `KatanaForkTest`, and `KatanaFdTest`, after all compile-selected self-test
+  `KatanaForkTest`, `KatanaFdTest`, and `KatanaPipeTest`, after all compile-selected self-test
   branches so existing
   DMA-lease and queue baselines are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
   sector size, total sectors, entry capacity/size, area offsets, data count),
@@ -385,6 +421,19 @@ The flags are load-bearing:
   this milestone. Existing `run` behavior expects a fresh child with default
   terminal fds; shell redirection uses `SYS_FORK` + `SYS_DUP2` + `SYS_EXEC` +
   `SYS_WAIT` when the child must inherit redirected descriptors.
+- **Heap-allocated or unbounded pipes:** rejected for this milestone. A fixed
+  pool of eight 1024-byte ring pipes matches the no-heap `--mm:none` contract
+  and the bounded descriptor pool; endpoints are ordinary reference-counted
+  descriptions, so `dup`/`fork` and close-on-exec need no pipe-specific
+  ownership rules.
+- **Delivering `SIGPIPE` or a line discipline in the pipe milestone:**
+  deferred. Closing the last reader makes writes return `EPIPE` directly;
+  `SIGPIPE`, terminal signals, and canonical input belong to the following
+  line-discipline and job-control milestones.
+- **Implementing pipelines by buffering output in user space or temporary
+  files:** rejected. Shell pipelines use kernel pipes with fork + dup2 + exec
+  so producer and consumer run concurrently and backpressure comes from the
+  same blocking wait-channel mechanism as terminal reads and `SYS_WAIT`.
 - **Using a polling keyboard loop or USB HID first:** rejected for this
   milestone because Q35 exposes a legacy i8042 PS/2 controller with IRQ1/GSI1
   that exercises the existing IRQ ownership and I/O APIC layers directly; USB
@@ -476,6 +525,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |
+| `just test-pipe` | Build and boot the pipe/fcntl/O_CLOEXEC model + `/bin/pipeprobe` fixture, then drive the normal shell over COM1 to verify stdin redirection, single- and multi-stage pipelines (builtin and external stages), pipeline-stage output redirection, file contents, error recovery, and clean probe/audit summaries; asserts `KATANA: PIPE OK` on the model variant and exact live transcript. |
 | `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear, raw serial mirror of `clear`/`termprobe` escape streams, and exact palette/attribute cells for `/bin/termprobe`; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |

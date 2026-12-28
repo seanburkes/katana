@@ -37,6 +37,7 @@ import ./fs2test
 import ./exectest
 import ./forktest
 import ./fdtest
+import ./pipetest
 import ./keyboardtest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
@@ -189,6 +190,11 @@ proc kmain() {.exportc, cdecl.} =
   let fdTest = fdTestVariant()
   if fdTest >= 0:
     runFdTest(fdTest)
+    katanaHalt()
+
+  let pipeTest = pipeTestVariant()
+  if pipeTest >= 0:
+    runPipeTest(pipeTest)
     katanaHalt()
 
   let keyboardTest = keyboardTestVariant()
