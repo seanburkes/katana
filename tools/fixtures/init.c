@@ -34,6 +34,10 @@ typedef unsigned char u8;
 #define SYS_DUP2     20
 #define SYS_PIPE     21
 #define SYS_FCNTL    22
+#define SYS_SIGNAL   25
+
+#define SIGINT   2
+#define SIG_IGN  1
 
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -189,31 +193,20 @@ static void print_prompt(void) {
 }
 
 static int read_line(char *line, int max_len) {
-    int len = 0;
-    for (;;) {
-        char ch = 0;
-        i64 n = syscall3(SYS_READ, 0, (u64)&ch, 1);
-        if (n <= 0) {
-            line[len] = '\0';
-            return len;
-        }
-        if (ch == '\r' || ch == '\n') {
-            write_str("\n");
-            line[len] = '\0';
-            return len;
-        }
-        if (ch == '\b' || ch == 127) {
-            if (len > 0) {
-                len--;
-                write_str("\b \b");
-            }
-            continue;
-        }
-        if (ch >= 32 && ch < 127 && len < max_len - 1) {
-            line[len++] = ch;
-            write_char(ch);
-        }
+    /* The kernel line discipline buffers/echoes canonical input; a read
+     * returns at most one completed line, a zero-length EOF/Ctrl-C event, or
+     * an interrupted prompt. */
+    i64 n = syscall3(SYS_READ, 0, (u64)line, (u64)(max_len - 1));
+    if (n <= 0) {
+        line[0] = '\0';
+        return 0;
     }
+    int len = 0;
+    while (len < (int)n && line[len] != '\n' && line[len] != '\r') {
+        len++;
+    }
+    line[len] = '\0';
+    return len;
 }
 
 static int tokenize(char *line, char **argv, int max_args) {
@@ -848,6 +841,10 @@ static void shell_main(void) {
 }
 
 void _start(void) {
+    /* Interactive shell ignores SIGINT so Ctrl-C cancels a line or child
+     * without terminating the shell. Forked/spawned children start with the
+     * default action and therefore terminate on Ctrl-C. */
+    syscall3(SYS_SIGNAL, SIGINT, SIG_IGN, 0);
     shell_main();
     syscall3(SYS_EXIT, 0, 0, 0);
     for (;;) { }

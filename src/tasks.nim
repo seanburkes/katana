@@ -12,6 +12,7 @@ import ./timerqueue
 import ./serial
 import ./scheduler
 import ./paging
+import ./signals
 
 export scheduler.MaxTasks, scheduler.TaskId
 
@@ -44,6 +45,9 @@ type
     waitBlocks*: uint64
     reaps*: uint64
     orphanReaps*: uint64
+    signalsSent*: uint64
+    signalsIgnored*: uint64
+    signalsTerminated*: uint64
     sched*: SchedAudit
 
   Task = object
@@ -61,6 +65,8 @@ type
     waitingChild: TaskId
     parentId: TaskId
     exitStatus: uint64
+    pendingSignals: uint64
+    ignoredSignals: uint64
 
 var
   tasks: array[MaxTasks, Task]
@@ -84,6 +90,9 @@ var
   waitBlockCountValue {.volatile.}: uint64 = 0
   reapCountValue {.volatile.}: uint64 = 0
   orphanReapCountValue {.volatile.}: uint64 = 0
+  signalSentCountValue {.volatile.}: uint64 = 0
+  signalIgnoredCountValue {.volatile.}: uint64 = 0
+  signalTerminateCountValue {.volatile.}: uint64 = 0
 
 type
   TaskFsCloseProc* = proc(owner: TaskId) {.nimcall.}
@@ -265,6 +274,9 @@ proc taskAuditSnapshot*(): TaskAudit =
   result.waitBlocks = waitBlockCountValue
   result.reaps = reapCountValue
   result.orphanReaps = orphanReapCountValue
+  result.signalsSent = signalSentCountValue
+  result.signalsIgnored = signalIgnoredCountValue
+  result.signalsTerminated = signalTerminateCountValue
   result.sched = schedAuditSnapshot()
   irqUnlock(guard)
 
@@ -589,6 +601,90 @@ proc taskTerminateCurrentInTrap*(status: uint64 = 0'u64) =
   reparentChildrenOf(id)
   trapSchedulePending = true
 
+type
+  TaskSignalOutcome* = enum
+    tsoInvalid,
+    tsoQueued,
+    tsoIgnored
+
+proc taskSetSignalAction*(sig, action: uint64): bool =
+  ## Set default/ignore action for the current ring-3 task. Only a small
+  ## fixed set of signals is supported; SIGKILL cannot be ignored.
+  if not signalIsSupported(sig) or sig == SignalKill:
+    return false
+  if action != SignalDefaultAction and action != SignalIgnoreAction:
+    return false
+  var guard = irqLock()
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt or not tasks[cur].isUser or
+      tasks[cur].state == tsFree or tasks[cur].state == tsDone:
+    irqUnlock(guard)
+    return false
+  let bit = signalBit(sig)
+  if action == SignalIgnoreAction:
+    tasks[cur].ignoredSignals = tasks[cur].ignoredSignals or bit
+    tasks[cur].pendingSignals = tasks[cur].pendingSignals and not bit
+  else:
+    tasks[cur].ignoredSignals = tasks[cur].ignoredSignals and not bit
+  irqUnlock(guard)
+  true
+
+proc taskSendSignal*(id: TaskId, sig: uint64): TaskSignalOutcome =
+  ## Queue a supported signal for a live ring-3 task and wake it if blocked.
+  ## Ignored signals succeed without becoming pending. SIGKILL cannot be
+  ## ignored.
+  if not signalIsSupported(sig):
+    return tsoInvalid
+  if id == 0'u32 or int(id) >= MaxTasksInt:
+    return tsoInvalid
+  var guard = irqLock()
+  let t = addr tasks[int(id)]
+  if not t.isUser or t.state == tsFree or t.state == tsDone:
+    irqUnlock(guard)
+    return tsoInvalid
+  let bit = signalBit(sig)
+  if sig != SignalKill and (t.ignoredSignals and bit) != 0'u64:
+    signalIgnoredCountValue = signalIgnoredCountValue + 1'u64
+    irqUnlock(guard)
+    return tsoIgnored
+  t.pendingSignals = t.pendingSignals or bit
+  signalSentCountValue = signalSentCountValue + 1'u64
+  if t.state == tsBlocked:
+    t.waitingOn = nil
+    t.waitingChild = 0'u32
+    t.state = tsReady
+    schedPolicyOnWake(id, monotonicNsRaw())
+    trapSchedulePending = true
+  irqUnlock(guard)
+  tsoQueued
+
+proc taskDeliverPendingSignalInTrap*(): bool =
+  ## Deliver a pending default-terminate signal for the current ring-3 task.
+  ## Called at syscall entry (so retried syscalls observe the signal) and on
+  ## every trap return. There are no custom user handlers in this milestone.
+  if not schedulerReady or not irqInInterruptContext():
+    return false
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt:
+    return false
+  let t = addr tasks[cur]
+  if not t.isUser or t.state != tsRunning:
+    return false
+  let pending = t.pendingSignals and not t.ignoredSignals
+  if pending == 0'u64:
+    return false
+  var sig = 0'u64
+  for s in 1'u64 .. SignalMax:
+    if (pending and signalBit(s)) != 0'u64:
+      sig = s
+      break
+  if sig == 0'u64:
+    return false
+  t.pendingSignals = 0'u64
+  signalTerminateCountValue = signalTerminateCountValue + 1'u64
+  taskTerminateCurrentInTrap(signalExitStatus(sig))
+  true
+
 proc taskExitStatus*(id: TaskId): uint64 =
   if id == 0'u32 or int(id) >= MaxTasksInt:
     return 0'u64
@@ -816,6 +912,7 @@ proc taskTrapReturnHook(frame: ptr ExceptionFrame,
     vector: int): ptr ExceptionFrame {.nimcall.} =
   if not schedulerReady:
     return frame
+  discard taskDeliverPendingSignalInTrap()
   if trapSchedulePending:
     trapSchedulePending = false
     return scheduleFromTrap(frame, false)

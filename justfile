@@ -334,6 +334,10 @@ test-fd:
 test-pipe:
     @tools/boot/test-pipe.sh
 
+# Build and boot line-discipline, termios, and terminal-signal tests.
+test-tty:
+    @tools/boot/test-tty.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

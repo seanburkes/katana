@@ -38,6 +38,7 @@ import ./exectest
 import ./forktest
 import ./fdtest
 import ./pipetest
+import ./linetest
 import ./keyboardtest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
@@ -195,6 +196,11 @@ proc kmain() {.exportc, cdecl.} =
   let pipeTest = pipeTestVariant()
   if pipeTest >= 0:
     runPipeTest(pipeTest)
+    katanaHalt()
+
+  let lineTest = lineTestVariant()
+  if lineTest >= 0:
+    runLineTest(lineTest)
     katanaHalt()
 
   let keyboardTest = keyboardTestVariant()

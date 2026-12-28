@@ -21,6 +21,8 @@ import ./uaccess
 import ./elf
 import ./fs
 import ./tty
+import ./line
+import ./signals
 import ./tasks
 import ./scheduler
 import ./serial
@@ -53,6 +55,10 @@ const
   SysDup2* = 20'u64
   SysPipe* = 21'u64
   SysFcntl* = 22'u64
+  SysTcgetattr* = 23'u64
+  SysTcsetattr* = 24'u64
+  SysSignal* = 25'u64
+  SysKill* = 26'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -73,6 +79,8 @@ const
   SysErrIo* = 0xFFFFFFFFFFFFFFFB'u64 # -5
   SysErrAgain* = 0xFFFFFFFFFFFFFFF5'u64 # -11
   SysErrPipe* = 0xFFFFFFFFFFFFFFE0'u64 # -32
+  SysErrSrch* = 0xFFFFFFFFFFFFFFFD'u64 # -3
+  SysErrNotTty* = 0xFFFFFFFFFFFFFFE7'u64 # -25
 
   FaultExitTag* = 0x8000000000000000'u64
   MaxUserWriteBytes* = 4096'u64
@@ -123,6 +131,21 @@ type
     dirEntries*: uint64
     fsErrors*: uint64
     consoleReads*: uint64
+    termiosCalls*: uint64
+    termiosFaults*: uint64
+    signalCalls*: uint64
+    killCalls*: uint64
+    signalFaults*: uint64
+    signalsDelivered*: uint64
+    signalsIgnored*: uint64
+    ttyLines*: uint64
+    ttyBytesIn*: uint64
+    ttyBytesOut*: uint64
+    ttyErases*: uint64
+    ttyLineKills*: uint64
+    ttyInterrupts*: uint64
+    ttyEofs*: uint64
+    ttyOverflows*: uint64
     chdirs*: uint64
     getcwds*: uint64
     fileWrites*: uint64
@@ -192,6 +215,13 @@ var
   dirEntryCountValue {.volatile.}: uint64 = 0
   fsErrorCountValue {.volatile.}: uint64 = 0
   consoleReadCountValue {.volatile.}: uint64 = 0
+  termiosCallCountValue {.volatile.}: uint64 = 0
+  termiosFaultCountValue {.volatile.}: uint64 = 0
+  signalCallCountValue {.volatile.}: uint64 = 0
+  killCallCountValue {.volatile.}: uint64 = 0
+  signalFaultCountValue {.volatile.}: uint64 = 0
+  signalsDeliveredCountValue {.volatile.}: uint64 = 0
+  signalsIgnoredCountValue {.volatile.}: uint64 = 0
   chdirCountValue {.volatile.}: uint64 = 0
   getcwdCountValue {.volatile.}: uint64 = 0
   fileWriteCountValue {.volatile.}: uint64 = 0
@@ -280,6 +310,22 @@ proc userAuditSnapshot*(): UserAudit =
   result.dirEntries = dirEntryCountValue
   result.fsErrors = fsErrorCountValue
   result.consoleReads = consoleReadCountValue
+  result.termiosCalls = termiosCallCountValue
+  result.termiosFaults = termiosFaultCountValue
+  result.signalCalls = signalCallCountValue
+  result.killCalls = killCallCountValue
+  result.signalFaults = signalFaultCountValue
+  result.signalsDelivered = signalsDeliveredCountValue
+  result.signalsIgnored = signalsIgnoredCountValue
+  let ttyAudit = ttyAuditSnapshot()
+  result.ttyLines = ttyAudit.lines
+  result.ttyBytesIn = ttyAudit.bytesIn
+  result.ttyBytesOut = ttyAudit.bytesOut
+  result.ttyErases = ttyAudit.erases
+  result.ttyLineKills = ttyAudit.lineKills
+  result.ttyInterrupts = ttyAudit.interrupts
+  result.ttyEofs = ttyAudit.eofs
+  result.ttyOverflows = ttyAudit.overflows
   result.chdirs = chdirCountValue
   result.getcwds = getcwdCountValue
   result.fileWrites = fileWriteCountValue
@@ -561,8 +607,15 @@ proc rewriteExecFrame(frame: ptr ExceptionFrame, entry, initialRsp: uint64) =
   tail[0] = initialRsp
   tail[1] = uint64(UserDataSelectorRpl3)
 
+proc broadcastTerminalSignal(sig: uint64) =
+  let res = fsSendSignalToTerminalTasks(sig)
+  signalsDeliveredCountValue = signalsDeliveredCountValue + res.queued
+  signalsIgnoredCountValue = signalsIgnoredCountValue + res.ignored
+
 proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
   syscallCountValue = syscallCountValue + 1'u64
+  if taskDeliverPendingSignalInTrap():
+    return
   let number = frame.rax
   case number
   of SysWrite:
@@ -764,8 +817,13 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       if want > MaxUserReadBytes:
         want = MaxUserReadBytes
       var got = 0'u64
-      discard ttyInputPeek(addr readBounce[0], want, got)
-      if got == 0'u64:
+      var event = 0'u64
+      var signalEvent = 0'u64
+      let available = ttyPeekInput(addr readBounce[0], want, got, event,
+        signalEvent)
+      if signalEvent != 0'u64:
+        broadcastTerminalSignal(signalEvent)
+      if not available:
         if fsFdNonblockingForTask(owner, int(fdVal)):
           fsErrorCountValue = fsErrorCountValue + 1'u64
           frame.rax = SysErrAgain
@@ -776,11 +834,16 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
         ttyInputWaitBlocked()
         taskBlockOnChannelInTrap(ttyInputWaitChannel())
         return
+      if got == 0'u64:
+        ttyConsumeInput(0'u64, event)
+        consoleReadCountValue = consoleReadCountValue + 1'u64
+        frame.rax = 0'u64
+        return
       if copyToUser(bufVa, addr readBounce[0], got) != uaOk:
         badUserCopyCountValue = badUserCopyCountValue + 1'u64
         frame.rax = SysErrFault
         return
-      ttyInputConsume(got)
+      ttyConsumeInput(got, 0'u64)
       consoleReadCountValue = consoleReadCountValue + 1'u64
       frame.rax = got
       return
@@ -1258,6 +1321,81 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       fcntlFaultCountValue = fcntlFaultCountValue + 1'u64
       fsErrorCountValue = fsErrorCountValue + 1'u64
       frame.rax = SysErrInval
+  of SysTcgetattr:
+    let owner = taskCurrentId()
+    let fdVal = frame.rdi
+    if fdVal >= uint64(MaxFdsPerTask):
+      termiosFaultCountValue = termiosFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    var kind: FsFdKind
+    var access: uint8
+    if not fsFdInfoForTask(owner, int(fdVal), kind, access):
+      termiosFaultCountValue = termiosFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    if kind != fdkTerminal:
+      termiosFaultCountValue = termiosFaultCountValue + 1'u64
+      frame.rax = SysErrNotTty
+      return
+    termiosCallCountValue = termiosCallCountValue + 1'u64
+    frame.rax = ttyGetFlags()
+  of SysTcsetattr:
+    let owner = taskCurrentId()
+    let fdVal = frame.rdi
+    let flags = frame.rsi
+    if fdVal >= uint64(MaxFdsPerTask):
+      termiosFaultCountValue = termiosFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    var kind: FsFdKind
+    var access: uint8
+    if not fsFdInfoForTask(owner, int(fdVal), kind, access):
+      termiosFaultCountValue = termiosFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    if kind != fdkTerminal:
+      termiosFaultCountValue = termiosFaultCountValue + 1'u64
+      frame.rax = SysErrNotTty
+      return
+    if not ttySetFlags(flags):
+      termiosFaultCountValue = termiosFaultCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    termiosCallCountValue = termiosCallCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysSignal:
+    let sig = frame.rdi
+    let action = frame.rsi
+    if not taskSetSignalAction(sig, action):
+      signalFaultCountValue = signalFaultCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    signalCallCountValue = signalCallCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysKill:
+    let pidVal = frame.rdi
+    let sig = frame.rsi
+    if not signalIsSupported(sig):
+      signalFaultCountValue = signalFaultCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    if pidVal == 0'u64 or pidVal >= uint64(MaxTasks):
+      signalFaultCountValue = signalFaultCountValue + 1'u64
+      frame.rax = SysErrSrch
+      return
+    case taskSendSignal(TaskId(pidVal), sig)
+    of tsoQueued:
+      killCallCountValue = killCallCountValue + 1'u64
+      signalsDeliveredCountValue = signalsDeliveredCountValue + 1'u64
+      frame.rax = 0'u64
+    of tsoIgnored:
+      killCallCountValue = killCallCountValue + 1'u64
+      signalsIgnoredCountValue = signalsIgnoredCountValue + 1'u64
+      frame.rax = 0'u64
+    of tsoInvalid:
+      signalFaultCountValue = signalFaultCountValue + 1'u64
+      frame.rax = SysErrSrch
   else:
     unknownSyscallCountValue = unknownSyscallCountValue + 1'u64
     frame.rax = SysErr

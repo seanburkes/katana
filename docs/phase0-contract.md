@@ -239,8 +239,8 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (17 entries including `/bin/fdprobe` and `/bin/pipeprobe`; the validated
-  archive cap is 256 KiB). `src/fs.nim` validates the whole image
+  (18 entries including `/bin/fdprobe`, `/bin/pipeprobe`, and `/bin/ttyprobe`; the
+  validated archive cap is 256 KiB). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
   descriptor table (`MaxFdsPerTask = 8`) whose slots reference shared
@@ -291,6 +291,37 @@ The flags are load-bearing:
   commands or run builtins in the child; `cat` without a path reads stdin.
   `/bin/pipeprobe` exercises `SYS_PIPE`/`SYS_FCNTL`, blocking, `EPIPE`,
   `O_CLOEXEC` across exec, and fork-shared pipe ends.
+- **Line discipline, termios, and terminal signals:** `src/line.nim` is a pure
+  fixed-capacity canonical line discipline (`LineEditSize = 256`,
+  `LineCookedSize = 256`) with flags `TTY_ICANON = 1`, `TTY_ECHO = 2`,
+  `TTY_ISIG = 4` (mask 7, default canonical+echo+isig). Canonical input buffers
+  until CR/LF, normalizes CR to NL, supports Backspace/DEL erase with `\b \b`
+  echo, Ctrl-U line kill, Ctrl-C discard + `^C\n` + SIGINT event, and Ctrl-D
+  EOF (empty line yields a zero-length read; a non-empty line flushes without
+  newline); audit counters track lines/bytesIn/bytesOut/erases/lineKills/
+  interrupts/eofs/overflows. `src/tty.nim` owns one global `LineDiscipline`:
+  canonical reads drain the raw `consoleinput` ring through `lineFeed`,
+  write echo through the terminal sink, and expose `linePeek`/`lineConsume`
+  with the existing two-phase fault-safe read contract; raw mode bypasses the
+  discipline and keeps immediate byte delivery. `SYS_TCGETATTR` (23) returns
+  the flags word and `SYS_TCSETATTR` (24) validates/sets it on terminal
+  descriptors only (`ENOTTY = -25` for files/pipes, `EBADF` for bad fds,
+  `EINVAL` for unknown bits). `src/signals.nim` and `src/tasks.nim` add a
+  minimal per-task pending/ignored mask for SIGINT (2), SIGQUIT (3), SIGKILL
+  (9), and SIGTERM (15): `SYS_SIGNAL` (25) selects default/ignore (SIGKILL
+  cannot be ignored), `SYS_KILL` (26) targets live ring-3 tasks, blocked
+  targets are woken, and pending default-terminate signals are delivered on
+  syscall entry and trap return, terminating with status `128 + signal`.
+  Terminal Ctrl-C signals broadcast to live ring-3 tasks holding terminal
+  descriptors (`fsSendSignalToTerminalTasks`) as the placeholder target rule
+  until sessions/foreground groups exist. Audit fields track termios calls/
+  faults, signal/kill calls and faults, delivered/ignored signals, and line
+  discipline counters. `/bin/init` ignores SIGINT at startup and reads
+  canonical lines without userspace echo; forked/spawned children start with
+  default actions, so Ctrl-C terminates them (for example `run: exit status
+  130`) while the shell recovers its prompt. `/bin/ttyprobe` exercises
+  termios flags/errors, raw byte delivery including Ctrl-C as data, canonical
+  reads, ignored SIGINT, and default SIGKILL status 137.
 - **Console input, keyboard, I/O APIC, and init:** `src/acpi.nim` captures the
   first MADT I/O APIC address/GSI base and retains up to 16 Interrupt Source
   Override records (bus/source IRQ/GSI/flags, validating polarity/trigger and
@@ -330,8 +361,9 @@ The flags are load-bearing:
   `> <path>` stdout redirection, `< <path>` stdin redirection, and `|`
   pipelines using `dup`/`dup2`/`pipe`/`fork`/`exec`/`wait`: builtins
   save/restore fd 0/1, and redirected `run` uses fork + dup2 + exec + wait
-  while unredirected `run` keeps the `SYS_SPAWN` path. `/bin/fdprobe` and
-  `/bin/pipeprobe` exercise descriptors and pipes directly.
+  while unredirected `run` keeps the `SYS_SPAWN` path. `/bin/fdprobe`,
+  `/bin/pipeprobe`, and `/bin/ttyprobe` exercise descriptors, pipes, and
+  terminal control directly.
 - **QEMU monitor test seam:** `tools/boot/run-qemu.sh` keeps `-monitor none` by
   default and accepts `KATANA_QEMU_MONITOR` to attach a monitor URL (for example
   a Unix socket). `tools/boot/qemu_monitor.py` sends bounded HMP `sendkey` and
@@ -434,6 +466,22 @@ The flags are load-bearing:
   files:** rejected. Shell pipelines use kernel pipes with fork + dup2 + exec
   so producer and consumer run concurrently and backpressure comes from the
   same blocking wait-channel mechanism as terminal reads and `SYS_WAIT`.
+- **Custom signal handlers, sessions, and foreground process groups in the
+  line-discipline milestone:** deferred. Signals support only default terminate
+  and ignore, and terminal Ctrl-C broadcasts to tasks holding terminal
+  descriptors rather than a foreground process group; delivering user handler
+  frames, session/controlling-terminal rules, and job control need their own
+  milestone and acceptance criteria.
+- **Processing canonical editing directly in the IRQ top half:** rejected for
+  this milestone. The IRQ handlers stay print-free and only fill the raw ring;
+  canonical pumping/echo runs when the blocked reader retries its syscall so
+  echo uses the same terminal sink path as user writes without IRQ-context
+  console side effects.
+- **Putting the line discipline in the shell fixture:** rejected because raw
+  descriptors and multiple readers must share one terminal device state;
+  keeping canonical buffering and echo in `src/line.nim`/`src/tty.nim` makes
+  raw/canonical switching and Ctrl-C signal generation kernel device behavior,
+  and lets `/bin/ttyprobe` verify it without going through the shell.
 - **Using a polling keyboard loop or USB HID first:** rejected for this
   milestone because Q35 exposes a legacy i8042 PS/2 controller with IRQ1/GSI1
   that exercises the existing IRQ ownership and I/O APIC layers directly; USB
@@ -526,6 +574,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |
 | `just test-pipe` | Build and boot the pipe/fcntl/O_CLOEXEC model + `/bin/pipeprobe` fixture, then drive the normal shell over COM1 to verify stdin redirection, single- and multi-stage pipelines (builtin and external stages), pipeline-stage output redirection, file contents, error recovery, and clean probe/audit summaries; asserts `KATANA: PIPE OK` on the model variant and exact live transcript. |
+| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
 | `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear, raw serial mirror of `clear`/`termprobe` escape streams, and exact palette/attribute cells for `/bin/termprobe`; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |

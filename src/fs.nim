@@ -1681,6 +1681,37 @@ proc fsForkForTask*(child, parent: TaskId): bool =
       flags: pslot.flags)
   true
 
+type
+  FsTerminalSignalResult* = object
+    queued*: uint64
+    ignored*: uint64
+
+proc fsSendSignalToTerminalTasks*(sig: uint64): FsTerminalSignalResult =
+  ## Broadcast a terminal-generated signal to every live ring-3 task that
+  ## currently holds a terminal descriptor. This is the placeholder target
+  ## rule until controlling terminals and foreground process groups exist.
+  result = FsTerminalSignalResult()
+  for owner in 1 ..< int(MaxTasks):
+    let id = TaskId(owner)
+    let state = taskState(id)
+    if state == tsFree or state == tsDone:
+      continue
+    var hasTerminal = false
+    for fd in 0 ..< MaxFdsPerTask:
+      let d = descForSlot(id, fd)
+      if not d.isNil and d.kind == dkTerminal:
+        hasTerminal = true
+        break
+    if not hasTerminal:
+      continue
+    case taskSendSignal(id, sig)
+    of tsoQueued:
+      result.queued = result.queued + 1'u64
+    of tsoIgnored:
+      result.ignored = result.ignored + 1'u64
+    of tsoInvalid:
+      discard
+
 proc fsOpenHandleCount*(): int =
   var count = 0
   for owner in 0 ..< int(MaxTasks):
