@@ -199,10 +199,13 @@ out_path = sys.argv[1]
 timeout_s = float(sys.argv[2])
 sock_path = os.path.abspath("build/term-monitor.sock")
 shots = {
+    "initial": os.path.abspath("build/terminal-initial.ppm"),
     "base": os.path.abspath("build/terminal-echo-base.ppm"),
     "typed": os.path.abspath("build/terminal-echo-typed.ppm"),
     "erased": os.path.abspath("build/terminal-echo-erased.ppm"),
     "output": os.path.abspath("build/terminal-echo-output.ppm"),
+    "clear": os.path.abspath("build/terminal-clear.ppm"),
+    "termprobe": os.path.abspath("build/terminal-termprobe.ppm"),
 }
 for p in [sock_path, *shots.values()]:
     try:
@@ -278,7 +281,68 @@ def ppm_data(path):
     for i in range(0, len(pixels), 3):
         if pixels[i] or pixels[i + 1] or pixels[i + 2]:
             nonblack += 1
-    return data, width, height, nonblack
+    return data, width, height, nonblack, pixels
+
+PALETTE = {
+    "black": (0, 0, 0),
+    "red": (170, 0, 0),
+    "green": (0, 170, 0),
+    "yellow": (170, 85, 0),
+    "blue": (0, 0, 170),
+    "magenta": (170, 0, 170),
+    "cyan": (0, 170, 170),
+    "white": (255, 255, 255),
+    "bright_red": (255, 85, 85),
+}
+
+def cell_color_counts(pixels, width, row, col):
+    counts = {}
+    for y in range(row * 16, row * 16 + 16):
+        for x in range(col * 8, col * 8 + 8):
+            off = (y * width + x) * 3
+            rgb = (pixels[off], pixels[off + 1], pixels[off + 2])
+            counts[rgb] = counts.get(rgb, 0) + 1
+    return counts
+
+def check_cell(pixels, width, height, row, col, allowed, required=(),
+               majority=None, label=""):
+    if (col + 1) * 8 > width or (row + 1) * 16 > height:
+        raise RuntimeError(f"{label}: cell outside screenshot")
+    counts = cell_color_counts(pixels, width, row, col)
+    allowed_set = set(allowed)
+    if set(counts) - allowed_set:
+        raise RuntimeError(f"{label}: unexpected cell colors {counts}")
+    for rgb in required:
+        if counts.get(rgb, 0) == 0:
+            raise RuntimeError(f"{label}: missing color {rgb} in {counts}")
+    if majority is not None:
+        total = sum(counts.values())
+        if counts.get(majority, 0) <= total // 2:
+            raise RuntimeError(f"{label}: color {majority} is not majority: {counts}")
+
+EXPECTED_TERM_STREAM = b"".join([
+    b"\x1b",
+    b"[2J\x1b[H",
+    b"\x1b[0;31m",
+    b"R",
+    b"\x1b[1;3H",
+    b"\x1b[0;1",
+    b";31m",
+    b"B",
+    b"\x1b[1;5H\x1b[0;44m ",
+    b"\x1b[2;2H\x1b[0;32mG",
+    b"\x1b[2;5H\x1b[0;7;33mY",
+    b"\x1b[3;1H\x1b[0;33m",
+    b"JUNK",
+    b"\x1b[3;3H\x1b[0m\x1b[0K",
+    b"\x1b[4;1H\x1b[0;35m\x1b7\x1b[1;1H\x1b[0m\x1b8S",
+    b"\x1b[5;1H\x1b[0m",
+    b"\x1b[" + b"9" * 40 + b"x",
+    b"\x1b[5z\x1b]0;title\x07",
+    b"\x1b[0;36mM",
+    b"\x1b[?25l\x1b[?25h",
+    b"\x1b[6;1H\x1b[0mTERM: ansi ok\n",
+])
 
 def finish(code, message=""):
     if message:
@@ -301,20 +365,23 @@ try:
     pos = wait_marker(b"katana:/> ", timeout_s)
     if pos < 0:
         finish(1, "terminal: initial prompt timeout")
-    time.sleep(0.2)
-
-    # COM1 remains usable alongside the keyboard.
-    try:
-        proc.stdin.write(b"pwd\n")
-        proc.stdin.flush()
-    except BrokenPipeError:
-        finish(1, "terminal: COM1 stdin closed")
-    pos = wait_marker(b"pwd\n/\nkatana:/> ", 10.0, pos)
-    if pos < 0:
-        finish(1, "terminal: COM1 pwd transcript mismatch")
 
     mon = QemuMonitor(sock_path, connect_timeout=5.0)
     try:
+        time.sleep(0.2)
+        mon.screendump(shots["initial"])
+        time.sleep(0.1)
+
+        # COM1 remains usable alongside the keyboard.
+        try:
+            proc.stdin.write(b"pwd\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            finish(1, "terminal: COM1 stdin closed")
+        pos = wait_marker(b"pwd\n/\nkatana:/> ", 10.0, pos)
+        if pos < 0:
+            finish(1, "terminal: COM1 pwd transcript mismatch")
+
         def keys(seq, settle=0.2):
             for key in seq:
                 mon.sendkey(key, 5)
@@ -343,9 +410,9 @@ try:
         # Backspace must restore the exact framebuffer/cursor image.
         mon.screendump(shots["erased"])
         time.sleep(0.1)
-        base_bytes, w, h, base_nz = ppm_data(shots["base"])
-        typed_bytes, tw, th, typed_nz = ppm_data(shots["typed"])
-        erased_bytes, ew, eh, erased_nz = ppm_data(shots["erased"])
+        base_bytes, w, h, base_nz, _ = ppm_data(shots["base"])
+        typed_bytes, tw, th, typed_nz, _ = ppm_data(shots["typed"])
+        erased_bytes, ew, eh, erased_nz, _ = ppm_data(shots["erased"])
         if (w, h) != (tw, th) or (w, h) != (ew, eh) or w < 640 or h < 480:
             finish(1, "terminal: unexpected screendump geometry")
         if base_bytes == typed_bytes:
@@ -364,7 +431,7 @@ try:
         time.sleep(0.2)
         mon.screendump(shots["output"])
         time.sleep(0.1)
-        _, ow, oh, output_nz = ppm_data(shots["output"])
+        _, ow, oh, output_nz, _ = ppm_data(shots["output"])
         if (ow, oh) != (w, h) or output_nz <= base_nz:
             finish(1, "terminal: command output not visible on framebuffer")
 
@@ -375,7 +442,85 @@ try:
         pos = wait_marker(b"echo A!\nA!\nkatana:/> ", 10.0, serial_pos)
         if pos < 0:
             finish(1, "terminal: shifted key transcript mismatch")
+        time.sleep(0.1)
+
+        # The shell clear builtin emits ESC[2J ESC[H; serial mirrors raw bytes
+        # and the framebuffer returns to the exact initial prompt image.
+        serial_pos = len(buf)
+        keys(["c", "l", "e", "a", "r", "ret"], settle=0.1)
+        pos = wait_marker(b"clear\n\x1b[2J\x1b[Hkatana:/> ", 10.0,
+                          serial_pos)
+        if pos < 0:
+            finish(1, "terminal: clear transcript/escape mismatch")
+        if bytes(buf).count(b"\x1b[2J\x1b[H") != 1:
+            finish(1, "terminal: clear escape count != 1 before termprobe")
         time.sleep(0.2)
+        mon.screendump(shots["clear"])
+        time.sleep(0.1)
+        initial_bytes, iw, ih, initial_nz, _ = ppm_data(shots["initial"])
+        clear_bytes, cw, ch, clear_nz, _ = ppm_data(shots["clear"])
+        if (iw, ih) != (cw, ch):
+            finish(1, "terminal: clear screendump geometry changed")
+        if clear_bytes != initial_bytes:
+            finish(1, "terminal: clear did not restore initial screen")
+
+        # Run the ANSI fixture through the shell; the mirror must receive the
+        # exact split-write escape stream and the framebuffer must show the
+        # expected palette/attribute cells without leaked sequence glyphs.
+        serial_pos = len(buf)
+        try:
+            proc.stdin.write(b"run /bin/termprobe\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            finish(1, "terminal: COM1 termprobe stdin closed")
+        pos = wait_marker(b"TERM: ansi ok\nrun: exit status 0\nkatana:/> ",
+                          10.0, serial_pos)
+        if pos < 0:
+            finish(1, "terminal: termprobe transcript mismatch")
+        time.sleep(0.2)
+        mon.screendump(shots["termprobe"])
+        time.sleep(0.1)
+
+        if bytes(buf).count(EXPECTED_TERM_STREAM) != 1:
+            finish(1, "terminal: raw termprobe ANSI stream mismatch")
+        if bytes(buf).count(b"TERM: ansi ok\n") != 1:
+            finish(1, "terminal: termprobe marker count != 1")
+
+        _, pw, ph, _, pixels = ppm_data(shots["termprobe"])
+        if (pw, ph) != (iw, ih) or pw < 640 or ph < 480:
+            finish(1, "terminal: termprobe screendump geometry mismatch")
+        black = PALETTE["black"]
+        red = PALETTE["red"]
+        green = PALETTE["green"]
+        yellow = PALETTE["yellow"]
+        blue = PALETTE["blue"]
+        magenta = PALETTE["magenta"]
+        cyan = PALETTE["cyan"]
+        white = PALETTE["white"]
+        bright_red = PALETTE["bright_red"]
+        check_cell(pixels, pw, ph, 0, 0, [black, red], [red, black],
+                   label="termprobe red R")
+        check_cell(pixels, pw, ph, 0, 2, [black, bright_red],
+                   [bright_red, black], label="termprobe bold bright-red B")
+        check_cell(pixels, pw, ph, 0, 4, [blue], [blue],
+                   majority=blue, label="termprobe blue background")
+        check_cell(pixels, pw, ph, 1, 1, [black, green], [green, black],
+                   label="termprobe green G")
+        check_cell(pixels, pw, ph, 1, 4, [black, yellow],
+                   [yellow, black], majority=yellow,
+                   label="termprobe reverse yellow Y")
+        check_cell(pixels, pw, ph, 2, 0, [black, yellow], [yellow, black],
+                   label="termprobe J before EL0")
+        check_cell(pixels, pw, ph, 2, 2, [black], [black],
+                   label="termprobe EL0 erased cell")
+        check_cell(pixels, pw, ph, 3, 0, [black, magenta],
+                   [magenta, black], label="termprobe restored magenta S")
+        check_cell(pixels, pw, ph, 4, 0, [black, cyan], [cyan, black],
+                   label="termprobe malformed-recovery cyan M")
+        check_cell(pixels, pw, ph, 4, 1, [black], [black],
+                   label="termprobe leaked glyph after malformed sequence")
+        check_cell(pixels, pw, ph, 5, 0, [black, white], [white, black],
+                   label="termprobe marker T")
     finally:
         mon.close()
 except SystemExit:

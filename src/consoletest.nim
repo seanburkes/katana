@@ -8,6 +8,7 @@ import ./paging
 import ./framebuffer
 import ./console
 import ./font8x16
+import ./ansi
 
 const
   KatanaConsoleTest {.intdefine.} = -1
@@ -161,6 +162,135 @@ proc checkModel() =
 
   discard serial.writeString("CONSOLE: model ok\n")
 
+proc feedAnsi(p: var AnsiParser, ch: char): AnsiAction =
+  ansiFeed(p, uint8(ord(ch)))
+
+proc checkAnsiModel() =
+  var p: AnsiParser
+  ansiReset(p)
+  require(p.state == astGround, "ANSI reset not ground")
+
+  # Ground printable/C0 behavior.
+  var a = feedAnsi(p, 'A')
+  require(a.kind == aaPrint and a.ch == 'A', "ANSI plain print failed")
+  a = feedAnsi(p, '\n')
+  require(a.kind == aaControl and a.ch == '\n', "ANSI newline action failed")
+  a = feedAnsi(p, char(7))
+  require(a.kind == aaNone, "ANSI BEL was not ignored")
+  a = feedAnsi(p, char(1))
+  require(a.kind == aaNone, "ANSI unknown C0 accepted")
+
+  # Cursor movement and split-write CSI.
+  a = feedAnsi(p, char(27))
+  require(a.kind == aaNone and p.state == astEscape, "ANSI ESC state failed")
+  a = feedAnsi(p, '[')
+  require(a.kind == aaNone and p.state == astCsi, "ANSI CSI enter failed")
+  a = feedAnsi(p, '2')
+  require(a.kind == aaNone, "ANSI partial CSI emitted action")
+  a = feedAnsi(p, ';')
+  a = feedAnsi(p, '3')
+  a = feedAnsi(p, 'H')
+  require(a.kind == aaCursorPosition and a.paramCount == 2 and
+      a.params[0] == 2'u32 and a.params[1] == 3'u32,
+    "ANSI CUP action/params failed")
+
+  template expectCsi(seq: static string, want: AnsiActionKind) =
+    var q: AnsiParser
+    ansiReset(q)
+    var action = AnsiAction(kind: aaNone)
+    for ch in seq:
+      action = feedAnsi(q, ch)
+    require(action.kind == want, "ANSI CSI kind mismatch")
+
+  expectCsi("\x1b[A", aaCursorUp)
+  expectCsi("\x1b[0B", aaCursorDown)
+  expectCsi("\x1b[3C", aaCursorForward)
+  expectCsi("\x1b[2D", aaCursorBack)
+  expectCsi("\x1b[2E", aaCursorNextLine)
+  expectCsi("\x1b[3F", aaCursorPrevLine)
+  expectCsi("\x1b[4G", aaCursorColumn)
+  expectCsi("\x1b[6d", aaCursorRow)
+  expectCsi("\x1b[H", aaCursorPosition)
+  expectCsi("\x1b[f", aaCursorPosition)
+  expectCsi("\x1b[2J", aaEraseDisplay)
+  expectCsi("\x1b[1K", aaEraseLine)
+  expectCsi("\x1b[0m", aaSgr)
+  expectCsi("\x1b[s", aaSaveCursor)
+  expectCsi("\x1b[u", aaRestoreCursor)
+  expectCsi("\x1b[?25l", aaHideCursor)
+  expectCsi("\x1b[?25h", aaShowCursor)
+  expectCsi("\x1b7", aaSaveCursor)
+  expectCsi("\x1b8", aaRestoreCursor)
+  expectCsi("\x1b[?3h", aaNone)
+  expectCsi("\x1b[?25;1h", aaNone)
+  expectCsi("\x1b[5z", aaNone)
+  expectCsi("\x1b[1 q", aaNone)
+
+  # Defaults/zero counts and SGR multiple params.
+  var q: AnsiParser
+  ansiReset(q)
+  var act = AnsiAction(kind: aaNone)
+  for ch in "\x1b[0A": act = feedAnsi(q, ch)
+  require(act.kind == aaCursorUp and ansiCountParam(act, 0) == 1'u32,
+    "ANSI zero count default failed")
+  for ch in "\x1b[7;31;44m": act = feedAnsi(q, ch)
+  require(act.kind == aaSgr and act.paramCount == 3 and
+      act.params[0] == 7'u32 and act.params[1] == 31'u32 and
+      act.params[2] == 44'u32, "ANSI multi-param SGR failed")
+  for ch in "\x1b[99999999999999999999C": act = feedAnsi(q, ch)
+  require(act.kind == aaCursorForward and
+      act.params[0] == MaxAnsiParamValue, "ANSI param saturation failed")
+
+  # ESC reset and ESC/CSI sequence restart/cancel behavior.
+  expectCsi("\x1bc", aaReset)
+  ansiReset(q)
+  require(feedAnsi(q, char(27)).kind == aaNone, "ANSI ESC start")
+  require(feedAnsi(q, char(27)).kind == aaNone, "ANSI ESC ESC")
+  require(feedAnsi(q, '[').kind == aaNone, "ANSI restarted CSI")
+  require(feedAnsi(q, '2').kind == aaNone, "ANSI restarted digit")
+  require(feedAnsi(q, char(24)).kind == aaNone, "ANSI CAN abort")
+  a = feedAnsi(q, 'X')
+  require(a.kind == aaPrint and a.ch == 'X', "ANSI CAN did not recover")
+  for ch in "\x1b[31": discard feedAnsi(q, ch)
+  for ch in "\x1b[2J": discard feedAnsi(q, ch)
+  a = feedAnsi(q, 'Z')
+  require(a.kind == aaPrint and a.ch == 'Z', "ANSI ESC restart failed")
+
+  # OSC/DCS ignored payload with BEL/ST terminators.
+  ansiReset(q)
+  for ch in "\x1b]0;title": require(feedAnsi(q, ch).kind == aaNone,
+    "ANSI OSC payload emitted action")
+  require(feedAnsi(q, char(7)).kind == aaNone, "ANSI OSC BEL")
+  a = feedAnsi(q, 'T')
+  require(a.kind == aaPrint and a.ch == 'T', "ANSI OSC did not recover")
+  for ch in "\x1bP1;2qpayload": require(feedAnsi(q, ch).kind == aaNone,
+    "ANSI DCS payload emitted action")
+  discard feedAnsi(q, char(27))
+  require(feedAnsi(q, '\\').kind == aaNone, "ANSI DCS ST")
+  a = feedAnsi(q, 'U')
+  require(a.kind == aaPrint and a.ch == 'U', "ANSI DCS did not recover")
+
+  # Oversized and parameter-overflow sequences are discarded without leak.
+  ansiReset(q)
+  discard feedAnsi(q, char(27))
+  discard feedAnsi(q, '[')
+  for i in 0 ..< 40:
+    require(feedAnsi(q, '9').kind == aaNone, "ANSI oversize emitted action")
+  require(q.state == astCsiDiscard, "ANSI oversize did not enter discard")
+  require(feedAnsi(q, 'm').kind == aaNone, "ANSI oversize final emitted")
+  a = feedAnsi(q, 'Y')
+  require(a.kind == aaPrint and a.ch == 'Y', "ANSI oversize did not recover")
+  ansiReset(q)
+  discard feedAnsi(q, char(27))
+  discard feedAnsi(q, '[')
+  for i in 0 ..< 9:
+    discard feedAnsi(q, '1')
+    discard feedAnsi(q, ';')
+  require(feedAnsi(q, 'm').kind == aaNone, "ANSI too many params leaked")
+  a = feedAnsi(q, 'W')
+  require(a.kind == aaPrint and a.ch == 'W',
+    "ANSI param overflow did not recover")
+
 proc checkGlyphCell(col, row: uint64, ch: char) =
   let fg = encodePixel(ConsoleForeground)
   let bg = encodePixel(ConsoleBackground)
@@ -200,6 +330,128 @@ proc checkCursorCell(col, row: uint64, ch: char) =
         consoleTestFail("cursor pixel mismatch")
       inc gx
     inc gy
+
+proc checkCellPixels(col, row: uint64, ch: char, fgRgb, bgRgb: uint32,
+    invert: bool) =
+  let fg = encodePixel(fgRgb)
+  let bg = encodePixel(bgRgb)
+  var gy = 0
+  while gy < FontHeight:
+    let bits = glyphRow(ch, gy)
+    var gx = 0
+    while gx < FontWidth:
+      var raw = 0'u32
+      let px = col * uint64(FontWidth) + uint64(gx)
+      let py = row * uint64(FontHeight) + uint64(gy)
+      require(readPixel(px, py, raw), "cell color pixel read failed")
+      let isOn = (bits and (1'u8 shl (7 - gx))) != 0'u8
+      let expected =
+        if invert:
+          if isOn: bg else: fg
+        else:
+          if isOn: fg else: bg
+      if raw != expected:
+        consoleTestFail("cell color pixel mismatch")
+      inc gx
+    inc gy
+
+proc checkAnsiFramebuffer() =
+  require(consoleClearScreen(), "ANSI clear setup failed")
+  require(consoleWriteString("\x1b[0;31mR"),
+    "ANSI red glyph write failed")
+  checkCellPixels(0'u64, 0'u64, 'R', ConsolePalette[1], ConsolePalette[0],
+    false)
+  checkCellPixels(1'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    true)
+
+  require(consoleWriteString("\x1b[?25l"), "ANSI hide cursor failed")
+  checkCellPixels(1'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    false)
+  require(consoleWriteString("\x1b[?25h"), "ANSI show cursor failed")
+  checkCellPixels(1'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    true)
+
+  require(consoleWriteString("\x1b[2;5H"), "ANSI CUP failed")
+  checkCellPixels(1'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    false)
+  checkCellPixels(4'u64, 1'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    true)
+
+  require(consoleWriteString("\x1b[0;1;31mB"), "ANSI bold red failed")
+  checkCellPixels(4'u64, 1'u64, 'B', ConsolePalette[9], ConsolePalette[0],
+    false)
+  require(consoleWriteString("\x1b[0;7;32mG"), "ANSI reverse green failed")
+  checkCellPixels(5'u64, 1'u64, 'G', ConsolePalette[0], ConsolePalette[2],
+    false)
+
+  require(consoleWriteString("\x1b[0m\x1b[1;5H\x1b[44m "),
+    "ANSI colored background write failed")
+  checkCellPixels(4'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[4],
+    false)
+  require(consoleWriteString("\x1b[0m\x1b[2;1H"), "ANSI CUP home row failed")
+
+  require(consoleWriteString("\x1b[44mABC"), "ANSI EL setup write failed")
+  checkCellPixels(2'u64, 1'u64, 'C', ConsolePalette[15], ConsolePalette[4],
+    false)
+  require(consoleWriteString("\x1b[2;2H\x1b[0K"), "ANSI EL0 failed")
+  checkCellPixels(2'u64, 1'u64, ' ', ConsolePalette[15], ConsolePalette[4],
+    false)
+  checkCellPixels(0'u64, 1'u64, 'A', ConsolePalette[15], ConsolePalette[4],
+    false)
+
+  require(consoleWriteString("\x1b[45m\x1b[2J"), "ANSI ED2 magenta failed")
+  checkCellPixels(10'u64, 5'u64, ' ', ConsolePalette[15], ConsolePalette[5],
+    false)
+  require(consoleWriteString("\x1b[0m\x1b[2J"), "ANSI ED2 reset failed")
+  checkCellPixels(10'u64, 5'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    false)
+
+  require(consoleWriteString("\x1b[HABCDEF\x1b[1;4H\x1b[1K"),
+    "ANSI EL1 setup failed")
+  checkCellPixels(0'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    false)
+  checkCellPixels(4'u64, 0'u64, 'E', ConsolePalette[15], ConsolePalette[0],
+    false)
+
+  require(consoleWriteString("\x1b[0m\x1bc"), "ANSI ESC c reset failed")
+  require(consoleWriteString("\x1b[3;5H\x1b[31m\x1b7\x1b[H\x1b[0m\x1b8Q"),
+    "ANSI save/restore write failed")
+  checkCellPixels(4'u64, 2'u64, 'Q', ConsolePalette[1], ConsolePalette[0],
+    false)
+  require(consoleWriteString(
+      "\x1b[0m\x1b[4;1H\x1b[32m\x1b[s\x1b[H\x1b[0m\x1b[uZ"),
+    "ANSI CSI save/restore write failed")
+  checkCellPixels(0'u64, 3'u64, 'Z', ConsolePalette[2], ConsolePalette[0],
+    false)
+
+  let geom = consoleLayout()
+  require(consoleWriteString("\x1b[999;999H"), "ANSI CUP clamp failed")
+  let clamped = consoleLayout()
+  require(clamped.col == geom.cols - 1'u64 and
+      clamped.row == geom.rows - 1'u64, "ANSI CUP clamp result wrong")
+  require(consoleWriteString("\x1b[H"), "ANSI CUP home failed")
+  let home = consoleLayout()
+  require(home.col == 0'u64 and home.row == 0'u64, "ANSI CUP home wrong")
+
+  require(consoleClearScreen(), "ANSI malformed setup clear failed")
+  require(consoleWriteString(
+      "\x1b[1;2H\x1b]0;title\x07\x1b[999999999999999999999999999999x" &
+      "\x1b[5zM"), "ANSI malformed/OSC stream write failed")
+  checkCellPixels(1'u64, 0'u64, 'M', ConsolePalette[15], ConsolePalette[0],
+    false)
+  let afterMalformed = consoleLayout()
+  require(afterMalformed.col == 2'u64 and afterMalformed.row == 0'u64,
+    "ANSI malformed/OSC leaked printable characters")
+  checkCellPixels(2'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    true)
+
+  require(consoleWriteString("\x1b[?25l\x1b[31m\x1b[5;5HA\x1bc"),
+    "ANSI RIS sequence failed")
+  require(consoleWriteChar('A'), "ANSI post-RIS write failed")
+  checkCellPixels(0'u64, 0'u64, 'A', ConsolePalette[15], ConsolePalette[0],
+    false)
+  checkCellPixels(1'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[0],
+    true)
 
 proc checkFramebufferConsole() =
   require(framebufferInit() == fbOk, "framebuffer init failed")
@@ -279,6 +531,8 @@ proc checkFramebufferConsole() =
   checkGlyphCell(1'u64, 0'u64, ' ')
   checkGlyphCell(2'u64, 0'u64, ' ')
 
+  checkAnsiFramebuffer()
+
   discard serial.writeString("CONSOLE: fb ok\n")
 
 proc checkSerialFallback() =
@@ -298,6 +552,7 @@ proc runConsoleTest*(which: int) =
   case which
   of 0:
     checkModel()
+    checkAnsiModel()
   of 1:
     checkFramebufferConsole()
   of 2:

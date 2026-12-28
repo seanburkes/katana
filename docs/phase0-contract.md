@@ -110,14 +110,33 @@ The flags are load-bearing:
   64 GiB arena at `0x0000004000000000`; no fixed per-device VA constants remain.
 - **Console:** ASCII 8x16 bitmap font over the framebuffer with newline/carriage-
   return/tab/backspace (including DEL) handling, bounded clipping, row scrolling,
-  a bounded cell shadow (320x128 cells), inverse-video cursor rendering/erase,
-  clear-line/clear-screen operations, and serial fallback when the framebuffer
-  is unavailable. Console initialization is explicit and task-context only;
-  normal boot initializes it before `/bin/init` spawns. `SYS_WRITE` routes user
-  output through `consoleWriteTerminalChar`: framebuffer glyphs plus a
-  byte-exact COM1 mirror when framebuffer mode is active, or serial-only once
-  when uninitialized/serial fallback. Kernel boot/panic diagnostics stay direct
-  on COM1.
+  a bounded cell shadow (320x128 cells) storing character + fg/bg palette index +
+  bold/reverse attributes, inverse-video cursor rendering/erase, clear-line/
+  clear-screen operations, and serial fallback when the framebuffer is
+  unavailable. The fixed 16-color palette is `src/console.nim:ConsolePalette`
+  (standard CGA-style 0..7 plus bright 8..15; default fg=15 white, bg=0 black).
+  Console initialization is explicit and task-context only; normal boot
+  initializes it before `/bin/init` spawns. `SYS_WRITE` routes user output
+  through `consoleWriteTerminalChar`: framebuffer glyphs plus a byte-exact COM1
+  mirror when framebuffer mode is active, or serial-only once when
+  uninitialized/serial fallback. Kernel boot/panic diagnostics stay direct on
+  COM1.
+- **Bounded ANSI/VT control sequences:** `src/ansi.nim` is a pure allocation-free
+  byte-fed state machine (ground, ESC, CSI, CSI-discard, OSC/DCS ignore with
+  BEL/ST terminators). CSI sequences support digits, `;` parameters (max 8,
+  values saturated at 9999), private `?`, and a 32-byte timeout that discards to
+  the final without leaking payload. Supported actions: cursor movement/address
+  (`A/B/C/D/E/F/G/d/H/f`), erase display/line (`J/K` modes 0/1/2), SGR
+  (`0/1/7/22/27`, 30-37/90-97 fg, 39/49 defaults, 40-47/100-107 bg; unknown
+  params ignored), save/restore cursor (`ESC 7/8` and CSI `s/u`), show/hide
+  cursor (`CSI ?25h/l`), and `ESC c` reset; ESC `7/8/c` and CAN/SUB/ESC recovery
+  are handled. Erase/scroll blanks use the current background color with
+  default blank attributes; `ED2` preserves cursor position (the shell `clear`
+  builtin emits `ESC[2J ESC[H`). DECSC/DECRC saves position + SGR + cursor
+  visibility. Unsupported/malformed sequences are ignored without rendering;
+  the raw byte stream still mirrors to COM1 unchanged for a serial terminal.
+  The initramfs shell adds `clear`; `tools/fixtures/termprobe.c` emits a split
+  write deterministic ANSI stream for integration tests.
 - **User mode and address spaces:** Address spaces are PML4 roots that share the
   kernel's higher half and low-half VA arena and own PML4 index 1
   (`0x0000008000000000..0x000000FFFFFFFFFF`). User mappings carry the U/S bit on
@@ -325,9 +344,13 @@ The flags are load-bearing:
   shared-frame release now.
 - **Parsing ANSI/VT escape sequences in the terminal-foundation milestone:**
   deferred. The foundation first establishes the PS/2/IRQ/ring/console seam and
-  a pixel-correct cursor/backspace/scroll model; an explicit CSI state machine,
-  colors, and cursor addressing belong to the follow-up terminal-control
-  milestone so parser state does not complicate the hardware integration.
+  a pixel-correct cursor/backspace/scroll model; the following terminal-control
+  milestone adds the bounded CSI state machine, palette/attributes, and cursor
+  addressing so parser state does not complicate the hardware integration.
+- **Full VT/ANSI emulation (alt screen, scroll regions, responses, 256/true
+  color):** deferred beyond the initial terminal. The bounded parser deliberately
+  supports only the shell-friendly subset and ignores unknown sequences without
+  replying on the input side; full-screen extras belong to a later slice.
 - **Using a polling keyboard loop or USB HID first:** rejected for this
   milestone because Q35 exposes a legacy i8042 PS/2 controller with IRQ1/GSI1
   that exercises the existing IRQ ownership and I/O APIC layers directly; USB
@@ -409,7 +432,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-irq` | Build and boot the IRQ ownership/deferred-work self-test and the MSI-X virtio-blk completion self-test, asserting `KATANA: IRQ OK` once per variant, and verifying the interrupt-mode test disk and MSI-X entry diagnostics on the host. |
 | `just test-notify` | Build and boot the notification policy/counter model self-test and the live poll/interrupt/hybrid virtio-blk mode tests, asserting `KATANA: NOTIFY OK` once per variant and verifying the mode diagnostics and disposable test disk on the host. |
 | `just test-queue` | Build and boot the multi-entry virtqueue model self-test and live multi-inflight/multi-sector/flush/timeout-recovery virtio-blk tests, asserting `KATANA: QUEUE OK` once per variant and verifying the diagnostics and disposable test disk on the host. |
-| `just test-console` | Build and boot the VA-allocator/PAT/console model, live write-combining framebuffer console (including cursor, Backspace, clear-line, and scroll pixels), and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
+| `just test-console` | Build and boot the VA-allocator/PAT/console model (including bounded ANSI parser state/actions), live write-combining framebuffer console (including cursor, Backspace, clear-line, scroll, ANSI palette/attributes/cursor movement/erase/save-restore/reset pixels), and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
 | `just test-user` | Build and boot the ring-3 syscall/fault/preemption address-space self-test and the negative stack-canary variant, asserting `KATANA: USER OK` or `KATANA: TASK FAIL: stack canary corrupt` once. |
 | `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
@@ -418,7 +441,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
-| `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear and serial mirroring; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
+| `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear, raw serial mirror of `clear`/`termprobe` escape streams, and exact palette/attribute cells for `/bin/termprobe`; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

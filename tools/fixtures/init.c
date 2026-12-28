@@ -390,10 +390,15 @@ static void cmd_cat(int argc, char **argv) {
     syscall3(SYS_CLOSE, (u64)fd, 0, 0);
 }
 
+static void cmd_clear(void) {
+    static const char seq[] = "\x1b[2J\x1b[H";
+    sys_write(seq, sizeof(seq) - 1);
+}
+
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
               "rm <path> cat <path> run <path> [args...] "
-              "exec <path> [args...] echo ... help exit\n");
+              "exec <path> [args...] echo ... clear help exit\n");
 }
 
 static void shell_main(void) {
@@ -425,6 +430,8 @@ static void shell_main(void) {
             cmd_exec(argc, argv);
         } else if (str_eq(argv[0], "echo")) {
             cmd_echo(argc, argv);
+        } else if (str_eq(argv[0], "clear")) {
+            cmd_clear();
         } else if (str_eq(argv[0], "help")) {
             cmd_help();
         } else if (str_eq(argv[0], "exit")) {
