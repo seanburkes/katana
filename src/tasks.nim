@@ -11,6 +11,7 @@ import ./timer
 import ./timerqueue
 import ./serial
 import ./scheduler
+import ./paging
 
 export scheduler.MaxTasks, scheduler.TaskId
 
@@ -18,6 +19,8 @@ const
   TaskStackSize* = 16384
   TaskInitialRflags = 0x202'u64 # IF=1, reserved bit 1 set
   MaxTasksInt = int(MaxTasks)
+  StackCanaryA = 0x4B4154414E415354'u64
+  StackCanaryB = 0xA55AA55A5AA55AA5'u64
 
 type
   TaskProc* = proc(arg: pointer) {.nimcall.}
@@ -46,6 +49,9 @@ type
     entry: TaskProc
     arg: pointer
     stackBase: uint64
+    kernelStackTop: uint64
+    isUser: bool
+    aspace: AddressSpace
     irqDepth: uint32
     irqSavedFlags: uint64
     waitingOn: pointer
@@ -57,6 +63,7 @@ var
   schedulerReady = false
   preemptEnabled {.volatile.}: bool = false
   preemptPending {.volatile.}: bool = false
+  trapSchedulePending {.volatile.}: bool = false
   preemptQuantumNs {.volatile.}: uint64 = 0'u64
   preemptTickToken {.volatile.}: TimerToken = 0'u32
   spawnCountValue {.volatile.}: uint64 = 0
@@ -94,9 +101,23 @@ proc katanaTaskStart(taskId: TaskId) {.exportc: "katanaTaskStart", cdecl.} =
   entry(arg)
   taskExit()
 
+proc initStackCanary(id: int) =
+  let base = cast[ptr UncheckedArray[uint64]](addr taskStacks[id][0])
+  base[0] = StackCanaryA
+  base[1] = StackCanaryB
+
+proc stackCanaryIntact(id: int): bool =
+  if id <= 0 or id >= MaxTasksInt:
+    return true
+  if tasks[id].state == tsFree or tasks[id].stackBase == 0'u64:
+    return true
+  let base = cast[ptr UncheckedArray[uint64]](tasks[id].stackBase)
+  base[0] == StackCanaryA and base[1] == StackCanaryB
+
 proc initTaskFrame(id: int) =
   let base = cast[uint64](addr taskStacks[id][0])
-  let entryRsp = base + uint64(TaskStackSize) - 8'u64 # rsp % 16 == 8
+  let kernelTop = base + uint64(TaskStackSize)
+  let entryRsp = kernelTop - 8'u64 # rsp % 16 == 8
   cast[ptr uint64](entryRsp)[] = 0'u64
   # IRETQ in 64-bit mode also pops RSP and SS after RFLAGS.
   let frameAddr = entryRsp - uint64(sizeof(ExceptionFrame)) - 16'u64
@@ -112,6 +133,30 @@ proc initTaskFrame(id: int) =
   iretTail[1] = uint64(KernelDataSelector)
   tasks[id].savedRsp = frameAddr
   tasks[id].stackBase = base
+  tasks[id].kernelStackTop = kernelTop
+  tasks[id].isUser = false
+
+proc initUserTaskFrame(id: int, entry, stackTop, arg: uint64) =
+  let base = cast[uint64](addr taskStacks[id][0])
+  let kernelTop = base + uint64(TaskStackSize)
+  # Real CPL3 -> CPL0 trap entry pushes ss, rsp, rflags, cs, rip below the
+  # normalized stub frame, so an initial user frame is exactly 176 bytes at
+  # the top of the kernel stack (matching TSS.rsp0 = kernelTop).
+  let frameAddr = kernelTop - uint64(sizeof(ExceptionFrame)) - 16'u64
+  let frame = cast[ptr ExceptionFrame](frameAddr)
+  frame[] = ExceptionFrame()
+  frame.rdi = arg
+  frame.rip = entry
+  frame.cs = uint64(UserCodeSelectorRpl3)
+  frame.rflags = TaskInitialRflags
+  let iretTail = cast[ptr UncheckedArray[uint64]](
+    frameAddr + uint64(sizeof(ExceptionFrame)))
+  iretTail[0] = stackTop
+  iretTail[1] = uint64(UserDataSelectorRpl3)
+  tasks[id].savedRsp = frameAddr
+  tasks[id].stackBase = base
+  tasks[id].kernelStackTop = kernelTop
+  tasks[id].isUser = true
 
 proc tasksInit*() =
   ## Initialize the scheduler with the boot context as task 0. Does not arm a
@@ -124,6 +169,7 @@ proc tasksInit*() =
   currentTaskIdValue = 0'u32
   preemptEnabled = false
   preemptPending = false
+  trapSchedulePending = false
   preemptTickToken = 0'u32
   schedulerReady = true
   schedPolicyInitialize(0'u32, monotonicNsRaw())
@@ -178,7 +224,40 @@ proc taskSpawn*(entry: TaskProc, arg: pointer,
   tasks[slot].state = tsReady
   tasks[slot].entry = entry
   tasks[slot].arg = arg
+  initStackCanary(slot)
   initTaskFrame(slot)
+  schedPolicyLockSelection()
+  schedPolicyOnSpawn(TaskId(slot), weight, monotonicNsRaw())
+  spawnCountValue = spawnCountValue + 1'u64
+  irqUnlock(guard)
+  TaskId(slot)
+
+proc taskSpawnUser*(entry, stackTop: uint64, aspace: AddressSpace,
+    arg: uint64 = 0'u64, weight: uint32 = TaskWeightDefault): TaskId =
+  ## Spawn a ring-3 task whose page tables are `aspace`. Ownership of `aspace`
+  ## transfers to the scheduler on success and is destroyed after the task
+  ## terminates and another root is active. On failure the caller still owns it.
+  if not schedulerReady or not pagingInitialized() or
+      weight == 0'u32 or weight > TaskWeightMax or
+      aspace.rootPhys == 0'u64 or aspace.rootPhys == pagingRootPhys() or
+      not isUserAddress(entry) or not isUserAddress(stackTop):
+    invalidSpawnCountValue = invalidSpawnCountValue + 1'u64
+    return 0'u32
+  var guard = irqLock()
+  var slot = -1
+  for i in 1 ..< MaxTasksInt:
+    if tasks[i].state == tsFree or tasks[i].state == tsDone:
+      slot = i
+      break
+  if slot < 0:
+    invalidSpawnCountValue = invalidSpawnCountValue + 1'u64
+    irqUnlock(guard)
+    return 0'u32
+  tasks[slot] = Task()
+  tasks[slot].state = tsReady
+  tasks[slot].aspace = aspace
+  initStackCanary(slot)
+  initUserTaskFrame(slot, entry, stackTop, arg)
   schedPolicyLockSelection()
   schedPolicyOnSpawn(TaskId(slot), weight, monotonicNsRaw())
   spawnCountValue = spawnCountValue + 1'u64
@@ -233,6 +312,46 @@ proc taskWakeAll*(waiter: pointer): uint64 =
       schedPolicyOnWake(TaskId(i), nowNs)
       woke = woke + 1'u64
   woke
+
+proc taskCurrentAspaceRoot*(): uint64 {.inline.} =
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt:
+    return 0'u64
+  tasks[cur].aspace.rootPhys
+
+proc taskRequestTrapSchedule*() =
+  ## Called by syscall/fault handlers running inside a trap frame to request a
+  ## scheduler decision on that trap's return path.
+  trapSchedulePending = true
+
+proc taskTerminateCurrentInTrap*() =
+  ## Terminate the current ring-3 task from a syscall or user-fault handler.
+  ## The trap-return hook performs the actual context switch.
+  if not schedulerReady or not irqInInterruptContext():
+    taskFail("trap terminate outside interrupt context")
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt:
+    taskFail("boot task cannot be terminated from a trap")
+  if tasks[cur].state != tsRunning or not tasks[cur].isUser:
+    taskFail("trap terminate from non-user or non-running task")
+  tasks[cur].state = tsDone
+  exitCountValue = exitCountValue + 1'u64
+  trapSchedulePending = true
+
+proc taskStackCanaryIntact*(id: TaskId): bool =
+  stackCanaryIntact(int(id))
+
+proc taskAllStackCanariesIntact*(): bool =
+  for i in 1 ..< MaxTasksInt:
+    if not stackCanaryIntact(i):
+      return false
+  true
+
+proc taskCorruptOwnCanaryForTest*() =
+  let cur = int(currentTaskIdValue)
+  if cur > 0 and cur < MaxTasksInt and tasks[cur].stackBase != 0'u64:
+    let base = cast[ptr UncheckedArray[uint64]](tasks[cur].stackBase)
+    base[0] = 0'u64
 
 proc taskExit*() {.noreturn.} =
   if not schedulerReady or irqInInterruptContext():
@@ -314,6 +433,8 @@ proc scheduleFromTrap(frame: ptr ExceptionFrame,
   # Called from ISR return with IF clear. All task/queue state is consistent.
   let totalStart = readTsc()
   let curId = int(currentTaskIdValue)
+  if not stackCanaryIntact(curId):
+    taskFail("stack canary corrupt")
   if tasks[curId].state != tsRunning and tasks[curId].state != tsBlocked and
       tasks[curId].state != tsDone:
     taskFail("trap return from unexpected task state")
@@ -373,13 +494,30 @@ proc scheduleFromTrap(frame: ptr ExceptionFrame,
   let switchCost = if totalCost >= decisionCost:
       totalCost - decisionCost else: 0'u64
   schedPolicyNoteSwitchCost(switchCost)
+  # Point the CPU at the next kernel stack for any eventual CPL3 -> CPL0
+  # trap, then activate the next address space before touching its state.
+  setTssRsp0(nxt.kernelStackTop)
+  let nextRoot =
+    if nxt.aspace.rootPhys != 0'u64: nxt.aspace.rootPhys
+    else: pagingRootPhys()
+  if switchAddressSpace(nextRoot) != pgOk:
+    taskFail("address-space switch failed")
+  let oldRoot = cur.aspace.rootPhys
+  let oldDone = cur.state == tsDone
   irqSetRawState(nxt.irqDepth, nxt.irqSavedFlags)
+  if oldDone and oldRoot != 0'u64:
+    let destroyErr = destroyAddressSpace(cur.aspace)
+    if destroyErr != pgOk:
+      taskFail("address-space teardown failed")
   cast[ptr ExceptionFrame](nxt.savedRsp)
 
 proc taskTrapReturnHook(frame: ptr ExceptionFrame,
     vector: int): ptr ExceptionFrame {.nimcall.} =
   if not schedulerReady:
     return frame
+  if trapSchedulePending:
+    trapSchedulePending = false
+    return scheduleFromTrap(frame, false)
   if vector == int(YieldVector):
     if irqInInterruptContext():
       yieldInIrqCountValue = yieldInIrqCountValue + 1'u64

@@ -22,6 +22,8 @@ import ./irqtest
 import ./notifytest
 import ./queuetest
 import ./consoletest
+import ./usermode
+import ./usertest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -70,6 +72,7 @@ proc kmain() {.exportc, cdecl.} =
     bootFailTimer(timerError)
 
   tasksInit()
+  userModeInit()
 
   if not serial.writeString("KATANA: BOOT OK\n"):
     katanaHalt()
@@ -122,6 +125,11 @@ proc kmain() {.exportc, cdecl.} =
   let consoleTest = consoleTestVariant()
   if consoleTest >= 0:
     runConsoleTest(consoleTest)
+    katanaHalt()
+
+  let userTest = userTestVariant()
+  if userTest >= 0:
+    runUserTest(userTest)
     katanaHalt()
 
   if memTestRequested():

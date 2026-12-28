@@ -21,15 +21,22 @@ const
   KernelCodeSelector* = 0x08'u16
   KernelDataSelector* = 0x10'u16
   TssSelector* = 0x18'u16
+  # GDT indices 5 and 6; descriptors carry DPL 3, selectors are RPL 0 forms.
+  UserDataSelector* = 0x28'u16
+  UserCodeSelector* = 0x30'u16
+  UserDataSelectorRpl3* = 0x2B'u16
+  UserCodeSelectorRpl3* = 0x33'u16
 
   TssSize = 104
   DfIstIndex = 1'u64
 
-  IdtInterruptGate = 0x8E'u64
+  IdtInterruptGate = 0x8E'u64 # present, DPL 0, 64-bit interrupt gate
+  IdtUserInterruptGate = 0xEE'u64 # present, DPL 3, 64-bit interrupt gate
 
   TimerVector* = 0x20'u8
   SelfIpiVector* = 0x21'u8
   YieldVector* = 0x22'u8
+  SyscallVector* = 0x80'u8
   SpuriousVector* = 0xFF'u8
 
   RflagsInterruptEnable = 1'u64 shl 9
@@ -47,6 +54,8 @@ type
     rflags*: uint64
 
   IrqHandler* = proc(frame: ptr ExceptionFrame) {.nimcall.}
+  SyscallHandler* = proc(frame: ptr ExceptionFrame) {.nimcall.}
+  UserFaultHook* = proc(frame: ptr ExceptionFrame, vector: int) {.nimcall.}
   IrqWaitPredicate* = proc(ctx: pointer): bool {.nimcall.}
   TrapReturnHook* = proc(frame: ptr ExceptionFrame,
     vector: int): ptr ExceptionFrame {.nimcall.}
@@ -74,10 +83,12 @@ static:
   doAssert sizeof(ExceptionFrame) == 160
 
 var
-  katanaGdt {.align: 16.}: array[5, uint64]
+  katanaGdt {.align: 16.}: array[7, uint64]
   katanaTss {.align: 16.}: array[TssSize, uint8]
   katanaIdt {.align: 16.}: array[256, array[2, uint64]]
   irqHandlers: array[256, IrqHandler]
+  syscallHandler: SyscallHandler
+  userFaultHook: UserFaultHook
   trapReturnHook: TrapReturnHook
 
   irqDepthValue {.volatile.}: uint32 = 0
@@ -179,6 +190,25 @@ proc irqSetRawState*(depth: uint32, flags: uint64) =
 proc setTrapReturnHook*(hook: TrapReturnHook) =
   trapReturnHook = hook
 
+proc setSyscallHandler*(handler: SyscallHandler) =
+  syscallHandler = handler
+
+proc setUserFaultHook*(hook: UserFaultHook) =
+  userFaultHook = hook
+
+proc setTssRsp0*(rsp: uint64) =
+  ## Kernel stack top used by the CPU on CPL3 -> CPL0 interrupt entry.
+  let p = cast[ptr UncheckedArray[uint8]](addr katanaTss[0])
+  for i in 0 ..< 8:
+    p[4 + i] = uint8((rsp shr (i * 8)) and 0xFF'u64)
+
+proc tssRsp0*(): uint64 =
+  let p = cast[ptr UncheckedArray[uint8]](addr katanaTss[0])
+  var value = 0'u64
+  for i in 0 ..< 8:
+    value = value or (uint64(p[4 + i]) shl (i * 8))
+  value
+
 proc irqInInterruptContext*(): bool {.inline.} =
   irqContextDepthValue != 0'u32
 
@@ -263,12 +293,14 @@ proc tssDescriptor(base: uint64, limit: uint64): array[2, uint64] =
     (((base shr 24) and 0xFF'u64) shl 56)
   result[1] = base shr 32
 
-proc setGate(vector: int, handler: uint64, ist: uint64) =
+proc setGate(vector: int, handler: uint64, ist: uint64, dpl: int) =
+  let gateType =
+    if dpl == 3: IdtUserInterruptGate else: IdtInterruptGate
   let lo =
     (handler and 0xFFFF'u64) or
     (uint64(KernelCodeSelector) shl 16) or
     ((ist and 0x7'u64) shl 32) or
-    (IdtInterruptGate shl 40) or
+    (gateType shl 40) or
     (((handler shr 16) and 0xFFFF'u64) shl 48)
   katanaIdt[vector][0] = lo
   katanaIdt[vector][1] = handler shr 32
@@ -289,6 +321,8 @@ proc exceptionsInit*() =
   let tssDesc = tssDescriptor(cast[uint64](addr katanaTss[0]), uint64(TssSize - 1))
   katanaGdt[3] = tssDesc[0]
   katanaGdt[4] = tssDesc[1]
+  katanaGdt[5] = 0x00CFF2000000FFFF'u64 # user data, DPL 3
+  katanaGdt[6] = 0x00AFFA000000FFFF'u64 # user code, 64-bit, DPL 3
 
   var gdtr: array[10, uint8]
   let gdtrPtr = cast[ptr uint8](addr gdtr[0])
@@ -301,7 +335,8 @@ proc exceptionsInit*() =
   clearBytes(cast[ptr uint8](addr katanaIdt[0]), sizeof(katanaIdt))
   for vector in 0 ..< 256:
     let ist = if vector == 8: DfIstIndex else: 0'u64
-    setGate(vector, katanaIsrStubTable[vector], ist)
+    let dpl = if vector == int(SyscallVector): 3 else: 0
+    setGate(vector, katanaIsrStubTable[vector], ist, dpl)
 
   var idtr: array[10, uint8]
   let idtrPtr = cast[ptr uint8](addr idtr[0])
@@ -340,6 +375,8 @@ proc registerIrqHandler*(vector: int, handler: IrqHandler): bool =
   if vector == int(YieldVector):
     irqYieldVectorRegistrations = irqYieldVectorRegistrations + 1'u64
     return false
+  if vector == int(SyscallVector):
+    return false
   if not irqHandlers[vector].isNil:
     irqDuplicateRegistrations = irqDuplicateRegistrations + 1'u64
     return false
@@ -363,9 +400,15 @@ proc idtGatePresent*(vector: int): bool =
     return false
   katanaIdt[vector][0] != 0'u64 or katanaIdt[vector][1] != 0'u64
 
+proc idtGateDpl*(vector: int): int =
+  if vector < 0 or vector > 255:
+    return -1
+  int((katanaIdt[vector][0] shr 45) and 3'u64)
+
 proc finishDispatch(frame: ptr ExceptionFrame, vector: int, entryTsc: uint64,
     previousContext: uint32, previousVector: int32): ptr ExceptionFrame =
-  if vector >= 32 and vector != int(YieldVector):
+  if vector >= 32 and vector != int(YieldVector) and
+      vector != int(SyscallVector):
     telemetryRecord(vector, entryTsc, readTsc())
   irqCurrentVectorValue = previousVector
   irqContextDepthValue = previousContext
@@ -379,7 +422,8 @@ proc katanaExceptionDispatch(frame: ptr ExceptionFrame): ptr ExceptionFrame
   let vector = int(frame.vector)
   let previousContext = irqContextDepthValue
   let previousVector = irqCurrentVectorValue
-  if vector >= 32 and vector != int(YieldVector):
+  if vector >= 32 and vector != int(YieldVector) and
+      vector != int(SyscallVector):
     if previousContext != 0'u32:
       irqNestedIrqEntries = irqNestedIrqEntries + 1'u64
     if irqDepthValue != 0'u32:
@@ -389,6 +433,14 @@ proc katanaExceptionDispatch(frame: ptr ExceptionFrame): ptr ExceptionFrame
 
   if vector == int(YieldVector):
     # Software yield trap: no handler, no APIC EOI, no telemetry sample.
+    return finishDispatch(frame, vector, entryTsc,
+      previousContext, previousVector)
+
+  if vector == int(SyscallVector):
+    if syscallHandler.isNil:
+      discard serial.writeString("KATANA: SYSCALL UNHANDLED\n")
+      katanaHalt()
+    syscallHandler(frame)
     return finishDispatch(frame, vector, entryTsc,
       previousContext, previousVector)
 
@@ -402,6 +454,18 @@ proc katanaExceptionDispatch(frame: ptr ExceptionFrame): ptr ExceptionFrame
     handler(frame)
     return finishDispatch(frame, vector, entryTsc,
       previousContext, previousVector)
+
+  if (frame.cs and 3'u64) == 3'u64:
+    # Ring-3 exception: contain it to the offending task instead of halting
+    # the kernel. Fail closed if no hook is installed.
+    if not userFaultHook.isNil:
+      userFaultHook(frame, vector)
+      return finishDispatch(frame, vector, entryTsc,
+        previousContext, previousVector)
+    discard serial.writeString("KATANA: USER EXC ")
+    writeDec(uint32(vector))
+    discard serial.writeString(" UNHANDLED\n")
+    katanaHalt()
 
   discard serial.writeString("KATANA: EXC ")
   writeDec(uint32(vector))

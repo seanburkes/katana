@@ -112,6 +112,17 @@ The flags are load-bearing:
   return/tab, bounded clipping, and row scrolling; serial fallback when the
   framebuffer is unavailable. Console initialization is explicit and task-context
   only; normal boot stays unchanged.
+- **User mode and address spaces:** Address spaces are PML4 roots that share the
+  kernel's higher half and low-half VA arena and own PML4 index 1
+  (`0x0000008000000000..0x000000FFFFFFFFFF`). User mappings carry the U/S bit on
+  every level and stay W^X and write-back. `switchAddressSpace()` writes CR3 per
+  switch; `invalidateRange()` is the single-CPU TLB seam; destroying an inactive
+  space frees its user subtree and owned leaf frames. Ring 3 enters through a
+  DPL-3 `int 0x80` gate with syscalls `write`/`yield`/`exit`; the CPU uses TSS
+  `rsp0` to switch to the task's static kernel stack, and ring-3 faults terminate
+  only the offending task. No FP/SIMD state is saved: `CR0.TS` makes ring-3 FP
+  raise `#NM` until XSAVE support exists. Static kernel task stacks carry a
+  checked low-end canary.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -125,6 +136,10 @@ The flags are load-bearing:
 - **ISO image:** deferred; the FAT disk image is the smaller, disposable UEFI path.
 - **Vendoring firmware now:** deferred in favor of the system `edk2-ovmf` package plus
   checksum checks; revisit if reproduction on another host fails.
+- **`SYSCALL`/`SYSRET` for the first ring-3 milestone:** deferred in favor of a
+  DPL-3 `int 0x80` interrupt gate. The gate reuses the verified normalized
+  `ExceptionFrame` and `iretq` path; the syscall ABI is isolated in
+  `src/usermode.nim` so a fast path can replace it later.
 
 ## Interface Contract
 
@@ -150,6 +165,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-notify` | Build and boot the notification policy/counter model self-test and the live poll/interrupt/hybrid virtio-blk mode tests, asserting `KATANA: NOTIFY OK` once per variant and verifying the mode diagnostics and disposable test disk on the host. |
 | `just test-queue` | Build and boot the multi-entry virtqueue model self-test and live multi-inflight/multi-sector/flush/timeout-recovery virtio-blk tests, asserting `KATANA: QUEUE OK` once per variant and verifying the diagnostics and disposable test disk on the host. |
 | `just test-console` | Build and boot the VA-allocator/PAT/console model, live write-combining framebuffer console, and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
+| `just test-user` | Build and boot the ring-3 syscall/fault/preemption address-space self-test and the negative stack-canary variant, asserting `KATANA: USER OK` or `KATANA: TASK FAIL: stack canary corrupt` once. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

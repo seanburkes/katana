@@ -50,9 +50,20 @@ const
 
   TestNonCanonicalVa* = 0x0000800000000000'u64
 
+  # User address space occupies PML4 index 1. Kernel mappings stay in PML4
+  # index 0 (kernel VA arena) and the higher half (indices 256..511); address
+  # space roots copy those entries and own only this subtree.
+  UserPml4Index* = 1
+  UserAddressSpaceBase* = 0x0000008000000000'u64
+  UserAddressSpaceSize* = 0x0000008000000000'u64 # 512 GiB
+  UserAddressSpaceLimit* = UserAddressSpaceBase + UserAddressSpaceSize
+
   KatanaPagingTest {.intdefine.} = -1
 
 type
+  AddressSpace* = object
+    rootPhys*: uint64
+
   CachePolicy* = enum
     cpWriteBack
     cpUncacheable
@@ -85,7 +96,10 @@ type
     pgNoWriteProtect,
     pgNoPat,
     pgBadPat,
-    pgCr3Switch
+    pgCr3Switch,
+    pgInvalidAddressSpace,
+    pgAddressSpaceActive,
+    pgUserAddressRange
 
   PageTable = array[PageTableEntries, uint64]
 
@@ -156,10 +170,10 @@ proc tableAt(phys: uint64): ptr PageTable =
     return nil
   cast[ptr PageTable](virt)
 
-proc validatePerms(perms: PagePerms): PagingError =
+proc validatePerms(perms: PagePerms, allowUser: bool): PagingError =
   if perms.writable and perms.executable:
     return pgInvalidFlags
-  if perms.user:
+  if perms.user and not allowUser:
     return pgUserUnsupported
   case perms.cache
   of cpWriteBack, cpUncacheable, cpWriteCombining:
@@ -181,6 +195,8 @@ proc leafFlags(perms: PagePerms): uint64 =
   result = FlagPresent
   if perms.writable:
     result = result or FlagWritable
+  if perms.user:
+    result = result or FlagUser
   if not perms.executable:
     result = result or FlagNx
   result = result or leafCacheFlags(perms.cache)
@@ -200,12 +216,16 @@ proc validateAddress(va, pa: uint64, checkPhysical: bool): PagingError =
       return pgBadPhysical
   pgOk
 
-proc nextTable(table: ptr PageTable, index: int, create: bool,
+proc nextTable(table: ptr PageTable, index: int, create, user: bool,
                outTable: var ptr PageTable): PagingError =
   let entry = table[index]
   if (entry and FlagPresent) != 0'u64:
     if (entry and FlagHuge) != 0'u64:
       return pgInvalidFlags
+    if user and (entry and FlagUser) == 0'u64:
+      # User walk requires U/S set at every level. Address-space subtrees are
+      # exclusively owned, so promoting an intermediate entry is safe.
+      table[index] = entry or FlagUser
     let childPhys = entry and PhysAddrMask
     let child = tableAt(childPhys)
     if child == nil:
@@ -221,14 +241,16 @@ proc nextTable(table: ptr PageTable, index: int, create: bool,
   if child == nil:
     discard freeFrame(childPhys)
     return pgBadPhysical
-  table[index] = childPhys or FlagPresent or FlagWritable
+  table[index] = childPhys or FlagPresent or FlagWritable or
+    (if user: FlagUser else: 0'u64)
   outTable = child
   pgOk
 
-proc pteSlot(va: uint64, create: bool, outSlot: var ptr uint64): PagingError =
-  if rootPhysValue == 0'u64:
+proc pteSlotRoot(rootPhys, va: uint64, create, user: bool,
+                 outSlot: var ptr uint64): PagingError =
+  if rootPhys == 0'u64:
     return pgNotInitialized
-  let root = tableAt(rootPhysValue)
+  let root = tableAt(rootPhys)
   if root == nil:
     return pgBadPhysical
 
@@ -236,16 +258,41 @@ proc pteSlot(va: uint64, create: bool, outSlot: var ptr uint64): PagingError =
   var pd: ptr PageTable
   var pt: ptr PageTable
 
-  var err = nextTable(root, pml4Index(va), create, pdpt)
+  var err = nextTable(root, pml4Index(va), create, user, pdpt)
   if err != pgOk:
     return err
-  err = nextTable(pdpt, pdptIndex(va), create, pd)
+  err = nextTable(pdpt, pdptIndex(va), create, user, pd)
   if err != pgOk:
     return err
-  err = nextTable(pd, pdIndex(va), create, pt)
+  err = nextTable(pd, pdIndex(va), create, user, pt)
   if err != pgOk:
     return err
   outSlot = addr pt[ptIndex(va)]
+  pgOk
+
+proc pteSlot(va: uint64, create: bool, outSlot: var ptr uint64): PagingError =
+  if rootPhysValue == 0'u64:
+    return pgNotInitialized
+  pteSlotRoot(rootPhysValue, va, create, false, outSlot)
+
+proc invalidateRange*(va, length: uint64): PagingError =
+  ## Single-CPU TLB invalidation seam. Page tables have no hardware coherence:
+  ## after changing translations software must explicitly invalidate each page.
+  ## Require a page-aligned range so future range-batching on top of this
+  ## interface has exact semantics.
+  if length == 0'u64:
+    return pgInvalidSize
+  if not isPageAligned(va) or not isPageAligned(length):
+    return pgUnaligned
+  if va > MaxU64 - length:
+    return pgNonCanonical
+  if not isCanonical(va) or not isCanonical(va + length - 1'u64):
+    return pgNonCanonical
+  var page = va
+  let finish = va + length
+  while page < finish:
+    invlpg(page)
+    page += PageSize
   pgOk
 
 proc mapPageInternal(va, pa: uint64, perms: PagePerms,
@@ -255,7 +302,7 @@ proc mapPageInternal(va, pa: uint64, perms: PagePerms,
   var err = validateAddress(va, pa, true)
   if err != pgOk:
     return err
-  err = validatePerms(perms)
+  err = validatePerms(perms, false)
   if err != pgOk:
     return err
 
@@ -273,7 +320,7 @@ proc mapPageInternal(va, pa: uint64, perms: PagePerms,
     return pgAlreadyMapped
 
   slot[] = pa or flags
-  invlpg(va)
+  discard invalidateRange(va, PageSize)
   pgOk
 
 proc mapPage*(va, pa: uint64, perms: PagePerms): PagingError =
@@ -287,7 +334,7 @@ proc remapPage*(va, pa: uint64, perms: PagePerms): PagingError =
   var err = validateAddress(va, pa, true)
   if err != pgOk:
     return err
-  err = validatePerms(perms)
+  err = validatePerms(perms, false)
   if err != pgOk:
     return err
   var slot: ptr uint64
@@ -297,7 +344,7 @@ proc remapPage*(va, pa: uint64, perms: PagePerms): PagingError =
   if (slot[] and FlagPresent) == 0'u64:
     return pgNotMapped
   slot[] = pa or leafFlags(perms)
-  invlpg(va)
+  discard invalidateRange(va, PageSize)
   pgOk
 
 proc unmapPage*(va: uint64): PagingError =
@@ -313,7 +360,7 @@ proc unmapPage*(va: uint64): PagingError =
   if (slot[] and FlagPresent) == 0'u64:
     return pgNotMapped
   slot[] = 0'u64
-  invlpg(va)
+  discard invalidateRange(va, PageSize)
   pgOk
 
 proc lookupPage*(va: uint64, outPa: var uint64, outFlags: var uint64): bool =
@@ -376,6 +423,12 @@ proc bootFailPaging*(err: PagingError) {.noreturn.} =
     discard serial.writeString("unexpected IA32_PAT layout")
   of pgCr3Switch:
     discard serial.writeString("CR3 switch did not load kernel PML4")
+  of pgInvalidAddressSpace:
+    discard serial.writeString("invalid or kernel address-space root")
+  of pgAddressSpaceActive:
+    discard serial.writeString("address space is still active in CR3")
+  of pgUserAddressRange:
+    discard serial.writeString("virtual address is outside the user address space")
   discard serial.writeString("\n")
   katanaHalt()
 
@@ -384,6 +437,159 @@ proc pagingRootPhys*(): uint64 {.inline.} =
 
 proc pagingInitialized*(): bool {.inline.} =
   pagingReady
+
+proc currentAddressSpaceRoot*(): uint64 {.inline.} =
+  readCr3() and not PageMask
+
+proc isUserAddress*(va: uint64): bool {.inline.} =
+  isCanonical(va) and isPageAligned(va) and
+    va >= UserAddressSpaceBase and va < UserAddressSpaceLimit
+
+proc createAddressSpace*(aspace: var AddressSpace): PagingError =
+  ## Allocate a fresh PML4 that shares every kernel entry (the low-half kernel
+  ## VA arena and the higher half) but owns the user PML4 slot exclusively.
+  aspace = AddressSpace(rootPhys: 0'u64)
+  if not pagingReady or rootPhysValue == 0'u64:
+    return pgNotInitialized
+  let root = allocFrame()
+  if root == 0'u64:
+    return pgOutOfMemory
+  let src = tableAt(rootPhysValue)
+  let dst = tableAt(root)
+  if src == nil or dst == nil:
+    discard freeFrame(root)
+    return pgBadPhysical
+  if src[UserPml4Index] != 0'u64:
+    discard freeFrame(root)
+    return pgInvalidAddressSpace
+  for i in 0 ..< PageTableEntries:
+    if i == UserPml4Index:
+      dst[i] = 0'u64
+    else:
+      dst[i] = src[i]
+  aspace.rootPhys = root
+  pgOk
+
+proc switchAddressSpace*(rootPhys: uint64): PagingError =
+  ## Activate an address-space root (space root or kernel root) in CR3.
+  if not pagingReady:
+    return pgNotInitialized
+  if rootPhys == 0'u64 or not isPageAligned(rootPhys):
+    return pgInvalidAddressSpace
+  if currentAddressSpaceRoot() != rootPhys:
+    writeCr3(rootPhys)
+    if (readCr3() and not PageMask) != rootPhys:
+      return pgCr3Switch
+  pgOk
+
+proc validateUserPerms(perms: PagePerms): PagingError =
+  if not perms.user:
+    return pgInvalidFlags
+  if perms.cache != cpWriteBack:
+    return pgInvalidFlags
+  validatePerms(perms, true)
+
+proc mapAddressSpacePage*(aspace: var AddressSpace, va, pa: uint64,
+    perms: PagePerms): PagingError =
+  if not pagingReady:
+    return pgNotInitialized
+  if aspace.rootPhys == 0'u64 or aspace.rootPhys == rootPhysValue:
+    return pgInvalidAddressSpace
+  var err = validateAddress(va, pa, true)
+  if err != pgOk:
+    return err
+  if not isUserAddress(va):
+    return pgUserAddressRange
+  err = validateUserPerms(perms)
+  if err != pgOk:
+    return err
+  var slot: ptr uint64
+  err = pteSlotRoot(aspace.rootPhys, va, true, true, slot)
+  if err != pgOk:
+    return err
+  if (slot[] and FlagPresent) != 0'u64:
+    return pgAlreadyMapped
+  slot[] = pa or leafFlags(perms)
+  if currentAddressSpaceRoot() == aspace.rootPhys:
+    discard invalidateRange(va, PageSize)
+  pgOk
+
+proc unmapAddressSpacePage*(aspace: var AddressSpace, va: uint64): PagingError =
+  if not pagingReady:
+    return pgNotInitialized
+  if aspace.rootPhys == 0'u64 or aspace.rootPhys == rootPhysValue:
+    return pgInvalidAddressSpace
+  var err = validateAddress(va, 0'u64, false)
+  if err != pgOk:
+    return err
+  if not isUserAddress(va):
+    return pgUserAddressRange
+  var slot: ptr uint64
+  err = pteSlotRoot(aspace.rootPhys, va, false, true, slot)
+  if err != pgOk:
+    return err
+  if (slot[] and FlagPresent) == 0'u64:
+    return pgNotMapped
+  slot[] = 0'u64
+  if currentAddressSpaceRoot() == aspace.rootPhys:
+    discard invalidateRange(va, PageSize)
+  pgOk
+
+proc lookupAddressSpacePage*(aspace: AddressSpace, va: uint64,
+    outPa: var uint64, outFlags: var uint64): bool =
+  outPa = 0'u64
+  outFlags = 0'u64
+  if not pagingReady or aspace.rootPhys == 0'u64 or not isCanonical(va):
+    return false
+  var slot: ptr uint64
+  if pteSlotRoot(aspace.rootPhys, va, false, true, slot) != pgOk:
+    return false
+  let entry = slot[]
+  if (entry and FlagPresent) == 0'u64:
+    return false
+  outPa = entry and PhysAddrMask
+  outFlags = entry and (not PhysAddrMask)
+  true
+
+proc freeUserPageTable(phys: uint64, level: int) =
+  let table = tableAt(phys)
+  if table == nil:
+    return
+  for i in 0 ..< PageTableEntries:
+    let entry = table[i]
+    if (entry and FlagPresent) == 0'u64:
+      continue
+    let childPhys = entry and PhysAddrMask
+    if level == 0:
+      discard freeFrame(childPhys)
+    else:
+      freeUserPageTable(childPhys, level - 1)
+  discard freeFrame(phys)
+
+proc destroyAddressSpace*(aspace: var AddressSpace): PagingError =
+  ## Free every user-mapped leaf frame, the user page-table subtree, and the
+  ## address-space root. The kernel entries are shared pointers and are never
+  ## touched. The address space must not currently be active in CR3.
+  if not pagingReady or rootPhysValue == 0'u64:
+    return pgNotInitialized
+  let root = aspace.rootPhys
+  if root == 0'u64 or root == rootPhysValue:
+    return pgInvalidAddressSpace
+  if currentAddressSpaceRoot() == root:
+    return pgAddressSpaceActive
+  let rootTable = tableAt(root)
+  if rootTable == nil:
+    return pgBadPhysical
+  let userEntry = rootTable[UserPml4Index]
+  if (userEntry and FlagPresent) != 0'u64:
+    if (userEntry and FlagHuge) != 0'u64:
+      return pgInvalidFlags
+    freeUserPageTable(userEntry and PhysAddrMask, 2)
+  rootTable[UserPml4Index] = 0'u64
+  if not freeFrame(root):
+    return pgBadPhysical
+  aspace.rootPhys = 0'u64
+  pgOk
 
 proc mapVirtualRange(virtStart, virtEnd, physBase, virtBase: uint64,
                      perms: PagePerms): PagingError =

@@ -26,9 +26,13 @@ single-CPU concurrency foundation:
   and a global-scan `taskWakeAll`.
 - Kernel tasks own only general-purpose registers: `-mgeneral-regs-only` is
   enforced by `check-elf` disassembly; no FP/SIMD context exists yet.
-- No SMP/per-CPU run queues, no priorities/weights/deadlines, no user mode or
-  address-space switching, no deferred-work queue, no per-queue wait list,
-  no stack guard pages, and no FP/SIMD/XSAVE policy in code.
+- The scheduler policy seam and weighted fair policy are implemented
+  (`docs/tutorial/07-scheduler-policy-and-fair-sharing.md`), and the
+  user-mode foundation now adds CR3-switched per-task address spaces, a DPL-3
+  `int 0x80` syscall gate, TSS `rsp0` kernel stacks, contained ring-3 faults,
+  stack canaries, and a `CR0.TS` no-FP policy (`docs/tutorial/14-usermode-foundation.md`).
+- No SMP/per-CPU run queues, no deferred-work queue, no per-queue wait list,
+  no page-owned stack guard pages, and no XSAVE/FPU context save yet.
 
 Good near-term targets must fit this single-CPU, fixed-pool, freestanding-Nim
 world, remain testable under QEMU with `just test-tasks` or a sibling self-test,
@@ -71,7 +75,7 @@ Suitability legend:
 | 2 | State-machine model tests for task/waiter/queue transitions and wakeups | Next milestone | High | Extract a pure task/queue state model from `tasks.nim`/`ipc.nim`; exhaustively explore small configs and inject deterministic preemption points |
 | 3 | Per-queue wait lists, FIFO wake-one, MPMC/fairness and endpoint ownership | Next 1–2 milestones | Medium–High | Replace `taskWakeAll` global scan with per-queue waiter tokens; add closed/revoked states and test fairness before capability enforcement |
 | 4 | Deferred-work queue and wake-to-run latency contract | With first real deferred consumer | Medium–High | Move unbounded/device completion work out of ISR callbacks into a bounded deferred queue drained by a task; timestamp IRQ-to-task-wake |
-| 5 | Task context and stack hardening (guard/canary, context ABI tests, XSAVE plan) | Next milestone | High | Guard page or canary around static task stacks; explicit saved-frame ABI test; decide FP/SIMD policy before ring 3 |
+| 5 | ~~Task context and stack hardening (canary, user-frame ABI, no-FP policy)~~ (done in milestone 14); page-owned guard pages + XSAVE remain | Done / next | High | Static stack canaries, TSS `rsp0` user frames, user-fault containment, and `CR0.TS` landed; next step is real XSAVE/FPU ownership and guard pages when user processes arrive |
 | 6 | Per-task scheduling/wait observability and tail-latency accounting | Next milestone | High (low cost) | Allocation-free per-task transition ring: runnable→running, block, wake, preempt, off-CPU duration, wake-to-run latency |
 
 ### 1. Scheduler policy seam and auditable fair scheduling

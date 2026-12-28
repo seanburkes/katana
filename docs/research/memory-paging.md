@@ -23,9 +23,12 @@ Secondary lenses kept for later: physical memory policy (fragmentation,
 movable/unmovable classes, reclaim), heterogeneous/tiered memory (CXL, far
 memory), and extensibility/policy seams (demand paging, COW, upcalls).
 
-The current milestone (`docs/tutorial/03-physical-memory-and-paging.md`) gives
+The current baseline (`docs/tutorial/03-physical-memory-and-paging.md`) gives
 us explicit frame ownership, a 4 KiB bitmap allocator, kernel-owned 4-level
-page tables, `invlpg` on map/unmap/remap, and a tested `#PF` path. The
+page tables, `invlpg` on map/unmap/remap, and a tested `#PF` path. Milestone 14
+(`docs/tutorial/14-usermode-foundation.md`) adds per-task address-space roots
+sharing kernel entries, user mappings with U/S propagation, `switchAddressSpace`
+(CR3), a validated `invalidateRange` seam, and owned user-subtree teardown. The
 candidates below should build on those seams rather than replace them.
 
 ## Near-term candidates
@@ -136,9 +139,10 @@ explicit now.
 - **Revelator** — [arXiv:2508.02007](https://arxiv.org/abs/2508.02007) — physical allocation can be shaped to make speculative translation predictable.
 - **Modal Abstractions for Virtualizing Memory Addresses** — [arXiv:2307.14471](https://arxiv.org/abs/2307.14471) — address-space-rooted reasoning for switch and invalidation operations.
 
-**Gate to promote.** Promote to a multi-address-space or range-batching
-implementation when processes/user mode, large unmap operations, or SMP
-arrive. Until then define the interface and keep single-CPU semantics exact.
+**Gate to promote.** Milestone 14 established multi-address-space roots and the
+`invalidateRange` interface with exact single-CPU `invlpg` semantics.
+Promote to range-batching, per-space generation counters, or shootdown
+filtering when processes, large unmap operations, or SMP arrive.
 
 ## Other relevant papers (context, not current candidates)
 

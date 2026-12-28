@@ -288,6 +288,10 @@ test-queue:
 test-console:
     @tools/boot/test-console.sh
 
+# Build and boot ring-3 syscall/fault/preemption self-tests and canary variant.
+test-user:
+    @tools/boot/test-user.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash
