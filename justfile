@@ -318,6 +318,10 @@ test-fs2:
 test-exec:
     @tools/boot/test-exec.sh
 
+# Build and boot fork/COW process-creation self-test.
+test-fork:
+    @tools/boot/test-fork.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

@@ -48,6 +48,7 @@ const
   SysMkdir* = 15'u64
   SysUnlink* = 16'u64
   SysExec* = 17'u64
+  SysFork* = 18'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -91,6 +92,10 @@ type
     spawnFaults*: uint64
     execs*: uint64
     execFaults*: uint64
+    forks*: uint64
+    forkFaults*: uint64
+    cowBreaks*: uint64
+    cowFaults*: uint64
     waitBlocks*: uint64
     waits*: uint64
     waitErrors*: uint64
@@ -149,6 +154,8 @@ var
   spawnFaultCountValue {.volatile.}: uint64 = 0
   execCountValue {.volatile.}: uint64 = 0
   execFaultCountValue {.volatile.}: uint64 = 0
+  forkCountValue {.volatile.}: uint64 = 0
+  forkFaultCountValue {.volatile.}: uint64 = 0
   waitBlockCountValue {.volatile.}: uint64 = 0
   waitCountValue {.volatile.}: uint64 = 0
   waitErrorCountValue {.volatile.}: uint64 = 0
@@ -223,6 +230,11 @@ proc userAuditSnapshot*(): UserAudit =
   result.spawnFaults = spawnFaultCountValue
   result.execs = execCountValue
   result.execFaults = execFaultCountValue
+  result.forks = forkCountValue
+  result.forkFaults = forkFaultCountValue
+  let cow = cowAuditSnapshot()
+  result.cowBreaks = cow.breaks
+  result.cowFaults = cow.failures
   result.waitBlocks = waitBlockCountValue
   result.waits = waitCountValue
   result.waitErrors = waitErrorCountValue
@@ -933,18 +945,37 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       return
     rewriteExecFrame(frame, res.entry, res.initialRsp)
     execCountValue = execCountValue + 1'u64
+  of SysFork:
+    let cur = taskCurrentId()
+    if cur == 0'u32:
+      forkFaultCountValue = forkFaultCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    var childId = 0'u32
+    let outcome = taskForkCurrent(frame, childId)
+    if outcome != tfoOk or childId == 0'u32:
+      forkFaultCountValue = forkFaultCountValue + 1'u64
+      frame.rax = if outcome == tfoInvalid: SysErrInval else: SysErrNoMem
+      return
+    forkCountValue = forkCountValue + 1'u64
+    frame.rax = uint64(childId)
   else:
     unknownSyscallCountValue = unknownSyscallCountValue + 1'u64
     frame.rax = SysErr
 
 proc userFaultHook(frame: ptr ExceptionFrame, vector: int) {.nimcall.} =
   let vec = if vector >= 0 and vector < 32: vector else: 31
+  var faultCr2 = 0'u64
+  if vector == 14:
+    faultCr2 = katanaReadCr2()
+    if tryBreakCowFault(frame.errorCode, faultCr2) == crOk:
+      return # instruction is retried through iretq with a private frame
   userFaultCountValue = userFaultCountValue + 1'u64
   faultCountByVector[vec] = faultCountByVector[vec] + 1'u64
   lastFaultVectorValue = uint64(vector)
   lastFaultRipValue = frame.rip
   if vector == 14:
-    lastFaultCr2Value = katanaReadCr2()
+    lastFaultCr2Value = faultCr2
   discard serial.writeString("USER: FAULT vec=")
   writeDec(uint32(vector))
   discard serial.writeString(" rip=")

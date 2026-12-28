@@ -34,6 +34,7 @@ import ./fstest
 import ./shelltest
 import ./fs2test
 import ./exectest
+import ./forktest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -175,6 +176,11 @@ proc kmain() {.exportc, cdecl.} =
   let execTest = execTestVariant()
   if execTest >= 0:
     runExecTest(execTest)
+    katanaHalt()
+
+  let forkTest = forkTestVariant()
+  if forkTest >= 0:
+    runForkTest(forkTest)
     katanaHalt()
 
   if memTestRequested():

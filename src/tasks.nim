@@ -88,17 +88,20 @@ var
 type
   TaskFsCloseProc* = proc(owner: TaskId) {.nimcall.}
   TaskFsPairProc* = proc(child, parent: TaskId) {.nimcall.}
+  TaskFsForkProc* = proc(child, parent: TaskId): bool {.nimcall.}
 
 var
   taskFsCloseAll: TaskFsCloseProc = nil
   taskFsInheritCwd: TaskFsPairProc = nil
   taskFsResetCwd: TaskFsCloseProc = nil
+  taskFsForkFds: TaskFsForkProc = nil
 
 proc setTaskFsHooks*(closeAll: TaskFsCloseProc, inheritCwd: TaskFsPairProc,
-    resetCwd: TaskFsCloseProc) =
+    resetCwd: TaskFsCloseProc, forkFds: TaskFsForkProc) =
   taskFsCloseAll = closeAll
   taskFsInheritCwd = inheritCwd
   taskFsResetCwd = resetCwd
+  taskFsForkFds = forkFds
 
 proc hookCloseAll(owner: TaskId) {.inline.} =
   if not taskFsCloseAll.isNil:
@@ -111,6 +114,11 @@ proc hookInheritCwd(child, parent: TaskId) {.inline.} =
 proc hookResetCwd(owner: TaskId) {.inline.} =
   if not taskFsResetCwd.isNil:
     taskFsResetCwd(owner)
+
+proc hookForkFds(child, parent: TaskId): bool {.inline.} =
+  if taskFsForkFds.isNil:
+    return true
+  taskFsForkFds(child, parent)
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 proc katanaTaskTrap(): uint64 {.importc: "katana_task_trap", cdecl.}
@@ -191,6 +199,26 @@ proc initUserTaskFrame(id: int, entry, initialRsp, arg: uint64) =
     frameAddr + uint64(sizeof(ExceptionFrame)))
   iretTail[0] = initialRsp
   iretTail[1] = uint64(UserDataSelectorRpl3)
+  tasks[id].savedRsp = frameAddr
+  tasks[id].stackBase = base
+  tasks[id].kernelStackTop = kernelTop
+  tasks[id].isUser = true
+
+proc initForkUserTaskFrame(id: int, src: ptr ExceptionFrame) =
+  let base = cast[uint64](addr taskStacks[id][0])
+  let kernelTop = base + uint64(TaskStackSize)
+  let frameAddr = kernelTop - uint64(sizeof(ExceptionFrame)) - 16'u64
+  let frame = cast[ptr ExceptionFrame](frameAddr)
+  frame[] = src[]
+  frame.vector = 0'u64
+  frame.errorCode = 0'u64
+  frame.rax = 0'u64 # child returns 0 from SYS_FORK
+  let srcTail = cast[ptr UncheckedArray[uint64]](
+    cast[uint64](src) + uint64(sizeof(ExceptionFrame)))
+  let dstTail = cast[ptr UncheckedArray[uint64]](
+    frameAddr + uint64(sizeof(ExceptionFrame)))
+  dstTail[0] = srcTail[0]
+  dstTail[1] = srcTail[1]
   tasks[id].savedRsp = frameAddr
   tasks[id].stackBase = base
   tasks[id].kernelStackTop = kernelTop
@@ -316,6 +344,72 @@ proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
   spawnCountValue = spawnCountValue + 1'u64
   irqUnlock(guard)
   TaskId(slot)
+
+type
+  TaskForkOutcome* = enum
+    tfoOk,
+    tfoInvalid,
+    tfoNoSlot,
+    tfoFs,
+    tfoMemory
+
+proc taskForkCurrent*(frame: ptr ExceptionFrame, outChild: var TaskId):
+    TaskForkOutcome =
+  ## Duplicate the current ring-3 task from a live syscall trap frame. On
+  ## success the child is ready with its own kernel stack and trap frame, a
+  ## COW-cloned address space, inherited cwd, and shared open-file
+  ## descriptions. All failure paths leave the parent and all baselines intact.
+  outChild = 0'u32
+  if not schedulerReady or not irqInInterruptContext() or frame.isNil:
+    return tfoInvalid
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt or tasks[cur].state != tsRunning or
+      not tasks[cur].isUser or tasks[cur].aspace.rootPhys == 0'u64:
+    return tfoInvalid
+  if (frame.cs and 3'u64) != 3'u64 or not isUserVirtual(frame.rip):
+    return tfoInvalid
+  let tail = cast[ptr UncheckedArray[uint64]](
+    cast[uint64](frame) + uint64(sizeof(ExceptionFrame)))
+  if not isUserVirtual(tail[0]):
+    return tfoInvalid
+
+  var guard = irqLock()
+  var slot = -1
+  for i in 1 ..< MaxTasksInt:
+    if slotReusable(i):
+      slot = i
+      break
+  if slot < 0:
+    irqUnlock(guard)
+    return tfoNoSlot
+
+  # Prepare fs state before the address-space clone: cloneAddressSpace only
+  # commits parent COW markings after all allocations succeed, so a later
+  # failure cannot leave the parent half-converted.
+  hookInheritCwd(TaskId(slot), TaskId(cur))
+  if not hookForkFds(TaskId(slot), TaskId(cur)):
+    hookResetCwd(TaskId(slot))
+    irqUnlock(guard)
+    return tfoFs
+  var childAspace: AddressSpace
+  if cloneAddressSpace(tasks[cur].aspace, childAspace) != pgOk:
+    hookCloseAll(TaskId(slot))
+    hookResetCwd(TaskId(slot))
+    irqUnlock(guard)
+    return tfoMemory
+
+  tasks[slot] = Task()
+  tasks[slot].parentId = TaskId(cur)
+  tasks[slot].aspace = childAspace
+  tasks[slot].state = tsReady
+  initStackCanary(slot)
+  initForkUserTaskFrame(slot, frame)
+  schedPolicyLockSelection()
+  schedPolicyOnSpawn(TaskId(slot), schedPolicyWeightOf(TaskId(cur)),
+    monotonicNsRaw())
+  outChild = TaskId(slot)
+  irqUnlock(guard)
+  tfoOk
 
 proc taskYieldInIrqCount*(): uint64 {.inline.} =
   yieldInIrqCountValue

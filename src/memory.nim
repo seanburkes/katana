@@ -99,6 +99,7 @@ var
 
   managedBitmap: array[BitmapWords, uint64]
   usedBitmap: array[BitmapWords, uint64]
+  frameRefs: array[MaxFrames, uint16]
   freeFrameCountValue = 0'u64
   nextSearchIndex = 0
   dmaLeaseSlots: array[MaxDmaLeases, DmaLeaseSlot]
@@ -365,6 +366,7 @@ proc reserveRange(base, length: uint64) =
         dec freeFrameCountValue
       clearBit(managedBitmap, index)
       clearBit(usedBitmap, index)
+      frameRefs[index] = 0'u16
 
 proc zeroFrame(phys: uint64): bool =
   var virt: uint64
@@ -374,28 +376,6 @@ proc zeroFrame(phys: uint64): bool =
   for i in 0 ..< int(FrameSize div 8'u64):
     words[i] = 0'u64
   true
-
-proc allocFrame*(): uint64 =
-  ## Allocate and zero one 4 KiB frame. Returns 0 on exhaustion.
-  if not memoryReady or freeFrameCountValue == 0'u64:
-    return 0'u64
-  var index = nextSearchIndex
-  var scanned = 0
-  while scanned < MaxFrames:
-    if index >= MaxFrames:
-      index = 0
-    if bitTest(managedBitmap, index) and not bitTest(usedBitmap, index):
-      let phys = uint64(index) shl PageShift
-      if zeroFrame(phys):
-        setBit(usedBitmap, index)
-        dec freeFrameCountValue
-        nextSearchIndex = index + 1
-        if nextSearchIndex >= MaxFrames:
-          nextSearchIndex = 0
-        return phys
-    inc index
-    inc scanned
-  0'u64
 
 proc findDmaSlot(phys: uint64): int =
   if phys == 0'u64:
@@ -408,21 +388,85 @@ proc findDmaSlot(phys: uint64): int =
 proc isDmaLeased*(phys: uint64): bool =
   findDmaSlot(phys) >= 0
 
-proc freeFrame*(phys: uint64): bool =
+proc frameIndex(phys: uint64): int =
   if not memoryReady or not isPageAligned(phys) or phys >= MaxTrackedPhys:
+    return -1
+  let index = int(phys shr PageShift)
+  if not bitTest(managedBitmap, index) or not bitTest(usedBitmap, index):
+    return -1
+  index
+
+proc allocFrame*(): uint64 =
+  ## Allocate and zero one 4 KiB frame with reference count 1. Returns 0 on
+  ## exhaustion.
+  if not memoryReady or freeFrameCountValue == 0'u64:
+    return 0'u64
+  var index = nextSearchIndex
+  var scanned = 0
+  while scanned < MaxFrames:
+    if index >= MaxFrames:
+      index = 0
+    if bitTest(managedBitmap, index) and not bitTest(usedBitmap, index):
+      let phys = uint64(index) shl PageShift
+      if zeroFrame(phys):
+        setBit(usedBitmap, index)
+        frameRefs[index] = 1'u16
+        dec freeFrameCountValue
+        nextSearchIndex = index + 1
+        if nextSearchIndex >= MaxFrames:
+          nextSearchIndex = 0
+        return phys
+    inc index
+    inc scanned
+  0'u64
+
+proc frameRefCount*(phys: uint64): uint16 {.inline.} =
+  ## Return the reference count for a live frame, or 0 for an invalid frame.
+  let index = frameIndex(phys)
+  if index < 0:
+    return 0'u16
+  frameRefs[index]
+
+proc retainFrame*(phys: uint64): bool =
+  ## Add a reference to a live frame. Rejects invalid frames and saturating
+  ## reference-count overflow rather than wrapping.
+  let index = frameIndex(phys)
+  if index < 0:
+    return false
+  if frameRefs[index] == high(uint16):
+    return false
+  frameRefs[index] = frameRefs[index] + 1'u16
+  true
+
+proc releaseFrame*(phys: uint64): bool =
+  ## Drop one reference to a live frame. The last reference returns the frame
+  ## to the free pool; a DMA-leased frame is rejected without changing state.
+  let index = frameIndex(phys)
+  if index < 0:
     return false
   if isDmaLeased(phys):
     return false
-  let index = int(phys shr PageShift)
-  if not bitTest(managedBitmap, index):
+  if frameRefs[index] == 0'u16:
     return false
-  if not bitTest(usedBitmap, index):
-    return false
+  frameRefs[index] = frameRefs[index] - 1'u16
+  if frameRefs[index] != 0'u16:
+    return true
   clearBit(usedBitmap, index)
   inc freeFrameCountValue
   if index < nextSearchIndex:
     nextSearchIndex = index
   true
+
+proc freeFrame*(phys: uint64): bool =
+  ## Free an exclusively owned frame (reference count exactly 1). Shared
+  ## leaves must be released with `releaseFrame` so a bug cannot drop another
+  ## owner's mapping.
+  let index = frameIndex(phys)
+  if index < 0:
+    return false
+  if frameRefs[index] != 1'u16:
+    return false
+  releaseFrame(phys)
 
 proc nextDmaEpoch(): uint64 =
   if nextDmaEpochValue == 0'u64:

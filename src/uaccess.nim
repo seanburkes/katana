@@ -104,6 +104,9 @@ proc copyToUser*(dstVa: uint64, src: pointer, length: uint64): UaccessError =
     return uaInvalidRange
   toUserCallCount = toUserCallCount + 1'u64
   var guard = irqLock()
+  # Break COW mappings in the destination range before the raw copy; pages
+  # that remain readonly or unmapped still recover through the fault fixup.
+  discard prepareUserWriteRange(dstVa, length)
   let faulted = katanaCopyUserMem(dstVa, cast[uint64](src), length)
   irqUnlock(guard)
   if faulted != 0'u64:

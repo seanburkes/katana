@@ -30,8 +30,9 @@ build_one init    tools/fixtures/init.c
 build_one cwdprobe tools/fixtures/cwdprobe.S
 build_one fs2probe tools/fixtures/fs2probe.c
 build_one execprobe tools/fixtures/execprobe.c
+build_one forkprobe tools/fixtures/forkprobe.c
 
-for name in child parent fault fsprobe orphan init cwdprobe fs2probe execprobe; do
+for name in child parent fault fsprobe orphan init cwdprobe fs2probe execprobe forkprobe; do
     elf="$out/$name.elf"
     header="$(readelf -hW "$elf")"
     grep -qE 'Class:[[:space:]]+ELF64' <<<"$header"

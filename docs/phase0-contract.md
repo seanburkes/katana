@@ -117,11 +117,15 @@ The flags are load-bearing:
   (`0x0000008000000000..0x000000FFFFFFFFFF`). User mappings carry the U/S bit on
   every level and stay W^X and write-back. `switchAddressSpace()` writes CR3 per
   switch; `invalidateRange()` is the single-CPU TLB seam; destroying an inactive
-  space frees its user subtree and owned leaf frames. Ring 3 enters through a
-  DPL-3 `int 0x80` gate; the CPU uses TSS `rsp0` to switch to the task's static
-  kernel stack, and ring-3 faults terminate only the offending task. No FP/SIMD
-  state is saved: `CR0.TS` makes ring-3 FP raise `#NM` until XSAVE support
-  exists. Static kernel task stacks carry a checked low-end canary.
+  space releases its leaf frames and frees its private user page-table subtree
+  and root. Physical frames carry a per-frame reference count: `allocFrame()`
+  starts at 1, `retainFrame()`/`releaseFrame()` manage shared leaves, the last
+  release frees the frame, and `freeFrame()` refuses shared or DMA-leased
+  frames. Ring 3 enters through a DPL-3 `int 0x80` gate; the CPU uses TSS `rsp0`
+  to switch to the task's static kernel stack, and ring-3 faults terminate only
+  the offending task. No FP/SIMD state is saved: `CR0.TS` makes ring-3 FP raise
+  `#NM` until XSAVE support exists. Static kernel task stacks carry a checked
+  low-end canary.
 - **Fault-safe user access:** Kernel access to user memory goes only through
   `src/uaccess.nim` (`copyFromUser`/`copyToUser`/`copyStringFromUser`). Range
   checks cover the user arena; copies run with maskable interrupts clear so the
@@ -132,6 +136,9 @@ The flags are load-bearing:
   Kernel page mappings (`mapPage`/`remapPage`) refuse the user arena so a
   supervisor mapping cannot hide inside user-pages space. `SYS_WRITE` stages up
   to 4 KiB through a kernel bounce buffer before emitting serial bytes.
+  `copyToUser()` breaks any COW pages in its destination range before the raw
+  `rep movsb` copy; read-only non-COW and unmapped pages still fault through
+  the existing fixup-to-`uaFault` path.
 - **ELF64 processes:** `src/elf.nim` validates and loads bounded little-endian
   x86-64 `ET_EXEC` images from kernel memory, a user pointer, or an arbitrary
   `ImageReader` callback (via fault-safe copies). Every `PT_LOAD` is checked
@@ -164,6 +171,29 @@ The flags are load-bearing:
   ring-3 FP/SIMD. `SYS_EXEC` is single-threaded, trap-only, and preserves the
   task's kernel stack and TSS `rsp0`. Audit counters track successful `execs`
   and failed `execFaults`.
+- **Fork and copy-on-write `SYS_FORK` (18):** `SYS_FORK()` takes no arguments
+  and is callable only from a ring-3 task in syscall trap context. The parent
+  receives the child `TaskId`; the child receives 0 and resumes after
+  `int 0x80` with copied GPRs and user `rip`/`rflags`/`rsp`/`ss` on its own
+  static kernel stack; task-slot, frame, or fs-resource exhaustion returns
+  `-ENOMEM` (invalid context `-EINVAL`) with no partial task. The child inherits
+  the parent's cwd and scheduler weight and stays runnable only after all state
+  is installed. `cloneAddressSpace()` copies only the user PML4 subtree,
+  retains every leaf frame, and marks writable leaves read-only with software
+  PTE bit 9 (`FlagCow`) in both spaces; read-only code leaves stay shared
+  without `FlagCow`; the parent's changed translations are invalidated. A
+  user write `#PF` (`P=1/W=1/U=1`) or a kernel `copyToUser()` into a COW page
+  copies the 4 KiB leaf into a fresh frame, restores writable, clears `FlagCow`,
+  preserves NX/cache/user permissions, invalidates the TLB, and releases the
+  old reference; allocation failure leaves the mapping unchanged and terminates
+  the faulting task. Non-COW read-only/absent faults remain fatal. Open file
+  descriptors point to fixed-capacity shared open-file descriptions with
+  reference counts (30 maximum descriptions); fork duplicates the parent's
+  descriptor slots and shares offsets and unlinked-file tombstone lifetime,
+  with FS2 entry release at the last description close. Audit counters track
+  `forks`, `forkFaults`, `cowBreaks`, and `cowFaults`. `SYS_EXEC` still keeps
+  the descriptor table, and destroying an old image releases only its
+  references so a parent or sibling keeps shared frames alive.
 - **File-backed ELF loading:** `src/fs.nim:fsNodeReadAt` reads bounded chunks
   at arbitrary offsets from any VFS file node: archive files copy from the
   embedded image slice, writable KATFS2 files stream sectors through
@@ -181,16 +211,18 @@ The flags are load-bearing:
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`.
   `src/fs.nim` validates the whole image before publishing it, normalizes
   kernel-copied user paths (`.`, `..`, duplicate/trailing slashes), and exposes
-  a fixed per-task descriptor table (`MaxFdsPerTask = 8`). Descriptors 0/1/2 are
-  reserved for stdin/stdout/stderr console slots; archive files allocate
-  descriptors 3..7 (`MaxOpenFilesPerTask = 5`). The table supports `SYS_OPEN`/
-  `SYS_READ`/`SYS_CLOSE`/`SYS_STAT`/`SYS_GETDENTS` and 4 KiB/16-entry
-  `MaxDirBatch` kernel bounce buffers. Each task owns a canonical cwd path
-  inherited from its parent and reset on reap; relative paths resolve against
-  the cwd and absolute paths against the archive root, with `SYS_CHDIR` (11)
-  and `SYS_GETCWD` (12) as the path state interface. Task termination closes its
-  descriptors; children of exiting tasks reparent to task 0, and the kernel idle
-  loop reaps finished orphaned user tasks with an `orphanReaps` audit counter.
+  a fixed per-task descriptor table (`MaxFdsPerTask = 8`) whose live slots
+  reference shared open-file descriptions (`MaxOpenFilesSystem = 30`).
+  Descriptors 0/1/2 are reserved for stdin/stdout/stderr console slots; archive
+  files allocate descriptors 3..7 (`MaxOpenFilesPerTask = 5`). The table
+  supports `SYS_OPEN`/`SYS_READ`/`SYS_CLOSE`/`SYS_STAT`/`SYS_GETDENTS` and
+  4 KiB/16-entry `MaxDirBatch` kernel bounce buffers. Each task owns a
+  canonical cwd path inherited from its parent and reset on reap; relative
+  paths resolve against the cwd and absolute paths against the archive root,
+  with `SYS_CHDIR` (11) and `SYS_GETCWD` (12) as the path state interface. Task
+  termination releases its descriptor references; children of exiting tasks
+  reparent to task 0, and the kernel idle loop reaps finished orphaned user
+  tasks with an `orphanReaps` audit counter.
 - **Console input, I/O APIC, and init:** `src/acpi.nim` captures the first MADT
   I/O APIC address and GSI base. `src/ioapic.nim` maps the I/O APIC MMIO window
   through the VA allocator, masks all redirection entries at boot, and programs
@@ -214,9 +246,9 @@ The flags are load-bearing:
   `tools/boot/run-qemu.sh` attaches it as a second `virtio-blk` drive.
   `src/blockdev.nim` selects the data disk by capacity (32768 sectors) and
   capacity-probes PCI before `virtioBlkInit` in poll mode; storage is mounted
-  only on normal boot, the shell test, `KatanaFs2Test`, and `KatanaExecTest`,
-  after all compile-selected self-test branches so existing DMA-lease and queue
-  baselines are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
+  only on normal boot, the shell test, `KatanaFs2Test`, `KatanaExecTest`, and
+  `KatanaForkTest`, after all compile-selected self-test branches so existing
+  DMA-lease and queue baselines are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
   sector size, total sectors, entry capacity/size, area offsets, data count),
   32 fixed 128-byte path entries (kind, pathLen, size, contiguous extent
   start/count, path[40], reserved zero), a bit-per-data-sector allocation
@@ -258,6 +290,17 @@ The flags are load-bearing:
   under `--mm:none`; an `ImageReader` streams headers and segments from the
   fixture bytes, from user memory, or from a VFS node (archive slice or KATFS2
   sectors) directly into the new address space's frames.
+- **Eagerly copying every user frame during `fork`:** rejected in favor of a
+  page-table clone that retains leaf frames and marks writable leaves read-only
+  with a software `FlagCow` bit. Eager copying would duplicate all resident data
+  immediately, hide missing reference-count/teardown bugs, and leave no natural
+  path to later demand paging; the COW model exercises `#PF` handling and
+  shared-frame release now.
+- **Retrying `copyToUser` inside the kernel `#PF` hook for COW pages:** rejected
+  because `rep movsb` restart state is subtle and the hook already has a
+  fail-closed fixup contract. `copyToUser()` instead breaks COW for its
+  destination range before the raw copy; non-COW readonly/unmapped faults stay
+  on the existing fixup path.
 - **Blocking `SYS_WAIT` by returning from the syscall stack:** the trap return
   path switches tasks by replacing the saved frame, not by resuming a C call
   stack. On a not-yet-done child the handler marks the task blocked and rewinds
@@ -338,6 +381,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run`/`exec` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
 | `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
+| `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

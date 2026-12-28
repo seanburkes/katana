@@ -24,6 +24,7 @@ const
   FlagPat* = 1'u64 shl 7
   FlagHuge* = 1'u64 shl 7 # PDE bit 7; 4 KiB PTE bit 7 is PAT.
   FlagGlobal* = 1'u64 shl 8
+  FlagCow* = 1'u64 shl 9 # software bit: shared writable page, break on write
   FlagNx* = 1'u64 shl 63
 
   PhysAddrMask* = 0x000FFFFFFFFF000'u64
@@ -101,9 +102,21 @@ type
     pgAddressSpaceActive,
     pgUserAddressRange
 
+  CowFaultResult* = enum
+    crOk,
+    crNotCow,
+    crOutOfMemory,
+    crBadPage
+
+  CowAudit* = object
+    breaks*: uint64
+    failures*: uint64
+
   PageTable = array[PageTableEntries, uint64]
 
 var
+  cowBreakCountValue {.volatile.}: uint64 = 0
+  cowFailureCountValue {.volatile.}: uint64 = 0
   requestsStartSymbol {.importc: "__limine_requests_start".}: uint8
   requestsEndSymbol {.importc: "__limine_requests_end".}: uint8
   textStartSymbol {.importc: "__text_start".}: uint8
@@ -559,25 +572,30 @@ proc lookupAddressSpacePage*(aspace: AddressSpace, va: uint64,
   outFlags = entry and (not PhysAddrMask)
   true
 
-proc freeUserPageTable(phys: uint64, level: int) =
+proc freeUserPageTable(phys: uint64, level: int): PagingError =
   let table = tableAt(phys)
   if table == nil:
-    return
+    return pgBadPhysical
   for i in 0 ..< PageTableEntries:
     let entry = table[i]
     if (entry and FlagPresent) == 0'u64:
       continue
     let childPhys = entry and PhysAddrMask
     if level == 0:
-      discard freeFrame(childPhys)
+      if not releaseFrame(childPhys):
+        return pgBadPhysical
     else:
-      freeUserPageTable(childPhys, level - 1)
-  discard freeFrame(phys)
+      let err = freeUserPageTable(childPhys, level - 1)
+      if err != pgOk:
+        return err
+  if not freeFrame(phys):
+    return pgBadPhysical
+  pgOk
 
 proc destroyAddressSpace*(aspace: var AddressSpace): PagingError =
-  ## Free every user-mapped leaf frame, the user page-table subtree, and the
-  ## address-space root. The kernel entries are shared pointers and are never
-  ## touched. The address space must not currently be active in CR3.
+  ## Drop one reference from every user-mapped leaf frame, free the private
+  ## user page-table subtree and root, and clear the handle. Kernel entries
+  ## are shared pointers and are never touched. Must not be active in CR3.
   if not pagingReady or rootPhysValue == 0'u64:
     return pgNotInitialized
   let root = aspace.rootPhys
@@ -592,12 +610,198 @@ proc destroyAddressSpace*(aspace: var AddressSpace): PagingError =
   if (userEntry and FlagPresent) != 0'u64:
     if (userEntry and FlagHuge) != 0'u64:
       return pgInvalidFlags
-    freeUserPageTable(userEntry and PhysAddrMask, 2)
+    let err = freeUserPageTable(userEntry and PhysAddrMask, 2)
+    if err != pgOk:
+      return err
   rootTable[UserPml4Index] = 0'u64
   if not freeFrame(root):
     return pgBadPhysical
   aspace.rootPhys = 0'u64
   pgOk
+
+proc cloneUserTable(srcPhys, dstPhys: uint64, level: int): PagingError =
+  let src = tableAt(srcPhys)
+  let dst = tableAt(dstPhys)
+  if src == nil or dst == nil:
+    return pgBadPhysical
+  for i in 0 ..< PageTableEntries:
+    let entry = src[i]
+    if (entry and FlagPresent) == 0'u64:
+      continue
+    if (entry and FlagHuge) != 0'u64:
+      return pgInvalidFlags
+    let childPhys = entry and PhysAddrMask
+    if level == 0:
+      if not retainFrame(childPhys):
+        return pgOutOfMemory
+      dst[i] = entry
+    else:
+      let newChild = allocFrame()
+      if newChild == 0'u64:
+        return pgOutOfMemory
+      dst[i] = newChild or (entry and (not PhysAddrMask))
+      let err = cloneUserTable(childPhys, newChild, level - 1)
+      if err != pgOk:
+        return err
+  pgOk
+
+proc markCowTable(srcPhys, dstPhys: uint64, level: int, baseVa: uint64,
+    sourceActive: bool) =
+  let src = tableAt(srcPhys)
+  let dst = tableAt(dstPhys)
+  if src == nil or dst == nil:
+    return
+  let stride =
+    if level == 2: 1'u64 shl 30
+    elif level == 1: 1'u64 shl 21
+    else: PageSize
+  for i in 0 ..< PageTableEntries:
+    let entry = src[i]
+    if (entry and FlagPresent) == 0'u64:
+      continue
+    let childPhys = entry and PhysAddrMask
+    if level == 0:
+      if (entry and FlagWritable) != 0'u64:
+        let flags = ((entry and (not PhysAddrMask)) and not FlagWritable) or
+          FlagCow
+        let dstPhysEntry = dst[i] and PhysAddrMask
+        src[i] = childPhys or flags
+        dst[i] = dstPhysEntry or flags
+        if sourceActive:
+          invlpg(baseVa + uint64(i) * PageSize)
+      continue
+    let dstChild = dst[i] and PhysAddrMask
+    markCowTable(childPhys, dstChild, level - 1,
+      baseVa + uint64(i) * stride, sourceActive)
+
+proc cloneAddressSpace*(source: AddressSpace,
+    outAspace: var AddressSpace): PagingError =
+  ## Clone the user subtree of `source` into a fresh address space. Writable
+  ## leaves are retained and marked copy-on-write read-only in both spaces;
+  ## read-only leaves stay shared read-only. Kernel PML4 entries are shared,
+  ## page-table pages are private. On failure the partial child is destroyed
+  ## and the source is left untouched.
+  outAspace = AddressSpace(rootPhys: 0'u64)
+  if not pagingReady or rootPhysValue == 0'u64:
+    return pgNotInitialized
+  if source.rootPhys == 0'u64 or source.rootPhys == rootPhysValue:
+    return pgInvalidAddressSpace
+  let srcRoot = tableAt(source.rootPhys)
+  if srcRoot == nil:
+    return pgBadPhysical
+  var err = createAddressSpace(outAspace)
+  if err != pgOk:
+    return err
+  let dstRoot = tableAt(outAspace.rootPhys)
+  if dstRoot == nil:
+    discard destroyAddressSpace(outAspace)
+    return pgBadPhysical
+  let srcEntry = srcRoot[UserPml4Index]
+  if (srcEntry and FlagPresent) != 0'u64:
+    if (srcEntry and FlagHuge) != 0'u64:
+      discard destroyAddressSpace(outAspace)
+      return pgInvalidFlags
+    let srcChild = srcEntry and PhysAddrMask
+    let dstChild = allocFrame()
+    if dstChild == 0'u64:
+      discard destroyAddressSpace(outAspace)
+      return pgOutOfMemory
+    dstRoot[UserPml4Index] = dstChild or (srcEntry and (not PhysAddrMask))
+    err = cloneUserTable(srcChild, dstChild, 2)
+    if err != pgOk:
+      discard destroyAddressSpace(outAspace)
+      return err
+    let sourceActive = currentAddressSpaceRoot() == source.rootPhys
+    markCowTable(srcChild, dstChild, 2, UserAddressSpaceBase, sourceActive)
+  pgOk
+
+proc breakCowPage*(rootPhys, vaPage: uint64): CowFaultResult =
+  ## Resolve one copy-on-write user write fault by copying the shared page into
+  ## a fresh frame and installing it writable in the active address space.
+  if not pagingReady or rootPhys == 0'u64 or rootPhys == rootPhysValue:
+    return crNotCow
+  if not isUserAddress(vaPage):
+    return crNotCow
+  var slot: ptr uint64
+  let slotErr = pteSlotRoot(rootPhys, vaPage, false, true, slot)
+  if slotErr == pgNotMapped:
+    return crNotCow
+  if slotErr != pgOk:
+    return crBadPage
+  let entry = slot[]
+  if (entry and FlagPresent) == 0'u64 or
+      (entry and FlagUser) == 0'u64:
+    return crNotCow
+  if (entry and FlagWritable) != 0'u64 or (entry and FlagCow) == 0'u64:
+    return crNotCow
+  let oldPhys = entry and PhysAddrMask
+  let newPhys = allocFrame()
+  if newPhys == 0'u64:
+    cowFailureCountValue = cowFailureCountValue + 1'u64
+    return crOutOfMemory
+  var oldVirt, newVirt: uint64
+  if not physToVirt(oldPhys, PageSize, oldVirt) or
+      not physToVirt(newPhys, PageSize, newVirt):
+    discard freeFrame(newPhys)
+    cowFailureCountValue = cowFailureCountValue + 1'u64
+    return crBadPage
+  let srcWords = cast[ptr UncheckedArray[uint64]](oldVirt)
+  let dstWords = cast[ptr UncheckedArray[uint64]](newVirt)
+  for i in 0 ..< int(PageSize div 8'u64):
+    dstWords[i] = srcWords[i]
+  let newFlags = (entry and (not (PhysAddrMask or FlagCow))) or FlagWritable
+  slot[] = newPhys or newFlags
+  if currentAddressSpaceRoot() == rootPhys:
+    invlpg(vaPage)
+  if not releaseFrame(oldPhys):
+    slot[] = entry
+    if currentAddressSpaceRoot() == rootPhys:
+      invlpg(vaPage)
+    discard freeFrame(newPhys)
+    cowFailureCountValue = cowFailureCountValue + 1'u64
+    return crBadPage
+  cowBreakCountValue = cowBreakCountValue + 1'u64
+  crOk
+
+proc tryBreakCowFault*(errorCode, cr2: uint64): CowFaultResult =
+  ## Classify a #PF error code/CR2 pair as a user copy-on-write write fault and
+  ## break it if possible. Returns crOk when the instruction should be retried.
+  if (errorCode and 7'u64) != 7'u64:
+    return crNotCow # Present + Write + User required
+  if not isUserVirtual(cr2):
+    return crNotCow
+  let root = currentAddressSpaceRoot()
+  if root == rootPhysValue:
+    return crNotCow
+  breakCowPage(root, alignDownPage(cr2))
+
+proc prepareUserWriteRange*(va, length: uint64): CowFaultResult =
+  ## Break COW pages in a user destination range before a kernel copy writes
+  ## through `copyToUser`. Non-COW/unmapped pages are left untouched so the
+  ## existing uaccess fault fixup still reports them as faults.
+  if length == 0'u64:
+    return crOk
+  if va > MaxU64 - length:
+    return crBadPage
+  let limit = va + length
+  if not isCanonical(va) or not isCanonical(limit - 1'u64):
+    return crBadPage
+  if va < UserAddressSpaceBase or limit > UserAddressSpaceLimit:
+    return crBadPage
+  let root = currentAddressSpaceRoot()
+  if root == rootPhysValue:
+    return crOk
+  var page = alignDownPage(va)
+  while page < limit:
+    let res = breakCowPage(root, page)
+    if res == crOutOfMemory or res == crBadPage:
+      return res
+    page += PageSize
+  crOk
+
+proc cowAuditSnapshot*(): CowAudit =
+  result.breaks = cowBreakCountValue
+  result.failures = cowFailureCountValue
 
 proc mapVirtualRange(virtStart, virtEnd, physBase, virtBase: uint64,
                      perms: PagePerms): PagingError =

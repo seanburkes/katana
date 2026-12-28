@@ -30,6 +30,7 @@ const
   MaxFdsPerTask* = 8
   FirstFileFd* = 3
   MaxOpenFilesPerTask* = MaxFdsPerTask - FirstFileFd
+  MaxOpenFilesSystem* = MaxTasks * MaxOpenFilesPerTask
   MaxDirBatch* = 16
   MaxFsReadChunk* = 4096'u64
   TaskPathMaxInput = 192
@@ -90,10 +91,14 @@ type
 
   OpenSlot = object
     inUse: bool
-    owner: TaskId
+    desc: int
+
+  OpenDescription = object
+    inUse: bool
     node: int
     offset: uint64
     access: uint8
+    refs: uint32
 
 var
   katanaInitramfsStart {.importc: "katana_initramfs_start".}: uint8
@@ -104,6 +109,7 @@ var
   entryCountValue: int = 0
   fsReadyValue = false
   openSlots: array[MaxTasks, array[MaxFdsPerTask, OpenSlot]]
+  descriptions: array[MaxOpenFilesSystem, OpenDescription]
   cwdPaths: array[MaxTasks, array[MaxFsPathBuffer, uint8]]
   cwdLens: array[MaxTasks, int]
 
@@ -294,6 +300,7 @@ proc fsValidateArchive*(image: ptr uint8, length: uint64): FsError =
   validateRaw(image, length)
 
 proc fsCloseAllForTask*(owner: TaskId)
+proc fsForkForTask*(child, parent: TaskId): bool
 proc fsInheritCwdForTask*(child, parent: TaskId)
 proc fsResetCwdForTask*(owner: TaskId)
 
@@ -310,16 +317,19 @@ proc fsInit*(): FsError =
     return err
   for owner in 0 ..< int(MaxTasks):
     for fd in 0 ..< MaxFdsPerTask:
-      openSlots[owner][fd] = OpenSlot(inUse: false, owner: TaskId(0),
-        node: 0, offset: 0'u64, access: 0'u8)
+      openSlots[owner][fd] = OpenSlot(inUse: false, desc: -1)
     cwdLens[owner] = 0
     for k in 0 ..< MaxFsPathBuffer:
       cwdPaths[owner][k] = 0'u8
+  for i in 0 ..< MaxOpenFilesSystem:
+    descriptions[i] = OpenDescription(inUse: false, node: 0,
+      offset: 0'u64, access: 0'u8, refs: 0'u32)
   archiveBase = start
   archiveLengthValue = length
   entryCountValue = int(rd32(start, HeaderCountOffset))
   fsReadyValue = true
-  setTaskFsHooks(fsCloseAllForTask, fsInheritCwdForTask, fsResetCwdForTask)
+  setTaskFsHooks(fsCloseAllForTask, fsInheritCwdForTask, fsResetCwdForTask,
+    fsForkForTask)
   fsOk
 
 proc fsReady*(): bool {.inline.} =
@@ -756,16 +766,57 @@ proc fsNodeReadAt*(node: int, offset: uint64, dst: ptr uint8,
   outN = n
   fsOk
 
+proc descForSlot(owner: TaskId, fd: int): ptr OpenDescription =
+  if owner >= TaskId(MaxTasks) or fd < FirstFileFd or fd >= MaxFdsPerTask:
+    return nil
+  let slot = addr openSlots[int(owner)][fd]
+  if not slot.inUse:
+    return nil
+  let di = slot.desc
+  if di < 0 or di >= MaxOpenFilesSystem or not descriptions[di].inUse:
+    return nil
+  addr descriptions[di]
+
 proc validSlot(owner: TaskId, fd: int): bool {.inline.} =
-  owner < TaskId(MaxTasks) and fd >= FirstFileFd and fd < MaxFdsPerTask and
-    openSlots[int(owner)][fd].inUse and
-    openSlots[int(owner)][fd].owner == owner
+  not descForSlot(owner, fd).isNil
 
 proc freeSlotFor(owner: TaskId): int =
   for fd in FirstFileFd ..< MaxFdsPerTask:
     if not openSlots[int(owner)][fd].inUse:
       return fd
   -1
+
+proc freeDescriptionIndex(): int =
+  for i in 0 ..< MaxOpenFilesSystem:
+    if not descriptions[i].inUse:
+      return i
+  -1
+
+proc retainDescription(index: int): bool =
+  if index < 0 or index >= MaxOpenFilesSystem or
+      not descriptions[index].inUse:
+    return false
+  if descriptions[index].refs == high(uint32):
+    return false
+  descriptions[index].refs = descriptions[index].refs + 1'u32
+  true
+
+proc releaseDescription(index: int): FsError =
+  if index < 0 or index >= MaxOpenFilesSystem or
+      not descriptions[index].inUse:
+    return fsBadHandle
+  let d = addr descriptions[index]
+  if d.refs > 1'u32:
+    d.refs = d.refs - 1'u32
+    return fsOk
+  let node = d.node
+  d[] = OpenDescription(inUse: false, node: 0, offset: 0'u64,
+    access: 0'u8, refs: 0'u32)
+  if isWritableNode(node):
+    let err = fs2ReleaseEntry(writableIndex(node))
+    if err != f2Ok:
+      return fs2ToFsError(err)
+  fsOk
 
 proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
     outFd: var int, flags: uint64 = 0'u64): FsError =
@@ -791,6 +842,9 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
   let exists = rerr == fsOk
   let slot = freeSlotFor(owner)
   if slot < 0:
+    return fsTooManyFiles
+  let descSlot = freeDescriptionIndex()
+  if descSlot < 0:
     return fsTooManyFiles
   if exists:
     if normLen == 0:
@@ -830,8 +884,9 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
     node = writableNode(widx)
   if isWritableNode(node):
     fs2RetainEntry(writableIndex(node))
-  openSlots[int(owner)][slot] = OpenSlot(inUse: true, owner: owner,
-    node: node, offset: 0'u64, access: uint8(access))
+  descriptions[descSlot] = OpenDescription(inUse: true, node: node,
+    offset: 0'u64, access: uint8(access), refs: 1'u32)
+  openSlots[int(owner)][slot] = OpenSlot(inUse: true, desc: descSlot)
   outFd = slot
   fsOk
 
@@ -839,43 +894,39 @@ proc fsCloseForTask*(owner: TaskId, fd: int): FsError =
   if not validSlot(owner, fd):
     return fsBadHandle
   let slot = addr openSlots[int(owner)][fd]
-  var releaseErr = f2Ok
-  if isWritableNode(slot.node):
-    releaseErr = fs2ReleaseEntry(writableIndex(slot.node))
-  slot[] = OpenSlot()
-  if releaseErr != f2Ok:
-    return fs2ToFsError(releaseErr)
-  fsOk
+  let di = slot.desc
+  slot[] = OpenSlot(inUse: false, desc: -1)
+  result = releaseDescription(di)
 
 proc fsReadForTask*(owner: TaskId, fd: int, dst: ptr uint8,
     maxLen: uint64, outN: var uint64): FsError =
   outN = 0'u64
-  if not validSlot(owner, fd):
+  let d = descForSlot(owner, fd)
+  if d.isNil:
     return fsBadHandle
-  let slot = addr openSlots[int(owner)][fd]
-  if slot.access == 1'u8:
+  if d.access == 1'u8:
     return fsBadHandle
   var want = maxLen
   if want > MaxFsReadChunk:
     want = MaxFsReadChunk
-  if isWritableNode(slot.node):
-    let err = fs2ReadEntry(writableIndex(slot.node), slot.offset, dst, want,
+  if isWritableNode(d.node):
+    let err = fs2ReadEntry(writableIndex(d.node), d.offset, dst, want,
       outN)
     if err != f2Ok:
       return fs2ToFsError(err)
-    slot.offset = slot.offset + outN
+    d.offset = d.offset + outN
     return fsOk
-  if slot.node == -1 or
-      (slot.node >= 0 and slot.node < entryCountValue and
-       entryType(archiveBase, slot.node) == EntryTypeDir):
+  if d.node == -1 or
+      (d.node >= 0 and d.node < entryCountValue and
+       entryType(archiveBase, d.node) == EntryTypeDir):
     return fsIsDir
-  if slot.node < 0 or slot.node >= entryCountValue:
+  if d.node < 0 or d.node >= entryCountValue:
     return fsBadHandle
-  let size = entryDataLen(archiveBase, slot.node)
-  if slot.offset >= size:
+  let size = entryDataLen(archiveBase, d.node)
+  if d.offset >= size:
     return fsOk
   var n = want
-  let available = size - slot.offset
+  let available = size - d.offset
   if n > available:
     n = available
   if n == 0'u64:
@@ -883,49 +934,49 @@ proc fsReadForTask*(owner: TaskId, fd: int, dst: ptr uint8,
   if dst.isNil:
     return fsBadArgument
   let src = cast[uint64](archiveBase) +
-    entryDataOffset(archiveBase, slot.node) + slot.offset
+    entryDataOffset(archiveBase, d.node) + d.offset
   let s = cast[ptr UncheckedArray[uint8]](src)
-  let d = cast[ptr UncheckedArray[uint8]](dst)
+  let dest = cast[ptr UncheckedArray[uint8]](dst)
   var i = 0'u64
   while i < n:
-    d[int(i)] = s[int(i)]
+    dest[int(i)] = s[int(i)]
     i = i + 1'u64
-  slot.offset = slot.offset + n
+  d.offset = d.offset + n
   outN = n
   fsOk
 
 proc fsWriteForTask*(owner: TaskId, fd: int, src: ptr uint8,
     length: uint64, outN: var uint64): FsError =
   outN = 0'u64
-  if not validSlot(owner, fd):
+  let d = descForSlot(owner, fd)
+  if d.isNil:
     return fsBadHandle
-  let slot = addr openSlots[int(owner)][fd]
-  if slot.access != 1'u8 and slot.access != 2'u8:
+  if d.access != 1'u8 and d.access != 2'u8:
     return fsBadHandle
-  if not isWritableNode(slot.node):
-    if slot.node == -1 or nodeIsDir(slot.node):
+  if not isWritableNode(d.node):
+    if d.node == -1 or nodeIsDir(d.node):
       return fsIsDir
     return fsReadOnly
-  let err = fs2WriteEntry(writableIndex(slot.node), slot.offset, src, length,
+  let err = fs2WriteEntry(writableIndex(d.node), d.offset, src, length,
     outN)
   if err != f2Ok:
     return fs2ToFsError(err)
-  slot.offset = slot.offset + outN
+  d.offset = d.offset + outN
   fsOk
 
 proc fsSeekForTask*(owner: TaskId, fd: int, offset: int64, whence: uint64,
     outOff: var uint64): FsError =
   outOff = 0'u64
-  if not validSlot(owner, fd):
+  let d = descForSlot(owner, fd)
+  if d.isNil:
     return fsBadHandle
-  let slot = addr openSlots[int(owner)][fd]
-  if nodeIsDir(slot.node) or slot.node == -1:
+  if nodeIsDir(d.node) or d.node == -1:
     return fsIsDir
   var base = 0'u64
   case whence
   of 0'u64: base = 0'u64
-  of 1'u64: base = slot.offset
-  of 2'u64: base = nodeSize(slot.node)
+  of 1'u64: base = d.offset
+  of 2'u64: base = nodeSize(d.node)
   else: return fsBadArgument
   if base > MaxFsSeekOffset:
     return fsBadArgument
@@ -933,13 +984,13 @@ proc fsSeekForTask*(owner: TaskId, fd: int, offset: int64, whence: uint64,
     let add = uint64(offset)
     if add > MaxFsSeekOffset - base:
       return fsBadArgument
-    slot.offset = base + add
+    d.offset = base + add
   else:
     let neg = uint64(-(offset + 1'i64)) + 1'u64
     if neg > base:
       return fsBadArgument
-    slot.offset = base - neg
-  outOff = slot.offset
+    d.offset = base - neg
+  outOff = d.offset
   fsOk
 
 proc fsMkdirForTask*(owner: TaskId, path: ptr uint8,
@@ -992,12 +1043,12 @@ proc fsUnlinkForTask*(owner: TaskId, path: ptr uint8,
 
 proc fsRollbackForTask*(owner: TaskId, fd: int, amount: uint64): FsError =
   ## Undo an offset advance when a staged user copy faults before completion.
-  if not validSlot(owner, fd):
+  let d = descForSlot(owner, fd)
+  if d.isNil:
     return fsBadHandle
-  let slot = addr openSlots[int(owner)][fd]
-  if amount > slot.offset:
+  if amount > d.offset:
     return fsBadArgument
-  slot.offset = slot.offset - amount
+  d.offset = d.offset - amount
   fsOk
 
 type
@@ -1132,16 +1183,16 @@ proc fillDirEntryData(dst: ptr uint8, child: DirChild) =
 proc fsGetDentsForTask*(owner: TaskId, fd: int, dst: ptr uint8,
     maxEntries: uint64, outCount: var uint64): FsError =
   outCount = 0'u64
-  if not validSlot(owner, fd):
+  let d = descForSlot(owner, fd)
+  if d.isNil:
     return fsBadHandle
-  let slot = addr openSlots[int(owner)][fd]
-  if slot.node == -1:
+  if d.node == -1:
     discard
-  elif isWritableNode(slot.node):
-    if not fs2EntryIsDir(writableIndex(slot.node)):
+  elif isWritableNode(d.node):
+    if not fs2EntryIsDir(writableIndex(d.node)):
       return fsNotDir
-  elif slot.node < 0 or slot.node >= entryCountValue or
-      entryType(archiveBase, slot.node) != EntryTypeDir:
+  elif d.node < 0 or d.node >= entryCountValue or
+      entryType(archiveBase, d.node) != EntryTypeDir:
     return fsNotDir
   var limit = maxEntries
   if limit > uint64(MaxDirBatch):
@@ -1152,7 +1203,7 @@ proc fsGetDentsForTask*(owner: TaskId, fd: int, dst: ptr uint8,
     return fsBadArgument
   var children: array[MaxMergedChildren, DirChild]
   var count = 0
-  collectChildren(slot.node, children, count)
+  collectChildren(d.node, children, count)
   # Deterministic lexical order across both layers.
   for i in 1 ..< count:
     var j = i
@@ -1164,7 +1215,7 @@ proc fsGetDentsForTask*(owner: TaskId, fd: int, dst: ptr uint8,
   var childPos = 0'u64
   var written = 0'u64
   for i in 0 ..< count:
-    if childPos >= slot.offset and written < limit:
+    if childPos >= d.offset and written < limit:
       let entryDst = cast[ptr uint8](cast[uint64](dst) +
         written * uint64(DirEntrySize))
       fillDirEntryData(entryDst, children[i])
@@ -1172,7 +1223,7 @@ proc fsGetDentsForTask*(owner: TaskId, fd: int, dst: ptr uint8,
     childPos = childPos + 1'u64
     if written == limit:
       break
-  slot.offset = slot.offset + written
+  d.offset = d.offset + written
   outCount = written
   fsOk
 
@@ -1181,9 +1232,39 @@ proc fsCloseAllForTask*(owner: TaskId) =
     return
   for fd in 0 ..< MaxFdsPerTask:
     let slot = addr openSlots[int(owner)][fd]
-    if slot.inUse and isWritableNode(slot.node):
-      discard fs2ReleaseEntry(writableIndex(slot.node))
-    slot[] = OpenSlot()
+    if slot.inUse:
+      let di = slot.desc
+      slot[] = OpenSlot(inUse: false, desc: -1)
+      discard releaseDescription(di)
+    else:
+      slot[] = OpenSlot(inUse: false, desc: -1)
+
+proc fsForkForTask*(child, parent: TaskId): bool =
+  ## Duplicate the parent's open descriptors into a fresh child slot table.
+  ## Each copied slot increments the shared description reference count, so
+  ## offsets and unlinked-file lifetimes stay shared. On failure all child
+  ## slots are rolled back.
+  if child >= TaskId(MaxTasks) or parent >= TaskId(MaxTasks) or
+      child == parent:
+    return false
+  for fd in 0 ..< MaxFdsPerTask:
+    if openSlots[int(child)][fd].inUse:
+      return false
+  for fd in FirstFileFd ..< MaxFdsPerTask:
+    let pslot = addr openSlots[int(parent)][fd]
+    if not pslot.inUse:
+      continue
+    let di = pslot.desc
+    if not retainDescription(di):
+      for k in 0 ..< MaxFdsPerTask:
+        let cslot = addr openSlots[int(child)][k]
+        if cslot.inUse:
+          let cdi = cslot.desc
+          cslot[] = OpenSlot(inUse: false, desc: -1)
+          discard releaseDescription(cdi)
+      return false
+    openSlots[int(child)][fd] = OpenSlot(inUse: true, desc: di)
+  true
 
 proc fsOpenHandleCount*(): int =
   var count = 0
@@ -1191,4 +1272,11 @@ proc fsOpenHandleCount*(): int =
     for fd in 0 ..< MaxFdsPerTask:
       if openSlots[owner][fd].inUse:
         inc count
+  count
+
+proc fsOpenDescriptionCount*(): int =
+  var count = 0
+  for i in 0 ..< MaxOpenFilesSystem:
+    if descriptions[i].inUse:
+      inc count
   count

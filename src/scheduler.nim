@@ -123,6 +123,16 @@ proc schedPolicyLockSelection*() {.inline.} =
 proc schedPolicyId*(): SchedPolicyId {.inline.} =
   policyIdValue
 
+proc schedPolicyWeightOf*(id: TaskId): uint32 =
+  ## Current effective weight of an active task, used when forking a child.
+  if id >= TaskId(MaxTasks) or policyIdValue == spRoundRobin:
+    return TaskWeightDefault
+  let w = weightedWeight[int(id)]
+  if w == 0'u64 or w > uint64(TaskWeightMax):
+    TaskWeightDefault
+  else:
+    uint32(w)
+
 proc schedPolicyOnSpawn*(id: TaskId, weight: uint32, nowNs: uint64) =
   if id >= TaskId(MaxTasks):
     return
