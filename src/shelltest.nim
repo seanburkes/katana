@@ -163,7 +163,8 @@ proc testCwdModel() =
     fail("root-clamped chdir failed")
   expectCwd(owner, "/")
   var fd = 0
-  if openLit(owner, "data/hello.txt", fd) != fsOk or fd < FirstFileFd:
+  if openLit(owner, "data/hello.txt", fd) != fsOk or fd < 0 or
+      fd >= MaxFdsPerTask:
     fail("cwd-relative open failed")
   if fsCloseForTask(owner, fd) != fsOk:
     fail("cwd-relative open close failed")

@@ -326,6 +326,10 @@ test-fork:
 test-terminal:
     @tools/boot/test-terminal.sh
 
+# Build and boot terminal-descriptor, dup/dup2, and shell-redirection tests.
+test-fd:
+    @tools/boot/test-fd.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

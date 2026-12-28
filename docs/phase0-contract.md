@@ -117,10 +117,11 @@ The flags are load-bearing:
   (standard CGA-style 0..7 plus bright 8..15; default fg=15 white, bg=0 black).
   Console initialization is explicit and task-context only; normal boot
   initializes it before `/bin/init` spawns. `SYS_WRITE` routes user output
-  through `consoleWriteTerminalChar`: framebuffer glyphs plus a byte-exact COM1
-  mirror when framebuffer mode is active, or serial-only once when
-  uninitialized/serial fallback. Kernel boot/panic diagnostics stay direct on
-  COM1.
+  through descriptor 1's terminal/file binding; terminal writes use
+  `src/tty.nim` -> `consoleWriteTerminalChar`: framebuffer glyphs plus a
+  byte-exact COM1 mirror when framebuffer mode is active, or serial-only once
+  when uninitialized/serial fallback. Kernel boot/panic diagnostics stay direct
+  on COM1.
 - **Bounded ANSI/VT control sequences:** `src/ansi.nim` is a pure allocation-free
   byte-fed state machine (ground, ESC, CSI, CSI-discard, OSC/DCS ignore with
   BEL/ST terminators). CSI sequences support digits, `;` parameters (max 8,
@@ -212,10 +213,12 @@ The flags are load-bearing:
   preserves NX/cache/user permissions, invalidates the TLB, and releases the
   old reference; allocation failure leaves the mapping unchanged and terminates
   the faulting task. Non-COW read-only/absent faults remain fatal. Open file
-  descriptors point to fixed-capacity shared open-file descriptions with
-  reference counts (30 maximum descriptions); fork duplicates the parent's
-  descriptor slots and shares offsets and unlinked-file tombstone lifetime,
-  with FS2 entry release at the last description close. Audit counters track
+  descriptors point to fixed-capacity shared descriptions with reference
+  counts (`MaxOpenFilesSystem = 48`, one entry per task/fd slot); each
+  description is either a terminal endpoint or a file (node/offset/access),
+  and fork duplicates the parent's full 0..7 table and shares file offsets and
+  unlinked-file tombstone lifetime, with FS2 entry release at the last
+  description close. Audit counters track
   `forks`, `forkFaults`, `cowBreaks`, and `cowFaults`. `SYS_EXEC` still keeps
   the descriptor table, and destroying an old image releases only its
   references so a parent or sibling keeps shared frames alive.
@@ -233,21 +236,27 @@ The flags are load-bearing:
 - **Read-only initramfs and VFS:** `tools/boot/build-initramfs.sh` packs a
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
-  `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`.
-  `src/fs.nim` validates the whole image before publishing it, normalizes
-  kernel-copied user paths (`.`, `..`, duplicate/trailing slashes), and exposes
-  a fixed per-task descriptor table (`MaxFdsPerTask = 8`) whose live slots
-  reference shared open-file descriptions (`MaxOpenFilesSystem = 30`).
-  Descriptors 0/1/2 are reserved for stdin/stdout/stderr console slots; archive
-  files allocate descriptors 3..7 (`MaxOpenFilesPerTask = 5`). The table
-  supports `SYS_OPEN`/`SYS_READ`/`SYS_CLOSE`/`SYS_STAT`/`SYS_GETDENTS` and
-  4 KiB/16-entry `MaxDirBatch` kernel bounce buffers. Each task owns a
-  canonical cwd path inherited from its parent and reset on reap; relative
-  paths resolve against the cwd and absolute paths against the archive root,
-  with `SYS_CHDIR` (11) and `SYS_GETCWD` (12) as the path state interface. Task
-  termination releases its descriptor references; children of exiting tasks
-  reparent to task 0, and the kernel idle loop reaps finished orphaned user
-  tasks with an `orphanReaps` audit counter.
+  `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
+  (16 entries including `/bin/fdprobe`). `src/fs.nim` validates the whole image
+  before publishing it, normalizes kernel-copied user paths (`.`, `..`,
+  duplicate/trailing slashes), and owns the unified bounded per-task
+  descriptor table (`MaxFdsPerTask = 8`) whose slots reference shared
+  descriptions (`MaxOpenFilesSystem = MaxTasks * MaxFdsPerTask = 48`). Every
+  new ring-3 task is initialized with terminal descriptors 0 = readable,
+  1/2 = writable; `SYS_OPEN` allocates the lowest free slot in 0..7, and
+  duplicate/fork/close are reference-counted. `SYS_READ`/`SYS_WRITE`/
+  `SYS_FWRITE`/`SYS_CLOSE`/`SYS_SEEK`/`SYS_GETDENTS` validate descriptor
+  kind/access: wrong kind returns `EINVAL` and closed/wrong-access slots
+  return `EBADF`. `SYS_DUP` (19) and `SYS_DUP2` (20) share descriptions with
+  standard lowest-free/close-target/self-no-op semantics; audit counters track
+  `dups`, `dup2s`, and `dupFaults`. The table supports `SYS_STAT` and 4 KiB/
+  16-entry `MaxDirBatch` kernel bounce buffers. Each task owns a canonical cwd
+  path inherited from its parent and reset on reap; relative paths resolve
+  against the cwd and absolute paths against the archive root, with
+  `SYS_CHDIR` (11) and `SYS_GETCWD` (12) as the path state interface. Task
+  termination/reap releases all descriptor references exactly once; children
+  of exiting tasks reparent to task 0, and the kernel idle loop reaps finished
+  orphaned user tasks with an `orphanReaps` audit counter.
 - **Console input, keyboard, I/O APIC, and init:** `src/acpi.nim` captures the
   first MADT I/O APIC address/GSI base and retains up to 16 Interrupt Source
   Override records (bus/source IRQ/GSI/flags, validating polarity/trigger and
@@ -273,15 +282,20 @@ The flags are load-bearing:
   leaves the COM1 shell usable; audit counters report ready/error/IRQ/byte/
   scancode/drop state. `src/consoleinput.nim` keeps source-tagged counters
   (`rxIrqs`/`rxBytes` for COM1, `keyboardIrqs`/`keyboardBytes`/`keyboardScancodes`/
-  `keyboardDrops` for PS/2) and mixed FIFO ordering. `SYS_READ` on fd 0 blocks
-  by rewinding RIP to `int $0x80` and retrying when either IRQ wakes the task;
-  bytes are peeked and consumed only after `copyToUser` succeeds. Normal boot
+  `keyboardDrops` for PS/2) and mixed FIFO ordering. `src/tty.nim` presents
+  the single system terminal device to descriptors: readable terminal reads
+  peek/consume the same ring and block by rewinding RIP to `int $0x80` until
+  either IRQ wakes the task; bytes are consumed only after `copyToUser`
+  succeeds. Writable terminal writes go through the terminal sink. Normal boot
   initializes the framebuffer console and input paths, selects round-robin,
   spawns `/bin/init` from the initramfs as a child of task 0, yields into it,
   and enters a yield/reap/`sti; hlt` idle loop. The initramfs ships a
   freestanding C shell fixture (`tools/fixtures/init.c`) compiled with
-  `-mcmodel=large` and the `int $0x80` ABI; its terminal is now both the
-  framebuffer console and COM1 mirror, with PS/2 + COM1 input.
+  `-mcmodel=large` and the `int $0x80` ABI; its terminal is both the
+  framebuffer console and COM1 mirror, with PS/2 + COM1 input. The shell adds
+  `> <path>` stdout redirection using `dup`/`dup2`: builtins save/restore fd 1,
+  and redirected `run` uses fork + dup2 + exec + wait while unredirected `run`
+  keeps the `SYS_SPAWN` path. `/bin/fdprobe` exercises descriptors directly.
 - **QEMU monitor test seam:** `tools/boot/run-qemu.sh` keeps `-monitor none` by
   default and accepts `KATANA_QEMU_MONITOR` to attach a monitor URL (for example
   a Unix socket). `tools/boot/qemu_monitor.py` sends bounded HMP `sendkey` and
@@ -292,8 +306,9 @@ The flags are load-bearing:
   `tools/boot/run-qemu.sh` attaches it as a second `virtio-blk` drive.
   `src/blockdev.nim` selects the data disk by capacity (32768 sectors) and
   capacity-probes PCI before `virtioBlkInit` in poll mode; storage is mounted
-  only on normal boot, the shell test, `KatanaFs2Test`, `KatanaExecTest`, and
-  `KatanaForkTest`, after all compile-selected self-test branches so existing
+  only on normal boot, the shell test, `KatanaFs2Test`, `KatanaExecTest`,
+  `KatanaForkTest`, and `KatanaFdTest`, after all compile-selected self-test
+  branches so existing
   DMA-lease and queue baselines are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
   sector size, total sectors, entry capacity/size, area offsets, data count),
   32 fixed 128-byte path entries (kind, pathLen, size, contiguous extent
@@ -308,8 +323,10 @@ The flags are load-bearing:
   descriptor closes or terminates. `SYS_OPEN` supports access bits 1/2 plus
   create/truncate flags (flag 0 remains read-only); `SYS_FWRITE` (13),
   `SYS_SEEK` (14), `SYS_MKDIR` (15), and `SYS_UNLINK` (16) are added while the
-  old stdout `SYS_WRITE` ABI is unchanged. The initramfs shell adds `mkdir`,
-  `cp`, `rm`, and `cat`, then later `exec` on top of the file-backed loader.
+  old stdout (`fd 1`) `SYS_WRITE` ABI is unchanged, while `SYS_FWRITE` (13)
+  writes any writable terminal or file descriptor. The initramfs shell adds
+  `mkdir`, `cp`, `rm`, and `cat`, then later `exec` on top of the file-backed
+  loader, plus `>` stdout redirection.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -351,6 +368,23 @@ The flags are load-bearing:
   color):** deferred beyond the initial terminal. The bounded parser deliberately
   supports only the shell-friendly subset and ignores unknown sequences without
   replying on the input side; full-screen extras belong to a later slice.
+- **Keeping console fds in a separate side table:** rejected. A descriptor
+  whose kind lives in the slot rather than in two or three parallel tables lets
+  `dup2` replace a file with the terminal (or vice versa) without special cases;
+  the single 0..7 table also makes `SYS_OPEN` lowest-free and fork copying
+  uniform.
+- **Putting the terminal device in a descriptor-kind wrapper with heap
+  allocation:** rejected. The one system terminal plus fixed 48-description
+  pool is enough to prove descriptor composition under `--mm:none`; multiple
+  terminals/PTY support remains deferred.
+- **Changing `SYS_WRITE` to a three-argument `write(fd, buf, len)` syscall:**
+  rejected to preserve the existing fixture ABI. `SYS_WRITE(buf, len)` writes
+  current descriptor 1, while `SYS_FWRITE(fd, buf, len)` is the generic
+  descriptor write for both terminal and file slots.
+- **Making `SYS_SPAWN` inherit the caller's descriptor table:** rejected for
+  this milestone. Existing `run` behavior expects a fresh child with default
+  terminal fds; shell redirection uses `SYS_FORK` + `SYS_DUP2` + `SYS_EXEC` +
+  `SYS_WAIT` when the child must inherit redirected descriptors.
 - **Using a polling keyboard loop or USB HID first:** rejected for this
   milestone because Q35 exposes a legacy i8042 PS/2 controller with IRQ1/GSI1
   that exercises the existing IRQ ownership and I/O APIC layers directly; USB
@@ -441,6 +475,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
+| `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |
 | `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear, raw serial mirror of `clear`/`termprobe` escape streams, and exact palette/attribute cells for `/bin/termprobe`; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |

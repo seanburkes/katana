@@ -301,8 +301,8 @@ proc testFsDescriptions() =
   if openStatic(owner0, "/work/fsmodel",
       FsOpenReadWriteAccess or FsOpenCreate or FsOpenTruncate, fd0) != fsOk:
     fail("fsmodel open failed")
-  if fd0 != FirstFileFd:
-    fail("fsmodel fd not 3")
+  if fd0 != 0:
+    fail("fsmodel fd not lowest free")
   var writeBuf: array[8, uint8]
   for i in 0 ..< 8:
     writeBuf[i] = uint8(ord("ABCDEFGH"[i]))

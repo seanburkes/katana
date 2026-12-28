@@ -14,9 +14,9 @@ cflags=(
     -mcmodel=large
 )
 
-build_one() { # name source
-    local name="$1" src="$2"
-    clang "${cflags[@]}" -c "$src" -o "$out/$name.o"
+build_one() { # name source [opt]
+    local name="$1" src="$2" opt="${3:--O2}"
+    clang "${cflags[@]}" "$opt" -c "$src" -o "$out/$name.o"
     ld.lld -nostdlib -static -z max-page-size=0x1000 -z noexecstack \
         -T tools/fixtures/elf.ld "$out/$name.o" -o "$out/$name.elf"
 }
@@ -32,8 +32,9 @@ build_one fs2probe tools/fixtures/fs2probe.c
 build_one execprobe tools/fixtures/execprobe.c
 build_one forkprobe tools/fixtures/forkprobe.c
 build_one termprobe tools/fixtures/termprobe.c
+build_one fdprobe tools/fixtures/fdprobe.c -Oz
 
-for name in child parent fault fsprobe orphan init cwdprobe fs2probe execprobe forkprobe termprobe; do
+for name in child parent fault fsprobe orphan init cwdprobe fs2probe execprobe forkprobe termprobe fdprobe; do
     elf="$out/$name.elf"
     header="$(readelf -hW "$elf")"
     grep -qE 'Class:[[:space:]]+ELF64' <<<"$header"

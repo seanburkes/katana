@@ -88,19 +88,23 @@ var
 type
   TaskFsCloseProc* = proc(owner: TaskId) {.nimcall.}
   TaskFsPairProc* = proc(child, parent: TaskId) {.nimcall.}
+  TaskFsInitProc* = proc(owner: TaskId): bool {.nimcall.}
   TaskFsForkProc* = proc(child, parent: TaskId): bool {.nimcall.}
 
 var
   taskFsCloseAll: TaskFsCloseProc = nil
   taskFsInheritCwd: TaskFsPairProc = nil
   taskFsResetCwd: TaskFsCloseProc = nil
+  taskFsInitFds: TaskFsInitProc = nil
   taskFsForkFds: TaskFsForkProc = nil
 
 proc setTaskFsHooks*(closeAll: TaskFsCloseProc, inheritCwd: TaskFsPairProc,
-    resetCwd: TaskFsCloseProc, forkFds: TaskFsForkProc) =
+    resetCwd: TaskFsCloseProc, initFds: TaskFsInitProc,
+    forkFds: TaskFsForkProc) =
   taskFsCloseAll = closeAll
   taskFsInheritCwd = inheritCwd
   taskFsResetCwd = resetCwd
+  taskFsInitFds = initFds
   taskFsForkFds = forkFds
 
 proc hookCloseAll(owner: TaskId) {.inline.} =
@@ -114,6 +118,11 @@ proc hookInheritCwd(child, parent: TaskId) {.inline.} =
 proc hookResetCwd(owner: TaskId) {.inline.} =
   if not taskFsResetCwd.isNil:
     taskFsResetCwd(owner)
+
+proc hookInitFds(owner: TaskId): bool {.inline.} =
+  if taskFsInitFds.isNil:
+    return false
+  taskFsInitFds(owner)
 
 proc hookForkFds(child, parent: TaskId): bool {.inline.} =
   if taskFsForkFds.isNil:
@@ -329,6 +338,10 @@ proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
       slot = i
       break
   if slot < 0:
+    invalidSpawnCountValue = invalidSpawnCountValue + 1'u64
+    irqUnlock(guard)
+    return 0'u32
+  if not hookInitFds(TaskId(slot)):
     invalidSpawnCountValue = invalidSpawnCountValue + 1'u64
     irqUnlock(guard)
     return 0'u32

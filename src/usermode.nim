@@ -20,8 +20,7 @@ import ./exceptions
 import ./uaccess
 import ./elf
 import ./fs
-import ./console
-import ./consoleinput
+import ./tty
 import ./tasks
 import ./scheduler
 import ./serial
@@ -50,6 +49,8 @@ const
   SysUnlink* = 16'u64
   SysExec* = 17'u64
   SysFork* = 18'u64
+  SysDup* = 19'u64
+  SysDup2* = 20'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -95,6 +96,9 @@ type
     execFaults*: uint64
     forks*: uint64
     forkFaults*: uint64
+    dups*: uint64
+    dup2s*: uint64
+    dupFaults*: uint64
     cowBreaks*: uint64
     cowFaults*: uint64
     waitBlocks*: uint64
@@ -157,6 +161,9 @@ var
   execFaultCountValue {.volatile.}: uint64 = 0
   forkCountValue {.volatile.}: uint64 = 0
   forkFaultCountValue {.volatile.}: uint64 = 0
+  dupCountValue {.volatile.}: uint64 = 0
+  dup2CountValue {.volatile.}: uint64 = 0
+  dupFaultCountValue {.volatile.}: uint64 = 0
   waitBlockCountValue {.volatile.}: uint64 = 0
   waitCountValue {.volatile.}: uint64 = 0
   waitErrorCountValue {.volatile.}: uint64 = 0
@@ -233,6 +240,9 @@ proc userAuditSnapshot*(): UserAudit =
   result.execFaults = execFaultCountValue
   result.forks = forkCountValue
   result.forkFaults = forkFaultCountValue
+  result.dups = dupCountValue
+  result.dup2s = dup2CountValue
+  result.dupFaults = dupFaultCountValue
   let cow = cowAuditSnapshot()
   result.cowBreaks = cow.breaks
   result.cowFaults = cow.failures
@@ -547,12 +557,31 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       badUserCopyCountValue = badUserCopyCountValue + 1'u64
       frame.rax = SysErrFault
       return
-    var i = 0'u64
-    while i < length:
-      discard consoleWriteTerminalChar(char(writeBounce[i]))
-      i = i + 1'u64
+    let owner = taskCurrentId()
+    var kind: FsFdKind
+    var access: uint8
+    if not fsFdInfoForTask(owner, 1, kind, access):
+      badWriteCountValue = badWriteCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    if kind == fdkTerminal:
+      if not ttyCanWrite(access):
+        badWriteCountValue = badWriteCountValue + 1'u64
+        frame.rax = SysErrNoFd
+        return
+      discard ttyWriteBytes(addr writeBounce[0], length)
+      writeCountValue = writeCountValue + 1'u64
+      frame.rax = length
+      return
+    var wrote = 0'u64
+    let err = fsWriteForTask(owner, 1, addr writeBounce[0], length, wrote)
+    if err != fsOk:
+      badWriteCountValue = badWriteCountValue + 1'u64
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
     writeCountValue = writeCountValue + 1'u64
-    frame.rax = length
+    frame.rax = wrote
   of SysExit:
     exitCountValue = exitCountValue + 1'u64
     taskTerminateCurrentInTrap(frame.rdi)
@@ -661,7 +690,22 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
     let fdVal = frame.rdi
     let bufVa = frame.rsi
     let reqLen = frame.rdx
-    if fdVal == 0'u64:
+    if fdVal >= uint64(MaxFdsPerTask):
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    let owner = taskCurrentId()
+    var kind: FsFdKind
+    var access: uint8
+    if not fsFdInfoForTask(owner, int(fdVal), kind, access):
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    if kind == fdkTerminal:
+      if not ttyCanRead(access):
+        fsErrorCountValue = fsErrorCountValue + 1'u64
+        frame.rax = SysErrNoFd
+        return
       if reqLen == 0'u64:
         frame.rax = 0'u64
         return
@@ -669,31 +713,27 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       if want > MaxUserReadBytes:
         want = MaxUserReadBytes
       var got = 0'u64
-      discard consoleInputPeek(addr readBounce[0], want, got)
+      discard ttyInputPeek(addr readBounce[0], want, got)
       if got == 0'u64:
-        # Rewind to int 0x80 so the read is retried after the serial IRQ wakes us.
+        # Rewind to int 0x80 so the read is retried after the input IRQ wakes us.
         frame.rip = frame.rip - 2'u64
         frame.rax = SysRead
-        consoleInputWaitBlocked()
-        taskBlockOnChannelInTrap(consoleWaitChannelAddr())
+        ttyInputWaitBlocked()
+        taskBlockOnChannelInTrap(ttyInputWaitChannel())
         return
       if copyToUser(bufVa, addr readBounce[0], got) != uaOk:
         badUserCopyCountValue = badUserCopyCountValue + 1'u64
         frame.rax = SysErrFault
         return
-      consoleInputConsume(got)
+      ttyInputConsume(got)
       consoleReadCountValue = consoleReadCountValue + 1'u64
       frame.rax = got
-      return
-    if fdVal < uint64(FirstFileFd) or fdVal >= uint64(MaxFdsPerTask):
-      fsErrorCountValue = fsErrorCountValue + 1'u64
-      frame.rax = SysErrNoFd
       return
     var want = reqLen
     if want > MaxUserReadBytes:
       want = MaxUserReadBytes
     var got = 0'u64
-    let err = fsReadForTask(taskCurrentId(), int(fdVal), addr readBounce[0],
+    let err = fsReadForTask(owner, int(fdVal), addr readBounce[0],
       want, got)
     if err != fsOk:
       fsErrorCountValue = fsErrorCountValue + 1'u64
@@ -703,7 +743,7 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       if copyToUser(bufVa, addr readBounce[0], got) != uaOk:
         fsErrorCountValue = fsErrorCountValue + 1'u64
         badUserCopyCountValue = badUserCopyCountValue + 1'u64
-        discard fsRollbackForTask(taskCurrentId(), int(fdVal), got)
+        discard fsRollbackForTask(owner, int(fdVal), got)
         frame.rax = SysErrFault
         return
     readCountValue = readCountValue + 1'u64
@@ -829,8 +869,7 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
     let fdVal = frame.rdi
     let bufVa = frame.rsi
     let reqLen = frame.rdx
-    if fdVal < uint64(FirstFileFd) or fdVal >= uint64(MaxFdsPerTask) or
-        reqLen > MaxUserWriteBytes:
+    if fdVal >= uint64(MaxFdsPerTask) or reqLen > MaxUserWriteBytes:
       fsErrorCountValue = fsErrorCountValue + 1'u64
       frame.rax = if reqLen > MaxUserWriteBytes: SysErrInval else: SysErrNoFd
       return
@@ -844,8 +883,30 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       badUserCopyCountValue = badUserCopyCountValue + 1'u64
       frame.rax = SysErrFault
       return
+    let owner = taskCurrentId()
+    var kind: FsFdKind
+    var access: uint8
+    if not fsFdInfoForTask(owner, int(fdVal), kind, access):
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    if kind == fdkTerminal:
+      if not ttyCanWrite(access):
+        fsErrorCountValue = fsErrorCountValue + 1'u64
+        frame.rax = SysErrNoFd
+        return
+    elif access != uint8(FsOpenWriteAccess) and
+        access != uint8(FsOpenReadWriteAccess):
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    if kind == fdkTerminal:
+      discard ttyWriteBytes(addr writeBounce[0], reqLen)
+      fileWriteCountValue = fileWriteCountValue + 1'u64
+      frame.rax = reqLen
+      return
     var wrote = 0'u64
-    let err = fsWriteForTask(taskCurrentId(), int(fdVal),
+    let err = fsWriteForTask(owner, int(fdVal),
       addr writeBounce[0], reqLen, wrote)
     if err != fsOk:
       fsErrorCountValue = fsErrorCountValue + 1'u64
@@ -857,7 +918,7 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
     let fdVal = frame.rdi
     let offset = cast[int64](frame.rsi)
     let whence = frame.rdx
-    if fdVal < uint64(FirstFileFd) or fdVal >= uint64(MaxFdsPerTask):
+    if fdVal >= uint64(MaxFdsPerTask):
       fsErrorCountValue = fsErrorCountValue + 1'u64
       frame.rax = SysErrNoFd
       return
@@ -960,6 +1021,34 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       return
     forkCountValue = forkCountValue + 1'u64
     frame.rax = uint64(childId)
+  of SysDup:
+    let oldVal = frame.rdi
+    if oldVal >= uint64(MaxFdsPerTask):
+      dupFaultCountValue = dupFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    var newFd = 0
+    let err = fsDupForTask(taskCurrentId(), int(oldVal), newFd)
+    if err != fsOk:
+      dupFaultCountValue = dupFaultCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    dupCountValue = dupCountValue + 1'u64
+    frame.rax = uint64(newFd)
+  of SysDup2:
+    let oldVal = frame.rdi
+    let newVal = frame.rsi
+    if oldVal >= uint64(MaxFdsPerTask) or newVal >= uint64(MaxFdsPerTask):
+      dupFaultCountValue = dupFaultCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    let err = fsDup2ForTask(taskCurrentId(), int(oldVal), int(newVal))
+    if err != fsOk:
+      dupFaultCountValue = dupFaultCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    dup2CountValue = dup2CountValue + 1'u64
+    frame.rax = newVal
   else:
     unknownSyscallCountValue = unknownSyscallCountValue + 1'u64
     frame.rax = SysErr

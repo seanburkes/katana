@@ -29,6 +29,9 @@ typedef unsigned char u8;
 #define SYS_MKDIR    15
 #define SYS_UNLINK   16
 #define SYS_EXEC     17
+#define SYS_FORK     18
+#define SYS_DUP      19
+#define SYS_DUP2     20
 
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -287,18 +290,108 @@ static void cmd_run(int argc, char **argv) {
     write_str("\n");
 }
 
-static void cmd_exec(int argc, char **argv) {
-    if (argc < 2) {
-        write_str("exec: usage: exec <path> [args...]\n");
-        return;
-    }
+static i64 exec_command(int argc, char **argv) {
     char *child_argv[MAX_ARGS];
     int child_argc = 0;
     for (int i = 2; i < argc && child_argc < MAX_ARGS; i++) {
         child_argv[child_argc++] = argv[i];
     }
-    i64 err = syscall3(SYS_EXEC, (u64)argv[1], (u64)child_argv,
-                       (u64)child_argc);
+    return syscall3(SYS_EXEC, (u64)argv[1], (u64)child_argv,
+                    (u64)child_argc);
+}
+
+static void cmd_exec(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("exec: usage: exec <path> [args...]\n");
+        return;
+    }
+    i64 err = exec_command(argc, argv);
+    print_error("exec", argv[1], err);
+}
+
+static int begin_redirect(const char *path, int *saved_out) {
+    *saved_out = -1;
+    if (path == 0) return 0;
+    i64 fd = syscall3(SYS_OPEN, (u64)path,
+                      O_WRONLY | O_CREAT | O_TRUNC, 0);
+    if (fd < 0) {
+        print_error(">", path, fd);
+        return -1;
+    }
+    i64 saved = syscall3(SYS_DUP, 1, 0, 0);
+    if (saved < 0) {
+        print_error("dup", 0, saved);
+        syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+        return -1;
+    }
+    i64 err = syscall3(SYS_DUP2, (u64)fd, 1, 0);
+    if (err < 0) {
+        print_error("dup2", path, err);
+        syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+        syscall3(SYS_CLOSE, (u64)saved, 0, 0);
+        return -1;
+    }
+    syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+    *saved_out = (int)saved;
+    return 0;
+}
+
+static void end_redirect(int saved_fd) {
+    if (saved_fd < 0) return;
+    syscall3(SYS_DUP2, (u64)saved_fd, 1, 0);
+    syscall3(SYS_CLOSE, (u64)saved_fd, 0, 0);
+}
+
+static void cmd_run_redirect(int argc, char **argv, const char *redir) {
+    if (argc < 2) {
+        write_str("run: usage: run <path> [args...]\n");
+        return;
+    }
+    i64 pid = syscall3(SYS_FORK, 0, 0, 0);
+    if (pid < 0) {
+        print_error("run", argv[1], pid);
+        return;
+    }
+    if (pid == 0) {
+        i64 fd = syscall3(SYS_OPEN, (u64)redir,
+                          O_WRONLY | O_CREAT | O_TRUNC, 0);
+        if (fd < 0) {
+            print_error("run", redir, fd);
+            syscall3(SYS_EXIT, 125, 0, 0);
+            for (;;) { }
+        }
+        i64 err = syscall3(SYS_DUP2, (u64)fd, 1, 0);
+        if (err < 0) {
+            print_error("run", redir, err);
+            syscall3(SYS_EXIT, 125, 0, 0);
+            for (;;) { }
+        }
+        syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+        i64 r = exec_command(argc, argv);
+        print_error("run", argv[1], r);
+        syscall3(SYS_EXIT, 127, 0, 0);
+        for (;;) { }
+    }
+    u64 status = 0;
+    i64 waited = syscall3(SYS_WAIT, (u64)pid, (u64)&status, 0);
+    if (waited < 0) {
+        print_error("run", argv[1], waited);
+        return;
+    }
+    write_str("run: exit status ");
+    write_u64(status);
+    write_str("\n");
+}
+
+static void cmd_exec_redirect(int argc, char **argv, const char *redir) {
+    if (argc < 2) {
+        write_str("exec: usage: exec <path> [args...]\n");
+        return;
+    }
+    int saved = -1;
+    if (begin_redirect(redir, &saved) != 0) return;
+    i64 err = exec_command(argc, argv);
+    end_redirect(saved);
     print_error("exec", argv[1], err);
 }
 
@@ -398,7 +491,25 @@ static void cmd_clear(void) {
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
               "rm <path> cat <path> run <path> [args...] "
-              "exec <path> [args...] echo ... clear help exit\n");
+              "exec <path> [args...] echo ... clear help exit; "
+              "append > <path> to redirect stdout\n");
+}
+
+static int parse_redirect(int *argcp, char **argv, const char **redir_out) {
+    int argc = *argcp;
+    *redir_out = 0;
+    for (int i = 1; i < argc; i++) {
+        if (str_eq(argv[i], ">")) {
+            if (i + 2 != argc) {
+                write_str("sh: redirection must be: command ... > path\n");
+                return -1;
+            }
+            *redir_out = argv[i + 1];
+            *argcp = i;
+            return 0;
+        }
+    }
+    return 0;
 }
 
 static void shell_main(void) {
@@ -410,6 +521,19 @@ static void shell_main(void) {
         if (len == 0) continue;
         int argc = tokenize(line, argv, MAX_ARGS);
         if (argc == 0) continue;
+        const char *redir = 0;
+        if (parse_redirect(&argc, argv, &redir) != 0) continue;
+        if (argc == 0) continue;
+        if (str_eq(argv[0], "run") && redir != 0) {
+            cmd_run_redirect(argc, argv, redir);
+            continue;
+        }
+        if (str_eq(argv[0], "exec") && redir != 0) {
+            cmd_exec_redirect(argc, argv, redir);
+            continue;
+        }
+        int saved = -1;
+        if (redir != 0 && begin_redirect(redir, &saved) != 0) continue;
         if (str_eq(argv[0], "pwd")) {
             cmd_pwd(argc, argv);
         } else if (str_eq(argv[0], "ls")) {
@@ -442,6 +566,7 @@ static void shell_main(void) {
             write_str(argv[0]);
             write_str("\n");
         }
+        end_redirect(saved);
     }
 }
 
