@@ -10,9 +10,18 @@
 
 import ./scheduler
 import ./serial
+import ./fs2
+import ./tasks
 
 const
   MaxFsArchiveBytes* = 128'u64 * 1024'u64
+  FsOpenWriteAccess* = 1'u64
+  FsOpenReadWriteAccess* = 2'u64
+  FsOpenAccessMask* = 3'u64
+  FsOpenCreate* = 4'u64
+  FsOpenTruncate* = 8'u64
+  MaxFsSeekOffset* = 262144'u64
+  MaxMergedChildren = 64
   MaxFsEntries* = 32
   MaxFsPathChars* = 39
   MaxFsPathBuffer* = 40
@@ -61,7 +70,15 @@ type
     fsIsDir,
     fsBadHandle,
     fsNameTooLong,
-    fsTooManyFiles
+    fsTooManyFiles,
+    fsExists,
+    fsNoSpace,
+    fsReadOnly,
+    fsFileTooBig,
+    fsPermission,
+    fsIoError,
+    fsNoDataDisk,
+    fsBadWritable
 
   FsKind* = enum
     fkFile,
@@ -76,6 +93,7 @@ type
     owner: TaskId
     node: int
     offset: uint64
+    access: uint8
 
 var
   katanaInitramfsStart {.importc: "katana_initramfs_start".}: uint8
@@ -105,6 +123,9 @@ proc bootFailFs*(err: FsError) {.noreturn.} =
   of fsDuplicatePath: discard serial.writeString("initramfs duplicate path")
   of fsBadParent: discard serial.writeString("initramfs bad parent directory")
   of fsBadDataRange: discard serial.writeString("initramfs bad data range")
+  of fsNoDataDisk: discard serial.writeString("no KATFS2 data disk")
+  of fsBadWritable: discard serial.writeString("invalid KATFS2 data disk")
+  of fsIoError: discard serial.writeString("KATFS2 I/O error")
   else: discard serial.writeString("filesystem initialization error")
   discard serial.writeString("\n")
   katanaHalt()
@@ -272,6 +293,10 @@ proc validateRaw(base: ptr uint8, length: uint64): FsError =
 proc fsValidateArchive*(image: ptr uint8, length: uint64): FsError =
   validateRaw(image, length)
 
+proc fsCloseAllForTask*(owner: TaskId)
+proc fsInheritCwdForTask*(child, parent: TaskId)
+proc fsResetCwdForTask*(owner: TaskId)
+
 proc fsInit*(): FsError =
   ## Validate and publish the embedded initramfs. A failed validation leaves
   ## the filesystem unready rather than partially accepting the archive.
@@ -285,7 +310,8 @@ proc fsInit*(): FsError =
     return err
   for owner in 0 ..< int(MaxTasks):
     for fd in 0 ..< MaxFdsPerTask:
-      openSlots[owner][fd] = OpenSlot()
+      openSlots[owner][fd] = OpenSlot(inUse: false, owner: TaskId(0),
+        node: 0, offset: 0'u64, access: 0'u8)
     cwdLens[owner] = 0
     for k in 0 ..< MaxFsPathBuffer:
       cwdPaths[owner][k] = 0'u8
@@ -293,6 +319,7 @@ proc fsInit*(): FsError =
   archiveLengthValue = length
   entryCountValue = int(rd32(start, HeaderCountOffset))
   fsReadyValue = true
+  setTaskFsHooks(fsCloseAllForTask, fsInheritCwdForTask, fsResetCwdForTask)
   fsOk
 
 proc fsReady*(): bool {.inline.} =
@@ -418,17 +445,157 @@ proc fsResolveBytes*(path: ptr uint8, pathLen: uint64,
     return nerr
   resolveNormalized(norm, normLen, outNode)
 
+proc fs2ToFsError(err: Fs2Error): FsError =
+  case err
+  of f2Ok: fsOk
+  of f2NotFound: fsNotFound
+  of f2Exists: fsExists
+  of f2IsDir: fsIsDir
+  of f2NotDir: fsNotDir
+  of f2ReadOnly: fsReadOnly
+  of f2NoSpace: fsNoSpace
+  of f2TooBig: fsFileTooBig
+  of f2BadHandle: fsBadHandle
+  of f2BadPath: fsBadPath
+  of f2NoDevice, f2InitFailed: fsNoDataDisk
+  of f2IoError, f2FlushFailed: fsIoError
+  of f2BadSuperblock, f2BadGeometry, f2BadEntry, f2DuplicatePath,
+      f2BadBitmap, f2BadExtent, f2Overlap: fsBadWritable
+  else: fsBadArgument
+
+proc writableNode(index: int): int {.inline.} =
+  -2 - index
+
+proc isWritableNode(node: int): bool {.inline.} =
+  node <= -2
+
+proc writableIndex(node: int): int {.inline.} =
+  -2 - node
+
+proc nodeIsDir(node: int): bool =
+  if node == -1:
+    return true
+  if isWritableNode(node):
+    return fs2EntryIsDir(writableIndex(node))
+  node >= 0 and node < entryCountValue and
+    entryType(archiveBase, node) == EntryTypeDir
+
+proc nodePathLen(node: int): int =
+  if isWritableNode(node):
+    fs2EntryPathLen(writableIndex(node))
+  elif node >= 0 and node < entryCountValue:
+    int(entryPathLen(archiveBase, node))
+  else:
+    0
+
+proc nodePathByte(node: int, pos: int): uint8 =
+  if isWritableNode(node):
+    fs2EntryPathByte(writableIndex(node), pos)
+  elif node >= 0 and node < entryCountValue:
+    entryPathByte(archiveBase, node, pos)
+  else:
+    0'u8
+
+proc nodeSize(node: int): uint64 =
+  if isWritableNode(node):
+    fs2EntrySize(writableIndex(node))
+  elif node >= 0 and node < entryCountValue and
+      entryType(archiveBase, node) == EntryTypeFile:
+    entryDataLen(archiveBase, node)
+  else:
+    0'u64
+
+proc resolveOverlayNormalized(norm: var array[MaxFsPathBuffer, uint8],
+    normLen: int, outNode: var int): FsError =
+  outNode = -1
+  if not fsReadyValue:
+    return fsInvalidArchive
+  if normLen == 0:
+    return fsOk
+  var pos = 0
+  while pos < normLen:
+    var stop = pos
+    while stop < normLen and norm[stop] != uint8(ord('/')):
+      inc stop
+    var node = -1
+    var found = false
+    if fs2Mounted():
+      var widx = -1
+      let ferr = fs2FindPath(addr norm[0], stop, widx)
+      if ferr == f2Ok:
+        node = writableNode(widx)
+        found = true
+      elif ferr != f2NotFound:
+        return fs2ToFsError(ferr)
+    if not found:
+      let aidx = findEntryPath(archiveBase, entryCountValue, addr norm[0],
+        stop)
+      if aidx >= 0:
+        node = aidx
+        found = true
+    if not found:
+      return fsNotFound
+    if stop < normLen:
+      if not nodeIsDir(node):
+        return fsNotDir
+    else:
+      outNode = node
+      return fsOk
+    pos = stop + 1
+  fsNotFound
+
 proc fsResolveForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
     outNode: var int): FsError =
-  ## Resolve a path against the task's working directory. Absolute paths start
-  ## at the archive root; relative paths are joined to the task's cwd first.
+  ## Resolve a path against the task's working directory over the writable
+  ## overlay and initramfs fallback.
   outNode = -1
   var norm: array[MaxFsPathBuffer, uint8]
   var normLen = 0
   let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
   if nerr != fsOk:
     return nerr
-  resolveNormalized(norm, normLen, outNode)
+  resolveOverlayNormalized(norm, normLen, outNode)
+
+proc checkParentDir(norm: var array[MaxFsPathBuffer, uint8],
+    normLen: int): FsError =
+  var lastSlash = -1
+  for k in 0 ..< normLen:
+    if norm[k] == uint8(ord('/')):
+      lastSlash = k
+  if lastSlash < 0:
+    return fsOk
+  var parentNode = -1
+  let perr = resolveOverlayNormalized(norm, lastSlash, parentNode)
+  if perr != fsOk:
+    return perr
+  if not nodeIsDir(parentNode):
+    return fsNotDir
+  fsOk
+
+proc fsMountWritable*(): FsError =
+  if not fsReadyValue:
+    return fsInvalidArchive
+  if fs2Mounted():
+    return fsOk
+  let err = fs2Mount()
+  if err != f2Ok:
+    return fs2ToFsError(err)
+  var temp: array[MaxFsPathBuffer, uint8]
+  for i in 0 ..< Fs2MaxEntries:
+    if not fs2EntryIsLive(i):
+      continue
+    let plen = fs2EntryPathLen(i)
+    var lastSlash = -1
+    for k in 0 ..< plen:
+      temp[k] = fs2EntryPathByte(i, k)
+      if temp[k] == uint8(ord('/')):
+        lastSlash = k
+    if lastSlash >= 0:
+      var pnode = -1
+      let rerr = resolveOverlayNormalized(temp, lastSlash, pnode)
+      if rerr != fsOk or not nodeIsDir(pnode):
+        return fsBadWritable
+  fsOk
 
 proc fsNodeStat*(node: int, outStat: var FsStat): FsError
 
@@ -442,7 +609,7 @@ proc fsChdirForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64): FsError =
   if nerr != fsOk:
     return nerr
   var node = -1
-  let rerr = resolveNormalized(norm, normLen, node)
+  let rerr = resolveOverlayNormalized(norm, normLen, node)
   if rerr != fsOk:
     return rerr
   var stat: FsStat
@@ -503,6 +670,20 @@ proc fsNodeStat*(node: int, outStat: var FsStat): FsError =
     outStat.kind = fkDir
     outStat.size = 0'u64
     return fsOk
+  if isWritableNode(node):
+    let idx = writableIndex(node)
+    if idx < 0 or idx >= Fs2MaxEntries:
+      return fsNotFound
+    let kind = fs2EntryKind(idx)
+    if kind == 0'u32 or kind == 4'u32:
+      return fsNotFound
+    if kind == 2'u32:
+      outStat.kind = fkDir
+      outStat.size = 0'u64
+    else:
+      outStat.kind = fkFile
+      outStat.size = fs2EntrySize(idx)
+    return fsOk
   if node < 0 or node >= entryCountValue:
     return fsNotFound
   if entryType(archiveBase, node) == EntryTypeDir:
@@ -517,6 +698,8 @@ proc fsNodeData*(node: int, outPtr: var ptr uint8,
     outLen: var uint64): FsError =
   if not fsReadyValue:
     return fsInvalidArchive
+  if isWritableNode(node) or node == -1:
+    return fsBadArgument
   if node < 0 or node >= entryCountValue:
     return fsNotFound
   if entryType(archiveBase, node) == EntryTypeDir:
@@ -531,31 +714,90 @@ proc validSlot(owner: TaskId, fd: int): bool {.inline.} =
     openSlots[int(owner)][fd].inUse and
     openSlots[int(owner)][fd].owner == owner
 
+proc freeSlotFor(owner: TaskId): int =
+  for fd in FirstFileFd ..< MaxFdsPerTask:
+    if not openSlots[int(owner)][fd].inUse:
+      return fd
+  -1
+
 proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
-    outFd: var int): FsError =
+    outFd: var int, flags: uint64 = 0'u64): FsError =
   outFd = -1
   if owner >= TaskId(MaxTasks):
     return fsBadHandle
+  let access = flags and FsOpenAccessMask
+  if access == 3'u64 or
+      (flags and not (FsOpenAccessMask or FsOpenCreate or
+        FsOpenTruncate)) != 0'u64:
+    return fsBadArgument
+  if (flags and FsOpenTruncate) != 0'u64 and access == 0'u64:
+    return fsBadArgument
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
+  if nerr != fsOk:
+    return nerr
   var node = -1
-  let err = fsResolveForTask(owner, path, pathLen, node)
-  if err != fsOk:
-    return err
-  var slot = -1
-  for fd in FirstFileFd ..< MaxFdsPerTask:
-    if not openSlots[int(owner)][fd].inUse:
-      slot = fd
-      break
+  let rerr = resolveOverlayNormalized(norm, normLen, node)
+  if rerr != fsOk and rerr != fsNotFound:
+    return rerr
+  let exists = rerr == fsOk
+  let slot = freeSlotFor(owner)
   if slot < 0:
     return fsTooManyFiles
+  if exists:
+    if normLen == 0:
+      if access != 0'u64 or (flags and FsOpenTruncate) != 0'u64:
+        return fsIsDir
+      if (flags and FsOpenCreate) != 0'u64:
+        return fsExists
+    else:
+      if (flags and FsOpenTruncate) != 0'u64:
+        if nodeIsDir(node):
+          return fsIsDir
+        if not isWritableNode(node):
+          return fsReadOnly
+        let terr = fs2TruncateEntry(writableIndex(node))
+        if terr != f2Ok:
+          return fs2ToFsError(terr)
+      if nodeIsDir(node):
+        if access != 0'u64:
+          return fsIsDir
+        if (flags and FsOpenCreate) != 0'u64:
+          return fsExists
+      else:
+        if access != 0'u64 and not isWritableNode(node):
+          return fsReadOnly
+  else:
+    if (flags and FsOpenCreate) == 0'u64:
+      return fsNotFound
+    if not fs2Mounted():
+      return fsReadOnly
+    let perr = checkParentDir(norm, normLen)
+    if perr != fsOk:
+      return perr
+    var widx = -1
+    let cerr = fs2CreateEntry(addr norm[0], normLen, 1'u32, widx)
+    if cerr != f2Ok:
+      return fs2ToFsError(cerr)
+    node = writableNode(widx)
+  if isWritableNode(node):
+    fs2RetainEntry(writableIndex(node))
   openSlots[int(owner)][slot] = OpenSlot(inUse: true, owner: owner,
-    node: node, offset: 0'u64)
+    node: node, offset: 0'u64, access: uint8(access))
   outFd = slot
   fsOk
 
 proc fsCloseForTask*(owner: TaskId, fd: int): FsError =
   if not validSlot(owner, fd):
     return fsBadHandle
-  openSlots[int(owner)][fd] = OpenSlot()
+  let slot = addr openSlots[int(owner)][fd]
+  var releaseErr = f2Ok
+  if isWritableNode(slot.node):
+    releaseErr = fs2ReleaseEntry(writableIndex(slot.node))
+  slot[] = OpenSlot()
+  if releaseErr != f2Ok:
+    return fs2ToFsError(releaseErr)
   fsOk
 
 proc fsReadForTask*(owner: TaskId, fd: int, dst: ptr uint8,
@@ -564,17 +806,31 @@ proc fsReadForTask*(owner: TaskId, fd: int, dst: ptr uint8,
   if not validSlot(owner, fd):
     return fsBadHandle
   let slot = addr openSlots[int(owner)][fd]
-  if slot.node == -1 or entryType(archiveBase, slot.node) == EntryTypeDir:
+  if slot.access == 1'u8:
+    return fsBadHandle
+  var want = maxLen
+  if want > MaxFsReadChunk:
+    want = MaxFsReadChunk
+  if isWritableNode(slot.node):
+    let err = fs2ReadEntry(writableIndex(slot.node), slot.offset, dst, want,
+      outN)
+    if err != f2Ok:
+      return fs2ToFsError(err)
+    slot.offset = slot.offset + outN
+    return fsOk
+  if slot.node == -1 or
+      (slot.node >= 0 and slot.node < entryCountValue and
+       entryType(archiveBase, slot.node) == EntryTypeDir):
     return fsIsDir
+  if slot.node < 0 or slot.node >= entryCountValue:
+    return fsBadHandle
   let size = entryDataLen(archiveBase, slot.node)
   if slot.offset >= size:
     return fsOk
-  var n = maxLen
+  var n = want
   let available = size - slot.offset
   if n > available:
     n = available
-  if n > MaxFsReadChunk:
-    n = MaxFsReadChunk
   if n == 0'u64:
     return fsOk
   if dst.isNil:
@@ -591,6 +847,102 @@ proc fsReadForTask*(owner: TaskId, fd: int, dst: ptr uint8,
   outN = n
   fsOk
 
+proc fsWriteForTask*(owner: TaskId, fd: int, src: ptr uint8,
+    length: uint64, outN: var uint64): FsError =
+  outN = 0'u64
+  if not validSlot(owner, fd):
+    return fsBadHandle
+  let slot = addr openSlots[int(owner)][fd]
+  if slot.access != 1'u8 and slot.access != 2'u8:
+    return fsBadHandle
+  if not isWritableNode(slot.node):
+    if slot.node == -1 or nodeIsDir(slot.node):
+      return fsIsDir
+    return fsReadOnly
+  let err = fs2WriteEntry(writableIndex(slot.node), slot.offset, src, length,
+    outN)
+  if err != f2Ok:
+    return fs2ToFsError(err)
+  slot.offset = slot.offset + outN
+  fsOk
+
+proc fsSeekForTask*(owner: TaskId, fd: int, offset: int64, whence: uint64,
+    outOff: var uint64): FsError =
+  outOff = 0'u64
+  if not validSlot(owner, fd):
+    return fsBadHandle
+  let slot = addr openSlots[int(owner)][fd]
+  if nodeIsDir(slot.node) or slot.node == -1:
+    return fsIsDir
+  var base = 0'u64
+  case whence
+  of 0'u64: base = 0'u64
+  of 1'u64: base = slot.offset
+  of 2'u64: base = nodeSize(slot.node)
+  else: return fsBadArgument
+  if base > MaxFsSeekOffset:
+    return fsBadArgument
+  if offset >= 0'i64:
+    let add = uint64(offset)
+    if add > MaxFsSeekOffset - base:
+      return fsBadArgument
+    slot.offset = base + add
+  else:
+    let neg = uint64(-(offset + 1'i64)) + 1'u64
+    if neg > base:
+      return fsBadArgument
+    slot.offset = base - neg
+  outOff = slot.offset
+  fsOk
+
+proc fsMkdirForTask*(owner: TaskId, path: ptr uint8,
+    pathLen: uint64): FsError =
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
+  if nerr != fsOk:
+    return nerr
+  if normLen == 0:
+    return fsExists
+  var node = -1
+  let rerr = resolveOverlayNormalized(norm, normLen, node)
+  if rerr == fsOk:
+    return fsExists
+  if rerr != fsNotFound:
+    return rerr
+  if not fs2Mounted():
+    return fsReadOnly
+  let perr = checkParentDir(norm, normLen)
+  if perr != fsOk:
+    return perr
+  var widx = -1
+  let cerr = fs2CreateEntry(addr norm[0], normLen, 2'u32, widx)
+  if cerr != f2Ok:
+    return fs2ToFsError(cerr)
+  fsOk
+
+proc fsUnlinkForTask*(owner: TaskId, path: ptr uint8,
+    pathLen: uint64): FsError =
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
+  if nerr != fsOk:
+    return nerr
+  if normLen == 0:
+    return fsIsDir
+  var node = -1
+  let rerr = resolveOverlayNormalized(norm, normLen, node)
+  if rerr != fsOk:
+    return rerr
+  if not isWritableNode(node):
+    return fsReadOnly
+  if nodeIsDir(node):
+    return fsIsDir
+  let uerr = fs2UnlinkEntry(writableIndex(node))
+  if uerr != f2Ok:
+    return fs2ToFsError(uerr)
+  fsOk
+
 proc fsRollbackForTask*(owner: TaskId, fd: int, amount: uint64): FsError =
   ## Undo an offset advance when a staged user copy faults before completion.
   if not validSlot(owner, fd):
@@ -601,48 +953,131 @@ proc fsRollbackForTask*(owner: TaskId, fd: int, amount: uint64): FsError =
   slot.offset = slot.offset - amount
   fsOk
 
-proc isDirectChild(dirNode, index: int): bool =
-  let plen = int(entryPathLen(archiveBase, index))
-  if dirNode == -1:
-    for k in 0 ..< plen:
-      if entryPathByte(archiveBase, index, k) == uint8(ord('/')):
-        return false
-    return true
-  let parentLen = int(entryPathLen(archiveBase, dirNode))
-  if plen <= parentLen + 1:
-    return false
-  for k in 0 ..< parentLen:
-    if entryPathByte(archiveBase, index, k) !=
-        entryPathByte(archiveBase, dirNode, k):
-      return false
-  if entryPathByte(archiveBase, index, parentLen) != uint8(ord('/')):
-    return false
-  for k in parentLen + 1 ..< plen:
-    if entryPathByte(archiveBase, index, k) == uint8(ord('/')):
-      return false
-  true
+type
+  DirChild = object
+    kind: uint64
+    nameLen: int
+    name: array[48, uint8]
+
+proc childNameLess(a, b: DirChild): bool =
+  let n = min(a.nameLen, b.nameLen)
+  for i in 0 ..< n:
+    if a.name[i] != b.name[i]:
+      return a.name[i] < b.name[i]
+  a.nameLen < b.nameLen
+
+proc addMergedChild(children: var array[MaxMergedChildren, DirChild],
+    count: var int, kind: uint64, name: array[48, uint8], nameLen: int) =
+  for i in 0 ..< count:
+    if children[i].nameLen == nameLen:
+      var same = true
+      for k in 0 ..< nameLen:
+        if children[i].name[k] != name[k]:
+          same = false
+          break
+      if same:
+        children[i].kind = kind
+        return
+  if count < MaxMergedChildren:
+    children[count] = DirChild(kind: kind, nameLen: nameLen)
+    for k in 0 ..< nameLen:
+      children[count].name[k] = name[k]
+    inc count
+
+proc collectChildren(dirNode: int,
+    children: var array[MaxMergedChildren, DirChild], count: var int) =
+  var dirPath: array[MaxFsPathBuffer, uint8]
+  var dirLen = 0
+  if dirNode != -1:
+    dirLen = nodePathLen(dirNode)
+    for k in 0 ..< dirLen:
+      dirPath[k] = nodePathByte(dirNode, k)
+  var nameBuf: array[48, uint8]
+
+  for i in 0 ..< entryCountValue:
+    let plen = int(entryPathLen(archiveBase, i))
+    var nameStart = 0
+    var ok = true
+    if dirNode == -1:
+      nameStart = 0
+      for k in 0 ..< plen:
+        if entryPathByte(archiveBase, i, k) == uint8(ord('/')):
+          ok = false
+          break
+    else:
+      if plen <= dirLen + 1:
+        ok = false
+      if ok:
+        for k in 0 ..< dirLen:
+          if entryPathByte(archiveBase, i, k) != dirPath[k]:
+            ok = false
+            break
+      if ok and entryPathByte(archiveBase, i, dirLen) != uint8(ord('/')):
+        ok = false
+      if ok:
+        nameStart = dirLen + 1
+        for k in nameStart ..< plen:
+          if entryPathByte(archiveBase, i, k) == uint8(ord('/')):
+            ok = false
+            break
+    if ok:
+      let nameLen = plen - nameStart
+      for k in 0 ..< nameLen:
+        nameBuf[k] = entryPathByte(archiveBase, i, nameStart + k)
+      let kind = if entryType(archiveBase, i) == EntryTypeDir: 2'u64
+        else: 1'u64
+      addMergedChild(children, count, kind, nameBuf, nameLen)
+
+  if fs2Mounted():
+    for i in 0 ..< Fs2MaxEntries:
+      if not fs2EntryIsLive(i):
+        continue
+      let plen = fs2EntryPathLen(i)
+      var nameStart = 0
+      var ok = true
+      if dirNode == -1:
+        nameStart = 0
+        for k in 0 ..< plen:
+          if fs2EntryPathByte(i, k) == uint8(ord('/')):
+            ok = false
+            break
+      else:
+        if plen <= dirLen + 1:
+          ok = false
+        if ok:
+          for k in 0 ..< dirLen:
+            if fs2EntryPathByte(i, k) != dirPath[k]:
+              ok = false
+              break
+        if ok and fs2EntryPathByte(i, dirLen) != uint8(ord('/')):
+          ok = false
+        if ok:
+          nameStart = dirLen + 1
+          for k in nameStart ..< plen:
+            if fs2EntryPathByte(i, k) == uint8(ord('/')):
+              ok = false
+              break
+      if ok:
+        let nameLen = plen - nameStart
+        if nameLen > 0 and nameLen <= 48:
+          for k in 0 ..< nameLen:
+            nameBuf[k] = fs2EntryPathByte(i, nameStart + k)
+          let kind = if fs2EntryIsDir(i): 2'u64 else: 1'u64
+          addMergedChild(children, count, kind, nameBuf, nameLen)
 
 proc put64Wire(dst: var array[DirEntrySize, uint8], off: int,
     value: uint64) =
   for b in 0 ..< 8:
     dst[off + b] = uint8((value shr (b * 8)) and 0xFF'u64)
 
-proc fillDirEntry(dst: ptr uint8, index: int) =
+proc fillDirEntryData(dst: ptr uint8, child: DirChild) =
   var wire: array[DirEntrySize, uint8]
   for i in 0 ..< DirEntrySize:
     wire[i] = 0'u8
-  let plen = int(entryPathLen(archiveBase, index))
-  var nameStart = 0
-  for k in 0 ..< plen:
-    if entryPathByte(archiveBase, index, k) == uint8(ord('/')):
-      nameStart = k + 1
-  let nameLen = plen - nameStart
-  let kind = if entryType(archiveBase, index) == EntryTypeDir: 2'u64
-    else: 1'u64
-  put64Wire(wire, 0, kind)
-  put64Wire(wire, 8, uint64(nameLen))
-  for k in 0 ..< nameLen:
-    wire[16 + k] = entryPathByte(archiveBase, index, nameStart + k)
+  put64Wire(wire, 0, child.kind)
+  put64Wire(wire, 8, uint64(child.nameLen))
+  for k in 0 ..< child.nameLen:
+    wire[16 + k] = child.name[k]
   let d = cast[ptr UncheckedArray[uint8]](dst)
   for i in 0 ..< DirEntrySize:
     d[i] = wire[i]
@@ -653,7 +1088,13 @@ proc fsGetDentsForTask*(owner: TaskId, fd: int, dst: ptr uint8,
   if not validSlot(owner, fd):
     return fsBadHandle
   let slot = addr openSlots[int(owner)][fd]
-  if slot.node >= 0 and entryType(archiveBase, slot.node) != EntryTypeDir:
+  if slot.node == -1:
+    discard
+  elif isWritableNode(slot.node):
+    if not fs2EntryIsDir(writableIndex(slot.node)):
+      return fsNotDir
+  elif slot.node < 0 or slot.node >= entryCountValue or
+      entryType(archiveBase, slot.node) != EntryTypeDir:
     return fsNotDir
   var limit = maxEntries
   if limit > uint64(MaxDirBatch):
@@ -662,18 +1103,28 @@ proc fsGetDentsForTask*(owner: TaskId, fd: int, dst: ptr uint8,
     return fsOk
   if dst.isNil:
     return fsBadArgument
+  var children: array[MaxMergedChildren, DirChild]
+  var count = 0
+  collectChildren(slot.node, children, count)
+  # Deterministic lexical order across both layers.
+  for i in 1 ..< count:
+    var j = i
+    while j > 0 and childNameLess(children[j], children[j - 1]):
+      let tmp = children[j - 1]
+      children[j - 1] = children[j]
+      children[j] = tmp
+      dec j
   var childPos = 0'u64
   var written = 0'u64
-  for i in 0 ..< entryCountValue:
-    if isDirectChild(slot.node, i):
-      if childPos >= slot.offset and written < limit:
-        let entryDst = cast[ptr uint8](cast[uint64](dst) +
-          written * uint64(DirEntrySize))
-        fillDirEntry(entryDst, i)
-        written = written + 1'u64
-      childPos = childPos + 1'u64
-      if written == limit:
-        break
+  for i in 0 ..< count:
+    if childPos >= slot.offset and written < limit:
+      let entryDst = cast[ptr uint8](cast[uint64](dst) +
+        written * uint64(DirEntrySize))
+      fillDirEntryData(entryDst, children[i])
+      written = written + 1'u64
+    childPos = childPos + 1'u64
+    if written == limit:
+      break
   slot.offset = slot.offset + written
   outCount = written
   fsOk
@@ -682,7 +1133,10 @@ proc fsCloseAllForTask*(owner: TaskId) =
   if owner >= TaskId(MaxTasks):
     return
   for fd in 0 ..< MaxFdsPerTask:
-    openSlots[int(owner)][fd] = OpenSlot()
+    let slot = addr openSlots[int(owner)][fd]
+    if slot.inUse and isWritableNode(slot.node):
+      discard fs2ReleaseEntry(writableIndex(slot.node))
+    slot[] = OpenSlot()
 
 proc fsOpenHandleCount*(): int =
   var count = 0

@@ -5,6 +5,7 @@
 import ./memory
 import ./exceptions
 import ./fs
+import ./fs2
 import ./usermode
 import ./consoleinput
 import ./ioapic
@@ -205,12 +206,16 @@ proc runPositive() =
     fail("user mode not initialized")
   if not taskAllStackCanariesIntact():
     fail("stack canary corrupt before shell tests")
-  let framesBefore = freeFrameCount()
+  var framesBefore = freeFrameCount()
   let userBefore = userAuditSnapshot()
 
   testConsoleRing()
   testCwdModel()
 
+  let mountErr = fsMountWritable()
+  if mountErr != fsOk:
+    fail("writable filesystem mount failed")
+  framesBefore = freeFrameCount()
   if consoleInputInit() != ciOk:
     fail("console input initialization failed")
   consoleInputResetForTest()
@@ -282,18 +287,33 @@ proc runPositive() =
   let spawns = userAfter.spawns - userBefore.spawns
   let waits = userAfter.waits - userBefore.waits
   let fsErrors = userAfter.fsErrors - userBefore.fsErrors
-  if chdirs != 2'u64:
+  let fileWrites = userAfter.fileWrites - userBefore.fileWrites
+  let mkdirs = userAfter.mkdirs - userBefore.mkdirs
+  let unlinks = userAfter.unlinks - userBefore.unlinks
+  if chdirs != 4'u64:
     fail("chdir audit mismatch")
   if spawns != 2'u64:
     fail("spawn audit mismatch")
   if waits != 2'u64:
     fail("wait audit mismatch")
-  if fsErrors != 1'u64:
+  if fsErrors != 2'u64:
     fail("fs error audit mismatch")
+  if fileWrites != 1'u64:
+    fail("file write audit mismatch")
+  if mkdirs != 1'u64:
+    fail("mkdir audit mismatch")
+  if unlinks != 1'u64:
+    fail("unlink audit mismatch")
   if userAfter.consoleReads <= userBefore.consoleReads:
     fail("console read audit did not advance")
   if userAfter.getcwds <= userBefore.getcwds:
     fail("getcwd audit did not advance")
+  let f2a = fs2Audit()
+  if f2a.usedBlocks != 0'u64 or f2a.liveEntries != 1:
+    fail("fs2 shell state mismatch")
+  if f2a.writes != 17'u64 or f2a.creates != 2'u64 or
+      f2a.unlinks != 1'u64 or f2a.frees < 1'u64:
+    fail("fs2 shell audit mismatch")
 
   discard serial.writeString("SHELL: model ok\n")
   printSummary(audit.rxBytes, audit.rxIrqs, audit.ringOverflows,

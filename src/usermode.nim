@@ -43,6 +43,10 @@ const
   SysGetdents* = 10'u64
   SysChdir* = 11'u64
   SysGetcwd* = 12'u64
+  SysFwrite* = 13'u64
+  SysSeek* = 14'u64
+  SysMkdir* = 15'u64
+  SysUnlink* = 16'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -55,6 +59,12 @@ const
   SysErrNotDir* = 0xFFFFFFFFFFFFFFEC'u64 # -20
   SysErrTooManyFiles* = 0xFFFFFFFFFFFFFFE8'u64 # -24
   SysErrNameTooLong* = 0xFFFFFFFFFFFFFFDC'u64 # -36
+  SysErrExist* = 0xFFFFFFFFFFFFFFEF'u64 # -17
+  SysErrFileTooBig* = 0xFFFFFFFFFFFFFFE5'u64 # -27
+  SysErrNoSpace* = 0xFFFFFFFFFFFFFFE4'u64 # -28
+  SysErrReadOnly* = 0xFFFFFFFFFFFFFFE2'u64 # -30
+  SysErrPerm* = 0xFFFFFFFFFFFFFFF3'u64 # -13
+  SysErrIo* = 0xFFFFFFFFFFFFFFF5'u64 # -11
 
   FaultExitTag* = 0x8000000000000000'u64
   MaxUserWriteBytes* = 4096'u64
@@ -92,6 +102,10 @@ type
     consoleReads*: uint64
     chdirs*: uint64
     getcwds*: uint64
+    fileWrites*: uint64
+    seeks*: uint64
+    mkdirs*: uint64
+    unlinks*: uint64
     userFaults*: uint64
     lastFaultVector*: uint64
     lastFaultRip*: uint64
@@ -144,6 +158,10 @@ var
   consoleReadCountValue {.volatile.}: uint64 = 0
   chdirCountValue {.volatile.}: uint64 = 0
   getcwdCountValue {.volatile.}: uint64 = 0
+  fileWriteCountValue {.volatile.}: uint64 = 0
+  seekCountValue {.volatile.}: uint64 = 0
+  mkdirCountValue {.volatile.}: uint64 = 0
+  unlinkCountValue {.volatile.}: uint64 = 0
   userFaultCountValue {.volatile.}: uint64 = 0
   lastFaultVectorValue {.volatile.}: uint64 = 0
   lastFaultRipValue {.volatile.}: uint64 = 0
@@ -212,6 +230,10 @@ proc userAuditSnapshot*(): UserAudit =
   result.consoleReads = consoleReadCountValue
   result.chdirs = chdirCountValue
   result.getcwds = getcwdCountValue
+  result.fileWrites = fileWriteCountValue
+  result.seeks = seekCountValue
+  result.mkdirs = mkdirCountValue
+  result.unlinks = unlinkCountValue
   result.userFaults = userFaultCountValue
   result.lastFaultVector = lastFaultVectorValue
   result.lastFaultRip = lastFaultRipValue
@@ -341,6 +363,12 @@ proc errnoForFs(err: FsError): uint64 =
   of fsBadHandle: SysErrNoFd
   of fsNameTooLong: SysErrNameTooLong
   of fsTooManyFiles: SysErrTooManyFiles
+  of fsExists: SysErrExist
+  of fsNoSpace: SysErrNoSpace
+  of fsReadOnly: SysErrReadOnly
+  of fsFileTooBig: SysErrFileTooBig
+  of fsPermission: SysErrPerm
+  of fsIoError, fsNoDataDisk, fsBadWritable: SysErrIo
   else: SysErrInval
 
 proc copyPathFromUser(pathVa: uint64,
@@ -528,10 +556,6 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
   of SysOpen:
     let pathVa = frame.rdi
     let flags = frame.rsi
-    if flags != 0'u64:
-      fsErrorCountValue = fsErrorCountValue + 1'u64
-      frame.rax = SysErrInval
-      return
     var pathBuf: array[MaxUserPathLen, uint8]
     var pathLen = 0'u64
     let pathErr = copyPathFromUser(pathVa, pathBuf, pathLen)
@@ -542,7 +566,8 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
       return
     var fd = 0
-    let err = fsOpenForTask(taskCurrentId(), addr pathBuf[0], pathLen, fd)
+    let err = fsOpenForTask(taskCurrentId(), addr pathBuf[0], pathLen, fd,
+      flags)
     if err != fsOk:
       fsErrorCountValue = fsErrorCountValue + 1'u64
       frame.rax = errnoForFs(err)
@@ -717,6 +742,87 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       return
     getcwdCountValue = getcwdCountValue + 1'u64
     frame.rax = outLen
+  of SysFwrite:
+    let fdVal = frame.rdi
+    let bufVa = frame.rsi
+    let reqLen = frame.rdx
+    if fdVal < uint64(FirstFileFd) or fdVal >= uint64(MaxFdsPerTask) or
+        reqLen > MaxUserWriteBytes:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = if reqLen > MaxUserWriteBytes: SysErrInval else: SysErrNoFd
+      return
+    if currentAddressSpaceRoot() != taskCurrentAspaceRoot():
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrFault
+      return
+    if reqLen > 0'u64 and
+        copyFromUser(addr writeBounce[0], bufVa, reqLen) != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = SysErrFault
+      return
+    var wrote = 0'u64
+    let err = fsWriteForTask(taskCurrentId(), int(fdVal),
+      addr writeBounce[0], reqLen, wrote)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    fileWriteCountValue = fileWriteCountValue + 1'u64
+    frame.rax = wrote
+  of SysSeek:
+    let fdVal = frame.rdi
+    let offset = cast[int64](frame.rsi)
+    let whence = frame.rdx
+    if fdVal < uint64(FirstFileFd) or fdVal >= uint64(MaxFdsPerTask):
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    var newOff = 0'u64
+    let err = fsSeekForTask(taskCurrentId(), int(fdVal), offset, whence,
+      newOff)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    seekCountValue = seekCountValue + 1'u64
+    frame.rax = newOff
+  of SysMkdir:
+    let pathVa = frame.rdi
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(pathVa, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let err = fsMkdirForTask(taskCurrentId(), addr pathBuf[0], pathLen)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    mkdirCountValue = mkdirCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysUnlink:
+    let pathVa = frame.rdi
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(pathVa, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let err = fsUnlinkForTask(taskCurrentId(), addr pathBuf[0], pathLen)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    unlinkCountValue = unlinkCountValue + 1'u64
+    frame.rax = 0'u64
   else:
     unknownSyscallCountValue = unknownSyscallCountValue + 1'u64
     frame.rax = SysErr

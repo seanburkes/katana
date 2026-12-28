@@ -24,6 +24,15 @@ typedef unsigned char u8;
 #define SYS_GETDENTS 10
 #define SYS_CHDIR    11
 #define SYS_GETCWD   12
+#define SYS_FWRITE   13
+#define SYS_SEEK     14
+#define SYS_MKDIR    15
+#define SYS_UNLINK   16
+
+#define O_WRONLY 1
+#define O_RDWR 2
+#define O_CREAT 4
+#define O_TRUNC 8
 
 #define ENOENT 2
 #define EBADF  9
@@ -33,6 +42,10 @@ typedef unsigned char u8;
 #define EINVAL 22
 #define EMFILE 24
 #define ENAMETOOLONG 36
+#define EEXIST 17
+#define EFBIG 27
+#define ENOSPC 28
+#define EROFS 30
 
 #define MAX_LINE 120
 #define MAX_ARGS 8
@@ -107,6 +120,10 @@ static const char *errno_text(i64 err) {
         case EINVAL: return "invalid argument";
         case EMFILE: return "too many open files";
         case ENAMETOOLONG: return "name too long";
+        case EEXIST: return "file exists";
+        case EFBIG: return "file too large";
+        case ENOSPC: return "no space left on device";
+        case EROFS: return "read-only file system";
         default: return "error";
     }
 }
@@ -277,9 +294,89 @@ static void cmd_echo(int argc, char **argv) {
     write_str("\n");
 }
 
+static void cmd_mkdir(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("mkdir: usage: mkdir <dir>\n");
+        return;
+    }
+    i64 err = syscall3(SYS_MKDIR, (u64)argv[1], 0, 0);
+    if (err < 0) print_error("mkdir", argv[1], err);
+}
+
+static void cmd_cp(int argc, char **argv) {
+    if (argc != 3) {
+        write_str("cp: usage: cp <src> <dst>\n");
+        return;
+    }
+    i64 src = syscall3(SYS_OPEN, (u64)argv[1], 0, 0);
+    if (src < 0) {
+        print_error("cp", argv[1], src);
+        return;
+    }
+    i64 dst = syscall3(SYS_OPEN, (u64)argv[2],
+                       O_WRONLY | O_CREAT | O_TRUNC, 0);
+    if (dst < 0) {
+        print_error("cp", argv[2], dst);
+        syscall3(SYS_CLOSE, (u64)src, 0, 0);
+        return;
+    }
+    u8 buf[512];
+    int failed = 0;
+    for (;;) {
+        i64 n = syscall3(SYS_READ, (u64)src, (u64)buf, sizeof(buf));
+        if (n < 0) {
+            print_error("cp", argv[1], n);
+            failed = 1;
+            break;
+        }
+        if (n == 0) break;
+        i64 w = syscall3(SYS_FWRITE, (u64)dst, (u64)buf, (u64)n);
+        if (w != n) {
+            print_error("cp", argv[2], w < 0 ? w : -5);
+            failed = 1;
+            break;
+        }
+    }
+    syscall3(SYS_CLOSE, (u64)dst, 0, 0);
+    syscall3(SYS_CLOSE, (u64)src, 0, 0);
+    (void)failed;
+}
+
+static void cmd_rm(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("rm: usage: rm <path>\n");
+        return;
+    }
+    i64 err = syscall3(SYS_UNLINK, (u64)argv[1], 0, 0);
+    if (err < 0) print_error("rm", argv[1], err);
+}
+
+static void cmd_cat(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("cat: usage: cat <path>\n");
+        return;
+    }
+    i64 fd = syscall3(SYS_OPEN, (u64)argv[1], 0, 0);
+    if (fd < 0) {
+        print_error("cat", argv[1], fd);
+        return;
+    }
+    u8 buf[512];
+    for (;;) {
+        i64 n = syscall3(SYS_READ, (u64)fd, (u64)buf, sizeof(buf));
+        if (n < 0) {
+            print_error("cat", argv[1], n);
+            break;
+        }
+        if (n == 0) break;
+        sys_write((const char *)buf, (u64)n);
+    }
+    syscall3(SYS_CLOSE, (u64)fd, 0, 0);
+}
+
 static void cmd_help(void) {
-    write_str("commands: pwd ls [path] cd <dir> run <path> [args...] "
-              "echo ... help exit\n");
+    write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
+              "rm <path> cat <path> run <path> [args...] echo ... help exit\n");
 }
 
 static void shell_main(void) {
@@ -297,6 +394,14 @@ static void shell_main(void) {
             cmd_ls(argc, argv);
         } else if (str_eq(argv[0], "cd")) {
             cmd_cd(argc, argv);
+        } else if (str_eq(argv[0], "mkdir")) {
+            cmd_mkdir(argc, argv);
+        } else if (str_eq(argv[0], "cp")) {
+            cmd_cp(argc, argv);
+        } else if (str_eq(argv[0], "rm")) {
+            cmd_rm(argc, argv);
+        } else if (str_eq(argv[0], "cat")) {
+            cmd_cat(argc, argv);
         } else if (str_eq(argv[0], "run")) {
             cmd_run(argc, argv);
         } else if (str_eq(argv[0], "echo")) {

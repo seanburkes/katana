@@ -178,6 +178,29 @@ The flags are load-bearing:
   The initramfs ships a freestanding C shell fixture (`tools/fixtures/init.c`)
   compiled with `-mcmodel=large` and the `int $0x80` ABI. Its terminal is COM1;
   framebuffer mirroring is not implemented.
+- **Writable KATFS2 on a dedicated data disk:** `tools/boot/mkimage.sh` formats a
+  fresh 16 MiB raw `build/data.img` with `tools/boot/katfs2.py` and
+  `tools/boot/run-qemu.sh` attaches it as a second `virtio-blk` drive.
+  `src/blockdev.nim` selects the data disk by capacity (32768 sectors) and
+  capacity-probes PCI before `virtioBlkInit` in poll mode; storage is mounted
+  only on normal boot, the shell test, and `KatanaFs2Test`, after all
+  compile-selected self-test branches so existing DMA-lease and queue baselines
+  are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
+  sector size, total sectors, entry capacity/size, area offsets, data count),
+  32 fixed 128-byte path entries (kind, pathLen, size, contiguous extent
+  start/count, path[40], reserved zero), a bit-per-data-sector allocation
+  bitmap, and data extents; `src/fs2.nim` validates superblock, canonical
+  paths, duplicates, extent ranges/overlaps, and exact bitmap consistency
+  before publishing a mount. Mutations persist entry-table and bitmap sectors
+  and issue `virtioBlkFlush`. `src/fs.nim` overlays writable entries over the
+  read-only initramfs: writable wins on reads, directory listings merge direct
+  children in lexical order, initramfs-only paths are read-only, and unlink
+  keeps an unreferenced-by-name inode alive as a tombstone until the last open
+  descriptor closes or terminates. `SYS_OPEN` supports access bits 1/2 plus
+  create/truncate flags (flag 0 remains read-only); `SYS_FWRITE` (13),
+  `SYS_SEEK` (14), `SYS_MKDIR` (15), and `SYS_UNLINK` (16) are added while the
+  old stdout `SYS_WRITE` ABI is unchanged. The initramfs shell adds `mkdir`,
+  `cp`, `rm`, and `cat`.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -233,6 +256,19 @@ The flags are load-bearing:
   no-relocation, W^X fixture contract and avoids libc via its own helpers and
   syscall stubs.
 
+- **Flat KATFS2 path table and contiguous extents instead of an inode tree or
+  block cache:** rejected/deferred to keep metadata validation, allocation, and
+  read/write paths small and provable without a heap; every write-through
+  mutation rewrites entry and bitmap sectors and flushes, trading performance
+  for a simple, auditable durability story. Journaling, crash recovery, and
+  block caching remain out of scope.
+- **Formatting or reusing the boot FAT/PAT disk:** rejected because the 64 MiB
+  boot image belongs to Limine and the ESP; a fixed-capacity dedicated
+  16 MiB data disk isolates writable state and leaves the 1 MiB hardware-test
+  disks selectable by capacity.
+- **Writable ramfs first with block persistence later:** rejected in favor of
+  putting the overlay directly on `virtio-blk` so unlink lifetime, allocation
+  accounting, and persistence are exercised together on a disposable disk.
 ## Interface Contract
 
 Current targets, each backed by the exact commands recorded here.
@@ -262,6 +298,8 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
 | `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |
 | `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
+| `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
+| `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

@@ -28,3 +28,6 @@ mmd -i "$img@@$esp_offset" ::/EFI ::/EFI/BOOT ::/boot
 mcopy -i "$img@@$esp_offset" "$limine_efi" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$img@@$esp_offset" build/kernel.elf ::/boot/kernel.elf
 mcopy -i "$img@@$esp_offset" limine.conf ::/limine.conf
+
+# Fresh KATFS2 writable data disk (16 MiB) attached as a second virtio drive.
+python3 tools/boot/katfs2.py format build/data.img >&2

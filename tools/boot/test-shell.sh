@@ -97,6 +97,19 @@ steps = [
      b"katana:/> "),
     (b"badcmd\n", b"badcmd\nsh: unknown command: badcmd\nkatana:/> "),
     (b"ls /data\n", b"ls /data\nempty\nhello.txt\nnested\nkatana:/> "),
+    (b"mkdir work\n", b"mkdir work\nkatana:/> "),
+    (b"ls\n", b"ls\nbin\ndata\nwork\nkatana:/> "),
+    (b"cd work\n", b"cd work\nkatana:/work> "),
+    (b"cp /data/hello.txt hello.txt\n",
+     b"cp /data/hello.txt hello.txt\nkatana:/work> "),
+    (b"cat hello.txt\n",
+     b"cat hello.txt\nKATANA initramfs\nkatana:/work> "),
+    (b"ls\n", b"ls\nhello.txt\nkatana:/work> "),
+    (b"rm hello.txt\n", b"rm hello.txt\nkatana:/work> "),
+    (b"ls\n", b"ls\nkatana:/work> "),
+    (b"cd ..\n", b"cd ..\nkatana:/> "),
+    (b"rm work\n",
+     b"rm work\nrm: is a directory: work (errno 21)\nkatana:/> "),
     (b"exit\n", b"exit\nbye\n"),
 ]
 
@@ -129,7 +142,7 @@ PY
             bad "positive: model ok count != 1"
         else
             summary="$(grep -aoE 'SHELL: summary .*' "$out" | tail -n1 | tr -d '\r')"
-            expected='SHELL: summary rxBytes=105 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=105 chdirs=2 spawns=2 waits=2 fsErrors=1'
+            expected='SHELL: summary rxBytes=203 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=203 chdirs=4 spawns=2 waits=2 fsErrors=2'
             if [[ -z "$summary" ]]; then
                 bad "positive: missing SHELL summary"
             elif ! grep -qE "^${expected}$" <<<"$summary"; then

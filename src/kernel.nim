@@ -32,6 +32,7 @@ import ./uaucctest
 import ./elftest
 import ./fstest
 import ./shelltest
+import ./fs2test
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -165,6 +166,11 @@ proc kmain() {.exportc, cdecl.} =
     runShellTest(shellTest)
     katanaHalt()
 
+  let fs2Test = fs2TestVariant()
+  if fs2Test >= 0:
+    runFs2Test(fs2Test)
+    katanaHalt()
+
   if memTestRequested():
     runMemorySelfTest()
 
@@ -179,6 +185,9 @@ proc kmain() {.exportc, cdecl.} =
   let consoleErr = consoleInputInit()
   if consoleErr != ciOk:
     bootFailConsole(consoleErr)
+  let fsMountErr = fsMountWritable()
+  if fsMountErr != fsOk:
+    bootFailFs(fsMountErr)
   discard schedSelectPolicy(spRoundRobin)
   var initErr = 0'u64
   if spawnInitProcess("/bin/init", initErr) == 0'u32:

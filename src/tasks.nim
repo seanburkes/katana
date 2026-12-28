@@ -12,7 +12,6 @@ import ./timerqueue
 import ./serial
 import ./scheduler
 import ./paging
-import ./fs
 
 export scheduler.MaxTasks, scheduler.TaskId
 
@@ -85,6 +84,33 @@ var
   waitBlockCountValue {.volatile.}: uint64 = 0
   reapCountValue {.volatile.}: uint64 = 0
   orphanReapCountValue {.volatile.}: uint64 = 0
+
+type
+  TaskFsCloseProc* = proc(owner: TaskId) {.nimcall.}
+  TaskFsPairProc* = proc(child, parent: TaskId) {.nimcall.}
+
+var
+  taskFsCloseAll: TaskFsCloseProc = nil
+  taskFsInheritCwd: TaskFsPairProc = nil
+  taskFsResetCwd: TaskFsCloseProc = nil
+
+proc setTaskFsHooks*(closeAll: TaskFsCloseProc, inheritCwd: TaskFsPairProc,
+    resetCwd: TaskFsCloseProc) =
+  taskFsCloseAll = closeAll
+  taskFsInheritCwd = inheritCwd
+  taskFsResetCwd = resetCwd
+
+proc hookCloseAll(owner: TaskId) {.inline.} =
+  if not taskFsCloseAll.isNil:
+    taskFsCloseAll(owner)
+
+proc hookInheritCwd(child, parent: TaskId) {.inline.} =
+  if not taskFsInheritCwd.isNil:
+    taskFsInheritCwd(child, parent)
+
+proc hookResetCwd(owner: TaskId) {.inline.} =
+  if not taskFsResetCwd.isNil:
+    taskFsResetCwd(owner)
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 proc katanaTaskTrap(): uint64 {.importc: "katana_task_trap", cdecl.}
@@ -282,7 +308,7 @@ proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
   tasks[slot].state = tsReady
   tasks[slot].parentId = parentId
   tasks[slot].aspace = aspace
-  fsInheritCwdForTask(TaskId(slot), parentId)
+  hookInheritCwd(TaskId(slot), parentId)
   initStackCanary(slot)
   initUserTaskFrame(slot, entry, initialRsp, arg)
   schedPolicyLockSelection()
@@ -422,7 +448,7 @@ proc taskTerminateCurrentInTrap*(status: uint64 = 0'u64) =
   if tasks[cur].state != tsRunning or not tasks[cur].isUser:
     taskFail("trap terminate from non-user or non-running task")
   let id = TaskId(cur)
-  fsCloseAllForTask(id)
+  hookCloseAll(id)
   tasks[cur].state = tsDone
   tasks[cur].exitStatus = status
   exitCountValue = exitCountValue + 1'u64
@@ -449,8 +475,8 @@ proc taskReap*(id: TaskId, outStatus: var uint64): bool =
   if tasks[slot].state != tsDone:
     return false
   outStatus = tasks[slot].exitStatus
-  fsCloseAllForTask(id)
-  fsResetCwdForTask(id)
+  hookCloseAll(id)
+  hookResetCwd(id)
   tasks[slot] = Task()
   reapCountValue = reapCountValue + 1'u64
   true
@@ -501,7 +527,7 @@ proc taskExit*() {.noreturn.} =
     irqUnlock(guard)
     taskFail("exit from non-running task")
   let id = TaskId(cur)
-  fsCloseAllForTask(id)
+  hookCloseAll(id)
   tasks[cur].state = tsDone
   tasks[cur].exitStatus = 0'u64
   exitCountValue = exitCountValue + 1'u64

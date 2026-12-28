@@ -1,0 +1,792 @@
+## KATFS2: fixed-capacity writable filesystem on the dedicated virtio-blk data
+## disk. Metadata lives in a superblock, 32 fixed 128-byte path entries, and a
+## block bitmap; file contents occupy contiguous extents in the data area.
+
+import ./blockdev
+import ./virtioblk
+
+const
+  Fs2SectorSize* = 512
+  Fs2TotalSectors* = 32768'u64
+  Fs2MaxEntries* = 32
+  Fs2EntrySize* = 128
+  Fs2MaxPathChars* = 39
+  Fs2PathFieldSize* = 40
+  Fs2MaxFileSectors* = 128'u64
+  Fs2MaxFileBytes* = Fs2MaxFileSectors * Fs2SectorSize
+  Fs2DataStartSector* = 17'u64
+  Fs2DataSectors* = 32751'u64
+
+  EntriesStartSector = 1'u64
+  EntriesSectors = 8'u64
+  BitmapStartSector = 9'u64
+  BitmapSectors = 8'u64
+  BitmapBufSize = 8 * 512
+  DataStartSector = Fs2DataStartSector
+  DataSectors = Fs2DataSectors
+
+  KindFree = 0'u32
+  KindFile = 1'u32
+  KindDir = 2'u32
+  KindUnlinked = 3'u32
+
+  SuperVersionOffset = 8'u64
+  SuperSectorSizeOffset = 12'u64
+  SuperTotalSectorsOffset = 16'u64
+  SuperEntryCapOffset = 24'u64
+  SuperEntrySizeOffset = 28'u64
+  SuperEntriesStartOffset = 32'u64
+  SuperBitmapStartOffset = 40'u64
+  SuperDataStartOffset = 48'u64
+  SuperDataCountOffset = 56'u64
+
+  EntKindOffset = 0
+  EntPathLenOffset = 4
+  EntSizeOffset = 8
+  EntExtentStartOffset = 16
+  EntExtentSectorsOffset = 24
+  EntPathOffset = 32
+  EntReservedOffset = 72
+  EntReservedSize = 56
+
+type
+  Fs2Error* = enum
+    f2Ok,
+    f2NoDevice,
+    f2InitFailed,
+    f2NotMounted,
+    f2IoError,
+    f2BadSuperblock,
+    f2BadGeometry,
+    f2BadEntry,
+    f2BadPath,
+    f2DuplicatePath,
+    f2BadBitmap,
+    f2BadExtent,
+    f2Overlap,
+    f2NotFound,
+    f2Exists,
+    f2IsDir,
+    f2NotDir,
+    f2ReadOnly,
+    f2NoSpace,
+    f2TooBig,
+    f2BadHandle,
+    f2FlushFailed
+
+  Fs2Audit* = object
+    reads*: uint64
+    readCalls*: uint64
+    writes*: uint64
+    writeCalls*: uint64
+    creates*: uint64
+    unlinks*: uint64
+    truncates*: uint64
+    allocs*: uint64
+    frees*: uint64
+    flushes*: uint64
+    ioErrors*: uint64
+    usedBlocks*: uint64
+    freeBlocks*: uint64
+    liveEntries*: int
+
+var
+  dataDev: VirtioBlkDevice
+  mountedValue = false
+  superBuf: array[Fs2SectorSize, uint8]
+  entryBuf: array[Fs2MaxEntries * Fs2EntrySize, uint8]
+  bitmapBuf: array[BitmapBufSize, uint8]
+  refs: array[Fs2MaxEntries, uint32]
+  ioBuf: array[Fs2SectorSize, uint8]
+
+  readBytesValue {.volatile.}: uint64 = 0
+  readCallsValue {.volatile.}: uint64 = 0
+  writeBytesValue {.volatile.}: uint64 = 0
+  writeCallsValue {.volatile.}: uint64 = 0
+  createCountValue {.volatile.}: uint64 = 0
+  unlinkCountValue {.volatile.}: uint64 = 0
+  truncateCountValue {.volatile.}: uint64 = 0
+  allocCountValue {.volatile.}: uint64 = 0
+  freeCountValue {.volatile.}: uint64 = 0
+  flushCountValue {.volatile.}: uint64 = 0
+  ioErrorCountValue {.volatile.}: uint64 = 0
+  usedBlocksValue {.volatile.}: uint64 = 0
+
+proc byteAt(buf: ptr uint8, off: int): uint8 {.inline.} =
+  cast[ptr UncheckedArray[uint8]](buf)[off]
+
+proc setByteAt(buf: ptr uint8, off: int, value: uint8) {.inline.} =
+  cast[ptr UncheckedArray[uint8]](buf)[off] = value
+
+proc rd32(buf: ptr uint8, off: uint64): uint32 {.inline.} =
+  uint32(byteAt(buf, int(off))) or
+    (uint32(byteAt(buf, int(off + 1'u64))) shl 8) or
+    (uint32(byteAt(buf, int(off + 2'u64))) shl 16) or
+    (uint32(byteAt(buf, int(off + 3'u64))) shl 24)
+
+proc rd64(buf: ptr uint8, off: uint64): uint64 {.inline.} =
+  uint64(rd32(buf, off)) or (uint64(rd32(buf, off + 4'u64)) shl 32)
+
+proc wr32(buf: ptr uint8, off: uint64, value: uint32) =
+  for i in 0 ..< 4:
+    setByteAt(buf, int(off) + i, uint8((value shr (i * 8)) and 0xFF'u32))
+
+proc wr64(buf: ptr uint8, off: uint64, value: uint64) =
+  for i in 0 ..< 8:
+    setByteAt(buf, int(off) + i, uint8((value shr (i * 8)) and 0xFF'u64))
+
+proc entryPtr(index: int): ptr uint8 {.inline.} =
+  cast[ptr uint8](addr entryBuf[index * Fs2EntrySize])
+
+proc entryKindRaw(index: int): uint32 {.inline.} =
+  rd32(entryPtr(index), EntKindOffset)
+
+proc entryPathLenRaw(index: int): int {.inline.} =
+  int(rd32(entryPtr(index), EntPathLenOffset))
+
+proc entrySizeRaw(index: int): uint64 {.inline.} =
+  rd64(entryPtr(index), EntSizeOffset)
+
+proc entryExtentStartRaw(index: int): uint64 {.inline.} =
+  rd64(entryPtr(index), EntExtentStartOffset)
+
+proc entryExtentSectorsRaw(index: int): uint64 {.inline.} =
+  rd64(entryPtr(index), EntExtentSectorsOffset)
+
+proc entryPathByteRaw(index: int, pos: int): uint8 {.inline.} =
+  byteAt(entryPtr(index), EntPathOffset + pos)
+
+proc setEntryPathLen(index: int, value: uint32) {.inline.} =
+  wr32(entryPtr(index), EntPathLenOffset, value)
+
+proc setEntrySize(index: int, value: uint64) {.inline.} =
+  wr64(entryPtr(index), EntSizeOffset, value)
+
+proc setEntryExtent(index: int, start, sectors: uint64) =
+  wr64(entryPtr(index), EntExtentStartOffset, start)
+  wr64(entryPtr(index), EntExtentSectorsOffset, sectors)
+
+proc zeroEntry(index: int) =
+  let p = entryPtr(index)
+  for i in 0 ..< Fs2EntrySize:
+    setByteAt(p, i, 0'u8)
+
+proc bitmapBit(index: uint64): bool {.inline.} =
+  let byteIdx = int(index div 8'u64)
+  let bit = int(index mod 8'u64)
+  (bitmapBuf[byteIdx] and uint8(1'u32 shl bit)) != 0'u8
+
+proc setBitmapBit(index: uint64, value: bool) {.inline.} =
+  let byteIdx = int(index div 8'u64)
+  let bit = int(index mod 8'u64)
+  let mask = uint8(1'u32 shl bit)
+  if value:
+    bitmapBuf[byteIdx] = bitmapBuf[byteIdx] or mask
+  else:
+    bitmapBuf[byteIdx] = bitmapBuf[byteIdx] and not mask
+
+proc pathIsCanonical(buf: ptr uint8, pathLen: int): bool =
+  if pathLen <= 0 or pathLen > Fs2MaxPathChars:
+    return false
+  var compStart = 0
+  for k in 0 .. pathLen:
+    let atEnd = k == pathLen
+    let c = if atEnd: uint8(ord('/')) else: byteAt(buf, k)
+    if c == uint8(ord('/')):
+      if k == compStart:
+        return false
+      let clen = k - compStart
+      if clen == 1 and byteAt(buf, compStart) == uint8(ord('.')):
+        return false
+      if clen == 2 and byteAt(buf, compStart) == uint8(ord('.')) and
+          byteAt(buf, compStart + 1) == uint8(ord('.')):
+        return false
+      compStart = k + 1
+    elif c == 0'u8 or c < 0x21'u8 or c > 0x7E'u8:
+      return false
+  true
+
+proc validateSuperblockBytes*(buf: ptr uint8): Fs2Error =
+  const magic = [uint8(ord('K')), uint8(ord('A')), uint8(ord('T')),
+    uint8(ord('F')), uint8(ord('S')), uint8(ord('2')), 0'u8, 0'u8]
+  if buf.isNil:
+    return f2BadSuperblock
+  for i in 0 ..< magic.len:
+    if byteAt(buf, i) != magic[i]:
+      return f2BadSuperblock
+  if rd32(buf, SuperVersionOffset) != 1'u32:
+    return f2BadSuperblock
+  if rd32(buf, SuperSectorSizeOffset) != uint32(Fs2SectorSize):
+    return f2BadGeometry
+  if rd32(buf, SuperEntryCapOffset) != uint32(Fs2MaxEntries) or
+      rd32(buf, SuperEntrySizeOffset) != uint32(Fs2EntrySize):
+    return f2BadGeometry
+  if rd64(buf, SuperTotalSectorsOffset) != Fs2TotalSectors:
+    return f2BadGeometry
+  if rd64(buf, SuperEntriesStartOffset) != EntriesStartSector or
+      rd64(buf, SuperBitmapStartOffset) != BitmapStartSector or
+      rd64(buf, SuperDataStartOffset) != DataStartSector or
+      rd64(buf, SuperDataCountOffset) != DataSectors:
+    return f2BadGeometry
+  for i in 64 ..< Fs2SectorSize:
+    if byteAt(buf, i) != 0'u8:
+      return f2BadSuperblock
+  f2Ok
+
+proc validateMetadataBytes*(superBytes, entriesBytes,
+    bitmapBytesPtr: ptr uint8): Fs2Error =
+  let serr = validateSuperblockBytes(superBytes)
+  if serr != f2Ok:
+    return serr
+  if entriesBytes.isNil or bitmapBytesPtr.isNil:
+    return f2BadEntry
+  var ranges: array[Fs2MaxEntries, tuple[start, stop: uint64]]
+  var rangeCount = 0
+  var expectedBitmap: array[BitmapBufSize, uint8]
+  for i in 0 ..< expectedBitmap.len:
+    expectedBitmap[i] = 0'u8
+
+  for i in 0 ..< Fs2MaxEntries:
+    let e = cast[ptr uint8](cast[uint64](entriesBytes) +
+      uint64(i * Fs2EntrySize))
+    let kind = rd32(e, EntKindOffset)
+    let plen = int(rd32(e, EntPathLenOffset))
+    let size = rd64(e, EntSizeOffset)
+    let extStart = rd64(e, EntExtentStartOffset)
+    let extSectors = rd64(e, EntExtentSectorsOffset)
+    for r in EntReservedOffset ..< EntReservedOffset + EntReservedSize:
+      if byteAt(e, r) != 0'u8:
+        return f2BadEntry
+    if kind == KindFree:
+      if plen != 0 or size != 0'u64 or extStart != 0'u64 or
+          extSectors != 0'u64:
+        return f2BadEntry
+      for k in 0 ..< Fs2PathFieldSize:
+        if byteAt(e, EntPathOffset + k) != 0'u8:
+          return f2BadEntry
+      continue
+    if kind != KindFile and kind != KindDir:
+      return f2BadEntry
+    if plen <= 0 or plen > Fs2MaxPathChars or plen >= Fs2PathFieldSize:
+      return f2BadPath
+    let pathPtr = cast[ptr uint8](cast[uint64](e) + uint64(EntPathOffset))
+    if not pathIsCanonical(pathPtr, plen):
+      return f2BadPath
+    for k in plen ..< Fs2PathFieldSize:
+      if byteAt(e, EntPathOffset + k) != 0'u8:
+        return f2BadPath
+    for j in 0 ..< i:
+      let e2 = cast[ptr uint8](cast[uint64](entriesBytes) +
+        uint64(j * Fs2EntrySize))
+      let kind2 = rd32(e2, EntKindOffset)
+      if kind2 != KindFile and kind2 != KindDir:
+        continue
+      let plen2 = int(rd32(e2, EntPathLenOffset))
+      if plen2 != plen:
+        continue
+      var same = true
+      for k in 0 ..< plen:
+        if byteAt(e, EntPathOffset + k) != byteAt(e2, EntPathOffset + k):
+          same = false
+          break
+      if same:
+        return f2DuplicatePath
+    if kind == KindDir:
+      if size != 0'u64 or extStart != 0'u64 or extSectors != 0'u64:
+        return f2BadExtent
+    else:
+      if size > Fs2MaxFileBytes or extSectors > Fs2MaxFileSectors:
+        return f2BadExtent
+      if size > extSectors * Fs2SectorSize:
+        return f2BadExtent
+      if extSectors == 0'u64:
+        if size != 0'u64 or extStart != 0'u64:
+          return f2BadExtent
+      else:
+        if extStart < DataStartSector or
+            extStart + extSectors > Fs2TotalSectors:
+          return f2BadExtent
+        for s in 0'u64 ..< extSectors:
+          let dataIdx = extStart + s - DataStartSector
+          let byteIdx = int(dataIdx div 8'u64)
+          let bit = int(dataIdx mod 8'u64)
+          expectedBitmap[byteIdx] = expectedBitmap[byteIdx] or
+            uint8(1'u32 shl bit)
+        ranges[rangeCount] = (extStart, extStart + extSectors)
+        inc rangeCount
+
+  for i in 0 ..< rangeCount:
+    for j in 0 ..< i:
+      let a = ranges[i]
+      let b = ranges[j]
+      if a.start < b.stop and b.start < a.stop:
+        return f2Overlap
+
+  for i in 0 ..< BitmapBufSize:
+    if byteAt(bitmapBytesPtr, i) != expectedBitmap[i]:
+      return f2BadBitmap
+  f2Ok
+
+proc persistMetadata(): Fs2Error =
+  # Write the entry table (8 sectors) and bitmap (8 sectors), then flush.
+  for s in 0'u64 ..< EntriesSectors:
+    for k in 0 ..< Fs2SectorSize:
+      ioBuf[k] = entryBuf[int(s) * Fs2SectorSize + k]
+    if blockdevWriteSector(dataDev, EntriesStartSector + s, addr ioBuf[0]) !=
+        bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+  for s in 0'u64 ..< BitmapSectors:
+    for k in 0 ..< Fs2SectorSize:
+      ioBuf[k] = bitmapBuf[int(s) * Fs2SectorSize + k]
+    if blockdevWriteSector(dataDev, BitmapStartSector + s, addr ioBuf[0]) !=
+        bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+  if blockdevFlush(dataDev) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2FlushFailed
+  flushCountValue = flushCountValue + 1'u64
+  f2Ok
+
+proc loadSectors(start: uint64, count: uint64, dst: pointer): Fs2Error =
+  let d = cast[ptr UncheckedArray[uint8]](dst)
+  for s in 0'u64 ..< count:
+    for k in 0 ..< Fs2SectorSize:
+      ioBuf[k] = 0'u8
+    if blockdevReadSector(dataDev, start + s, addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    for k in 0 ..< Fs2SectorSize:
+      d[int(s) * Fs2SectorSize + k] = ioBuf[k]
+  f2Ok
+
+proc fs2Mount*(): Fs2Error =
+  if mountedValue:
+    return f2Ok
+  let derr = blockdevDiscoverDataDisk(dataDev)
+  if derr == bdNoDataDisk or derr == bdPciFailed:
+    return f2NoDevice
+  if derr != bdOk:
+    return f2InitFailed
+  var err = loadSectors(0'u64, 1'u64, addr superBuf[0])
+  if err != f2Ok:
+    return err
+  let serr = validateSuperblockBytes(addr superBuf[0])
+  if serr != f2Ok:
+    return serr
+  err = loadSectors(EntriesStartSector, EntriesSectors, addr entryBuf[0])
+  if err != f2Ok:
+    return err
+  err = loadSectors(BitmapStartSector, BitmapSectors, addr bitmapBuf[0])
+  if err != f2Ok:
+    return err
+  let verr = validateMetadataBytes(addr superBuf[0], addr entryBuf[0],
+    addr bitmapBuf[0])
+  if verr != f2Ok:
+    return verr
+  for i in 0 ..< Fs2MaxEntries:
+    refs[i] = 0'u32
+  usedBlocksValue = 0'u64
+  for i in 0'u64 ..< DataSectors:
+    if bitmapBit(i):
+      usedBlocksValue = usedBlocksValue + 1'u64
+  mountedValue = true
+  f2Ok
+
+proc fs2Mounted*(): bool {.inline.} =
+  mountedValue
+
+proc fs2EntryKind*(index: int): uint32 =
+  if index < 0 or index >= Fs2MaxEntries:
+    return KindFree
+  entryKindRaw(index)
+
+proc fs2EntryIsLive*(index: int): bool =
+  if index < 0 or index >= Fs2MaxEntries:
+    return false
+  let k = entryKindRaw(index)
+  k == KindFile or k == KindDir
+
+proc fs2EntryPathLen*(index: int): int =
+  if not fs2EntryIsLive(index):
+    return 0
+  entryPathLenRaw(index)
+
+proc fs2EntryPathByte*(index: int, pos: int): uint8 =
+  if not fs2EntryIsLive(index) or pos < 0 or pos >= entryPathLenRaw(index):
+    return 0'u8
+  entryPathByteRaw(index, pos)
+
+proc fs2EntrySize*(index: int): uint64 =
+  if index < 0 or index >= Fs2MaxEntries:
+    return 0'u64
+  let k = entryKindRaw(index)
+  if k == KindFile or k == KindUnlinked:
+    return entrySizeRaw(index)
+  if k == KindDir:
+    return 0'u64
+  0'u64
+
+proc fs2EntryIsDir*(index: int): bool =
+  index >= 0 and index < Fs2MaxEntries and entryKindRaw(index) == KindDir
+
+proc fs2FindPath*(path: ptr uint8, pathLen: int, outIdx: var int): Fs2Error =
+  outIdx = -1
+  if not mountedValue:
+    return f2NotMounted
+  if path.isNil or pathLen <= 0 or pathLen > Fs2MaxPathChars:
+    return f2BadPath
+  for i in 0 ..< Fs2MaxEntries:
+    let k = entryKindRaw(i)
+    if k != KindFile and k != KindDir:
+      continue
+    if entryPathLenRaw(i) != pathLen:
+      continue
+    var same = true
+    for p in 0 ..< pathLen:
+      if entryPathByteRaw(i, p) != byteAt(path, p):
+        same = false
+        break
+    if same:
+      outIdx = i
+      return f2Ok
+  f2NotFound
+
+proc findFreeExtent(count: uint64, outStart: var uint64): bool =
+  if count == 0'u64:
+    outStart = 0'u64
+    return true
+  var run = 0'u64
+  var start = 0'u64
+  for i in 0'u64 ..< DataSectors:
+    if not bitmapBit(i):
+      if run == 0'u64:
+        start = i
+      run = run + 1'u64
+      if run == count:
+        outStart = DataStartSector + start
+        return true
+    else:
+      run = 0'u64
+  false
+
+proc setExtentUsed(start, sectors: uint64, used: bool) =
+  if sectors == 0'u64:
+    return
+  for s in 0'u64 ..< sectors:
+    let idx = start + s - DataStartSector
+    setBitmapBit(idx, used)
+    if used:
+      usedBlocksValue = usedBlocksValue + 1'u64
+    else:
+      usedBlocksValue = usedBlocksValue - 1'u64
+
+proc writeZeroSectors(start, count: uint64): Fs2Error =
+  if count == 0'u64:
+    return f2Ok
+  for i in 0 ..< Fs2SectorSize:
+    ioBuf[i] = 0'u8
+  for s in 0'u64 ..< count:
+    if blockdevWriteSector(dataDev, start + s, addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+  f2Ok
+
+proc copySector(src, dst: uint64): Fs2Error =
+  if blockdevReadSector(dataDev, src, addr ioBuf[0]) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2IoError
+  if blockdevWriteSector(dataDev, dst, addr ioBuf[0]) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2IoError
+  f2Ok
+
+proc growEntryExtent(index: int, newSectors: uint64): Fs2Error =
+  let oldStart = entryExtentStartRaw(index)
+  let oldSectors = entryExtentSectorsRaw(index)
+  if newSectors <= oldSectors:
+    return f2Ok
+  var newStart = 0'u64
+  if not findFreeExtent(newSectors, newStart):
+    return f2NoSpace
+  # Mark new extent first so a failure leaves the old mapping intact.
+  for s in 0'u64 ..< newSectors:
+    let idx = newStart + s - DataStartSector
+    if bitmapBit(idx):
+      return f2IoError
+  setExtentUsed(newStart, newSectors, true)
+  for s in 0'u64 ..< oldSectors:
+    let err = copySector(oldStart + s, newStart + s)
+    if err != f2Ok:
+      setExtentUsed(newStart, newSectors, false)
+      return err
+  var err = writeZeroSectors(newStart + oldSectors, newSectors - oldSectors)
+  if err != f2Ok:
+    setExtentUsed(newStart, newSectors, false)
+    return err
+  setExtentUsed(oldStart, oldSectors, false)
+  setEntryExtent(index, newStart, newSectors)
+  allocCountValue = allocCountValue + 1'u64
+  if oldSectors > 0'u64:
+    freeCountValue = freeCountValue + 1'u64
+  f2Ok
+
+proc freeEntryExtent(index: int): Fs2Error =
+  let start = entryExtentStartRaw(index)
+  let sectors = entryExtentSectorsRaw(index)
+  if sectors > 0'u64:
+    setExtentUsed(start, sectors, false)
+    freeCountValue = freeCountValue + 1'u64
+    setEntryExtent(index, 0'u64, 0'u64)
+  f2Ok
+
+proc fs2CreateEntry*(path: ptr uint8, pathLen: int, kind: uint32,
+    outIdx: var int): Fs2Error =
+  outIdx = -1
+  if not mountedValue:
+    return f2NotMounted
+  if kind != KindFile and kind != KindDir:
+    return f2BadEntry
+  if path.isNil or not pathIsCanonical(path, pathLen):
+    return f2BadPath
+  var existing = -1
+  if fs2FindPath(path, pathLen, existing) == f2Ok:
+    return f2Exists
+  var slot = -1
+  for i in 0 ..< Fs2MaxEntries:
+    if entryKindRaw(i) == KindFree:
+      slot = i
+      break
+  if slot < 0:
+    return f2NoSpace
+  zeroEntry(slot)
+  let e = entryPtr(slot)
+  wr32(e, EntKindOffset, kind)
+  setEntryPathLen(slot, uint32(pathLen))
+  for k in 0 ..< pathLen:
+    setByteAt(e, EntPathOffset + k, byteAt(path, k))
+  setEntrySize(slot, 0'u64)
+  setEntryExtent(slot, 0'u64, 0'u64)
+  let err = persistMetadata()
+  if err != f2Ok:
+    zeroEntry(slot)
+    return err
+  outIdx = slot
+  createCountValue = createCountValue + 1'u64
+  f2Ok
+
+proc fs2RetainEntry*(index: int) =
+  if index >= 0 and index < Fs2MaxEntries:
+    refs[index] = refs[index] + 1'u32
+
+proc zeroFileRange(index: int, startOff, endOff: uint64): Fs2Error =
+  var off = startOff
+  while off < endOff:
+    let sectorOff = off div uint64(Fs2SectorSize)
+    let inSec = int(off mod uint64(Fs2SectorSize))
+    let chunk = min(endOff - off, uint64(Fs2SectorSize - inSec))
+    let sec = entryExtentStartRaw(index) + sectorOff
+    if blockdevReadSector(dataDev, sec, addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    for k in 0 ..< int(chunk):
+      ioBuf[inSec + k] = 0'u8
+    if blockdevWriteSector(dataDev, sec, addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    off = off + chunk
+  f2Ok
+
+proc fs2WriteEntry*(index: int, offset: uint64, src: ptr uint8,
+    length: uint64, outN: var uint64): Fs2Error =
+  outN = 0'u64
+  if not mountedValue:
+    return f2NotMounted
+  if index < 0 or index >= Fs2MaxEntries:
+    return f2BadHandle
+  let k = entryKindRaw(index)
+  if k == KindDir:
+    return f2IsDir
+  if k != KindFile and k != KindUnlinked:
+    return f2BadHandle
+  if length == 0'u64:
+    return f2Ok
+  if src.isNil:
+    return f2BadHandle
+  if offset > Fs2MaxFileBytes or length > Fs2MaxFileBytes - offset:
+    return f2TooBig
+  let endOff = offset + length
+  let oldSize = entrySizeRaw(index)
+  let neededSectors = (endOff + uint64(Fs2SectorSize) - 1'u64) div
+    uint64(Fs2SectorSize)
+  if neededSectors > entryExtentSectorsRaw(index):
+    let err = growEntryExtent(index, neededSectors)
+    if err != f2Ok:
+      return err
+  if offset > oldSize:
+    let zerr = zeroFileRange(index, oldSize, offset)
+    if zerr != f2Ok:
+      return zerr
+  var written = 0'u64
+  while written < length:
+    let fileOff = offset + written
+    let sectorOff = fileOff div uint64(Fs2SectorSize)
+    let inSec = int(fileOff mod uint64(Fs2SectorSize))
+    let chunk = min(length - written, uint64(Fs2SectorSize - inSec))
+    let sec = entryExtentStartRaw(index) + sectorOff
+    if blockdevReadSector(dataDev, sec, addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    for b in 0 ..< int(chunk):
+      ioBuf[inSec + b] = byteAt(src, int(written) + b)
+    if blockdevWriteSector(dataDev, sec, addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    written = written + chunk
+  if endOff > entrySizeRaw(index):
+    setEntrySize(index, endOff)
+  let perr = persistMetadata()
+  if perr != f2Ok:
+    return perr
+  writeBytesValue = writeBytesValue + length
+  writeCallsValue = writeCallsValue + 1'u64
+  outN = length
+  f2Ok
+
+proc fs2ReadEntry*(index: int, offset: uint64, dst: ptr uint8,
+    maxLen: uint64, outN: var uint64): Fs2Error =
+  outN = 0'u64
+  if not mountedValue:
+    return f2NotMounted
+  if index < 0 or index >= Fs2MaxEntries:
+    return f2BadHandle
+  let k = entryKindRaw(index)
+  if k == KindDir:
+    return f2IsDir
+  if k != KindFile and k != KindUnlinked:
+    return f2BadHandle
+  let size = entrySizeRaw(index)
+  if offset >= size:
+    readCallsValue = readCallsValue + 1'u64
+    return f2Ok
+  var n = maxLen
+  if n > size - offset:
+    n = size - offset
+  if n == 0'u64:
+    readCallsValue = readCallsValue + 1'u64
+    return f2Ok
+  if dst.isNil:
+    return f2BadHandle
+  var copied = 0'u64
+  while copied < n:
+    let fileOff = offset + copied
+    let sectorOff = fileOff div uint64(Fs2SectorSize)
+    let inSec = int(fileOff mod uint64(Fs2SectorSize))
+    let chunk = min(n - copied, uint64(Fs2SectorSize - inSec))
+    let sec = entryExtentStartRaw(index) + sectorOff
+    if blockdevReadSector(dataDev, sec, addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    for b in 0 ..< int(chunk):
+      setByteAt(dst, int(copied) + b, ioBuf[inSec + b])
+    copied = copied + chunk
+  readBytesValue = readBytesValue + n
+  readCallsValue = readCallsValue + 1'u64
+  outN = n
+  f2Ok
+
+proc fs2TruncateEntry*(index: int): Fs2Error =
+  if not mountedValue:
+    return f2NotMounted
+  if index < 0 or index >= Fs2MaxEntries:
+    return f2BadHandle
+  let k = entryKindRaw(index)
+  if k == KindDir:
+    return f2IsDir
+  if k != KindFile and k != KindUnlinked:
+    return f2BadHandle
+  discard freeEntryExtent(index)
+  setEntrySize(index, 0'u64)
+  let err = persistMetadata()
+  if err != f2Ok:
+    return err
+  truncateCountValue = truncateCountValue + 1'u64
+  f2Ok
+
+proc fs2UnlinkEntry*(index: int): Fs2Error =
+  if not mountedValue:
+    return f2NotMounted
+  if index < 0 or index >= Fs2MaxEntries:
+    return f2BadHandle
+  let k = entryKindRaw(index)
+  if k == KindDir:
+    return f2IsDir
+  if k != KindFile:
+    return f2BadHandle
+  if refs[index] > 0'u32:
+    wr32(entryPtr(index), EntKindOffset, KindUnlinked)
+    setEntryPathLen(index, 0'u32)
+    for i in 0 ..< Fs2PathFieldSize:
+      setByteAt(entryPtr(index), EntPathOffset + i, 0'u8)
+  else:
+    discard freeEntryExtent(index)
+    zeroEntry(index)
+  let err = persistMetadata()
+  if err != f2Ok:
+    return err
+  unlinkCountValue = unlinkCountValue + 1'u64
+  f2Ok
+
+proc fs2ReleaseEntry*(index: int): Fs2Error =
+  if not mountedValue or index < 0 or index >= Fs2MaxEntries:
+    return f2Ok
+  if refs[index] == 0'u32:
+    return f2Ok
+  refs[index] = refs[index] - 1'u32
+  if refs[index] == 0'u32 and entryKindRaw(index) == KindUnlinked:
+    discard freeEntryExtent(index)
+    zeroEntry(index)
+    return persistMetadata()
+  f2Ok
+
+proc fs2Audit*(): Fs2Audit =
+  result.reads = readBytesValue
+  result.readCalls = readCallsValue
+  result.writes = writeBytesValue
+  result.writeCalls = writeCallsValue
+  result.creates = createCountValue
+  result.unlinks = unlinkCountValue
+  result.truncates = truncateCountValue
+  result.allocs = allocCountValue
+  result.frees = freeCountValue
+  result.flushes = flushCountValue
+  result.ioErrors = ioErrorCountValue
+  result.usedBlocks = usedBlocksValue
+  result.freeBlocks = DataSectors - usedBlocksValue
+  result.liveEntries = 0
+  for i in 0 ..< Fs2MaxEntries:
+    if entryKindRaw(i) == KindFile or entryKindRaw(i) == KindDir:
+      inc result.liveEntries
+
+proc fs2CopySuperblockForTest*(dst: ptr uint8) =
+  for i in 0 ..< Fs2SectorSize:
+    setByteAt(dst, i, superBuf[i])
+
+proc fs2CopyEntriesForTest*(dst: ptr uint8) =
+  for i in 0 ..< Fs2MaxEntries * Fs2EntrySize:
+    setByteAt(dst, i, entryBuf[i])
+
+proc fs2CopyBitmapForTest*(dst: ptr uint8) =
+  for i in 0 ..< BitmapBufSize:
+    setByteAt(dst, i, bitmapBuf[i])
+
+proc fs2EntryDataStartSectorForTest*(index: int): uint64 =
+  if index < 0 or index >= Fs2MaxEntries:
+    return 0'u64
+  entryExtentStartRaw(index)
+
+proc fs2EntryDataSectorsForTest*(index: int): uint64 =
+  if index < 0 or index >= Fs2MaxEntries:
+    return 0'u64
+  entryExtentSectorsRaw(index)

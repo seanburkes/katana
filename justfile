@@ -310,6 +310,10 @@ test-fs:
 test-shell:
     @tools/boot/test-shell.sh
 
+# Build and boot KATFS2 writable filesystem self-test (two boots, same disk).
+test-fs2:
+    @tools/boot/test-fs2.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

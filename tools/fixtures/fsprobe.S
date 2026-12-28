@@ -144,7 +144,7 @@ _start:
     jne .Lbad_errors
 
     leaq .Lhello_path(%rip), %rdi
-    movl $1, %esi
+    movl $16, %esi
     movl $SYS_OPEN, %eax
     int $0x80
     movq $-22, %rcx
