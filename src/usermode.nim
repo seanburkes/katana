@@ -19,6 +19,7 @@ import ./paging
 import ./exceptions
 import ./uaccess
 import ./elf
+import ./fs
 import ./tasks
 import ./scheduler
 import ./serial
@@ -34,15 +35,28 @@ const
   SysYield* = 3'u64
   SysWait* = 4'u64
   SysSpawn* = 5'u64
+  SysOpen* = 6'u64
+  SysRead* = 7'u64
+  SysClose* = 8'u64
+  SysStat* = 9'u64
+  SysGetdents* = 10'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
   SysErrFault* = 0xFFFFFFFFFFFFFFF2'u64 # -14
   SysErrChild* = 0xFFFFFFFFFFFFFFF6'u64 # -10
   SysErrInval* = 0xFFFFFFFFFFFFFFEA'u64 # -22
+  SysErrNoEnt* = 0xFFFFFFFFFFFFFFFE'u64 # -2
+  SysErrNoFd* = 0xFFFFFFFFFFFFFFF7'u64 # -9
+  SysErrIsDir* = 0xFFFFFFFFFFFFFFEB'u64 # -21
+  SysErrNotDir* = 0xFFFFFFFFFFFFFFEC'u64 # -20
+  SysErrTooManyFiles* = 0xFFFFFFFFFFFFFFE8'u64 # -24
+  SysErrNameTooLong* = 0xFFFFFFFFFFFFFFDC'u64 # -36
 
   FaultExitTag* = 0x8000000000000000'u64
   MaxUserWriteBytes* = 4096'u64
+  MaxUserReadBytes* = 4096'u64
+  MaxUserPathLen* = 128
 
   Cr0Ts = 1'u64 shl 3
 
@@ -65,6 +79,13 @@ type
     waits*: uint64
     waitErrors*: uint64
     reaps*: uint64
+    opens*: uint64
+    reads*: uint64
+    closes*: uint64
+    stats*: uint64
+    dirReads*: uint64
+    dirEntries*: uint64
+    fsErrors*: uint64
     userFaults*: uint64
     lastFaultVector*: uint64
     lastFaultRip*: uint64
@@ -90,6 +111,8 @@ var
   katanaUserBadWriteEnd {.importc: "katana_user_badwrite_end".}: uint8
 
   writeBounce: array[MaxUserWriteBytes, uint8]
+  readBounce: array[MaxUserReadBytes, uint8]
+  dirBounce: array[MaxDirBatch * DirEntrySize, uint8]
 
   userModeReady = false
   syscallCountValue {.volatile.}: uint64 = 0
@@ -105,6 +128,13 @@ var
   waitCountValue {.volatile.}: uint64 = 0
   waitErrorCountValue {.volatile.}: uint64 = 0
   reapCountValue {.volatile.}: uint64 = 0
+  openCountValue {.volatile.}: uint64 = 0
+  readCountValue {.volatile.}: uint64 = 0
+  closeCountValue {.volatile.}: uint64 = 0
+  statCountValue {.volatile.}: uint64 = 0
+  dirReadCountValue {.volatile.}: uint64 = 0
+  dirEntryCountValue {.volatile.}: uint64 = 0
+  fsErrorCountValue {.volatile.}: uint64 = 0
   userFaultCountValue {.volatile.}: uint64 = 0
   lastFaultVectorValue {.volatile.}: uint64 = 0
   lastFaultRipValue {.volatile.}: uint64 = 0
@@ -163,6 +193,13 @@ proc userAuditSnapshot*(): UserAudit =
   result.waits = waitCountValue
   result.waitErrors = waitErrorCountValue
   result.reaps = reapCountValue
+  result.opens = openCountValue
+  result.reads = readCountValue
+  result.closes = closeCountValue
+  result.stats = statCountValue
+  result.dirReads = dirReadCountValue
+  result.dirEntries = dirEntryCountValue
+  result.fsErrors = fsErrorCountValue
   result.userFaults = userFaultCountValue
   result.lastFaultVector = lastFaultVectorValue
   result.lastFaultRip = lastFaultRipValue
@@ -284,6 +321,48 @@ proc errnoForElf(err: ElfError): uint64 =
   else:
     SysErrInval
 
+proc errnoForFs(err: FsError): uint64 =
+  case err
+  of fsNotFound: SysErrNoEnt
+  of fsNotDir: SysErrNotDir
+  of fsIsDir: SysErrIsDir
+  of fsBadHandle: SysErrNoFd
+  of fsNameTooLong: SysErrNameTooLong
+  of fsTooManyFiles: SysErrTooManyFiles
+  else: SysErrInval
+
+proc copyPathFromUser(pathVa: uint64,
+    dst: var array[MaxUserPathLen, uint8],
+    outLen: var uint64): UaccessError =
+  copyStringFromUser(addr dst[0], uint64(MaxUserPathLen), pathVa, outLen)
+
+proc copyArgvFromUser(argvVa: uint64, argc: uint64,
+    args: var array[MaxElfArgc, ElfArg]): uint64 =
+  ## Returns 0 on success or one of the negative syscall errno constants.
+  if argc == 0'u64:
+    return 0'u64
+  if argvVa == 0'u64:
+    return SysErrFault
+  var ptrs: array[MaxElfArgc, uint64]
+  if copyFromUser(addr ptrs[0], argvVa, argc * 8'u64) != uaOk:
+    return SysErrFault
+  var i = 0'u64
+  while i < argc:
+    let sva = ptrs[int(i)]
+    if sva == 0'u64:
+      return SysErrFault
+    var outLen = 0'u64
+    let err = copyStringFromUser(
+      cast[ptr uint8](addr args[int(i)].bytes[0]), MaxElfArgLen, sva,
+      outLen)
+    if err == uaFault:
+      return SysErrFault
+    if err != uaOk:
+      return SysErrInval
+    args[int(i)].length = outLen
+    i = i + 1'u64
+  0'u64
+
 proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
   syscallCountValue = syscallCountValue + 1'u64
   let number = frame.rax
@@ -359,55 +438,58 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
     reapCountValue = reapCountValue + 1'u64
     frame.rax = childId
   of SysSpawn:
-    let imageVa = frame.rdi
-    let imageLen = frame.rsi
-    let argvVa = frame.rdx
-    let argc = frame.rcx
+    let pathVa = frame.rdi
+    let argvVa = frame.rsi
+    let argc = frame.rdx
     let cur = taskCurrentId()
     if argc > uint64(MaxElfArgc):
       spawnFaultCountValue = spawnFaultCountValue + 1'u64
       frame.rax = SysErrInval
       return
     var args: array[MaxElfArgc, ElfArg]
-    if argc > 0'u64:
-      if argvVa == 0'u64:
-        spawnFaultCountValue = spawnFaultCountValue + 1'u64
-        frame.rax = SysErrFault
-        return
-      var ptrs: array[MaxElfArgc, uint64]
-      if copyFromUser(addr ptrs[0], argvVa, argc * 8'u64) != uaOk:
-        spawnFaultCountValue = spawnFaultCountValue + 1'u64
+    let argErr = copyArgvFromUser(argvVa, argc, args)
+    if argErr != 0'u64:
+      spawnFaultCountValue = spawnFaultCountValue + 1'u64
+      if argErr == SysErrFault:
         badUserCopyCountValue = badUserCopyCountValue + 1'u64
-        frame.rax = SysErrFault
-        return
-      var i = 0'u64
-      while i < argc:
-        let sva = ptrs[int(i)]
-        if sva == 0'u64:
-          spawnFaultCountValue = spawnFaultCountValue + 1'u64
-          frame.rax = SysErrFault
-          return
-        var outLen = 0'u64
-        let err = copyStringFromUser(
-          cast[ptr uint8](addr args[int(i)].bytes[0]), MaxElfArgLen, sva,
-          outLen)
-        if err == uaFault:
-          spawnFaultCountValue = spawnFaultCountValue + 1'u64
-          badUserCopyCountValue = badUserCopyCountValue + 1'u64
-          frame.rax = SysErrFault
-          return
-        if err != uaOk:
-          spawnFaultCountValue = spawnFaultCountValue + 1'u64
-          frame.rax = SysErrInval
-          return
-        args[int(i)].length = outLen
-        i = i + 1'u64
-    var res = loadElf64User(imageVa, imageLen,
+      frame.rax = argErr
+      return
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(pathVa, pathBuf, pathLen)
+    if pathErr != uaOk:
+      spawnFaultCountValue = spawnFaultCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    var node = -1
+    let resolveErr = fsResolveBytes(addr pathBuf[0], pathLen, node)
+    if resolveErr != fsOk:
+      spawnFaultCountValue = spawnFaultCountValue + 1'u64
+      frame.rax = errnoForFs(resolveErr)
+      return
+    var stat: FsStat
+    let statErr = fsNodeStat(node, stat)
+    if statErr != fsOk:
+      spawnFaultCountValue = spawnFaultCountValue + 1'u64
+      frame.rax = errnoForFs(statErr)
+      return
+    if stat.kind != fkFile:
+      spawnFaultCountValue = spawnFaultCountValue + 1'u64
+      frame.rax = SysErrIsDir
+      return
+    var imagePtr: ptr uint8 = nil
+    var imageLen = 0'u64
+    let dataErr = fsNodeData(node, imagePtr, imageLen)
+    if dataErr != fsOk:
+      spawnFaultCountValue = spawnFaultCountValue + 1'u64
+      frame.rax = errnoForFs(dataErr)
+      return
+    var res = loadElf64Kernel(imagePtr, imageLen,
       cast[ptr UncheckedArray[ElfArg]](addr args[0]), int(argc))
     if res.error != elfOk:
       spawnFaultCountValue = spawnFaultCountValue + 1'u64
-      if res.error == elfImageFault:
-        badUserCopyCountValue = badUserCopyCountValue + 1'u64
       frame.rax = errnoForElf(res.error)
       return
     let pid = spawnLoadedElf(res, cur)
@@ -417,6 +499,134 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       return
     spawnCountValue = spawnCountValue + 1'u64
     frame.rax = uint64(pid)
+  of SysOpen:
+    let pathVa = frame.rdi
+    let flags = frame.rsi
+    if flags != 0'u64:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(pathVa, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    var fd = 0
+    let err = fsOpenForTask(taskCurrentId(), addr pathBuf[0], pathLen, fd)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    openCountValue = openCountValue + 1'u64
+    frame.rax = uint64(fd)
+  of SysRead:
+    let fdVal = frame.rdi
+    let bufVa = frame.rsi
+    let reqLen = frame.rdx
+    if fdVal >= uint64(MaxFdsPerTask):
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    var want = reqLen
+    if want > MaxUserReadBytes:
+      want = MaxUserReadBytes
+    var got = 0'u64
+    let err = fsReadForTask(taskCurrentId(), int(fdVal), addr readBounce[0],
+      want, got)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    if got > 0'u64:
+      if copyToUser(bufVa, addr readBounce[0], got) != uaOk:
+        fsErrorCountValue = fsErrorCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+        discard fsRollbackForTask(taskCurrentId(), int(fdVal), got)
+        frame.rax = SysErrFault
+        return
+    readCountValue = readCountValue + 1'u64
+    frame.rax = got
+  of SysClose:
+    let fdVal = frame.rdi
+    if fdVal >= uint64(MaxFdsPerTask):
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    let err = fsCloseForTask(taskCurrentId(), int(fdVal))
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    closeCountValue = closeCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysStat:
+    let pathVa = frame.rdi
+    let statVa = frame.rsi
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(pathVa, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    var node = -1
+    let resolveErr = fsResolveBytes(addr pathBuf[0], pathLen, node)
+    if resolveErr != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(resolveErr)
+      return
+    var stat: FsStat
+    let statErr = fsNodeStat(node, stat)
+    if statErr != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(statErr)
+      return
+    var wire: array[StatSize, uint8]
+    for i in 0 ..< StatSize:
+      wire[i] = 0'u8
+    let kindWire = fsKindWire(stat.kind)
+    for b in 0 ..< 8:
+      wire[b] = uint8((kindWire shr (b * 8)) and 0xFF'u64)
+      wire[8 + b] = uint8((stat.size shr (b * 8)) and 0xFF'u64)
+    if copyToUser(statVa, addr wire[0], uint64(StatSize)) != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = SysErrFault
+      return
+    statCountValue = statCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysGetdents:
+    let fdVal = frame.rdi
+    let bufVa = frame.rsi
+    let maxEntries = frame.rdx
+    if fdVal >= uint64(MaxFdsPerTask):
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrNoFd
+      return
+    var count = 0'u64
+    let err = fsGetDentsForTask(taskCurrentId(), int(fdVal), addr dirBounce[0],
+      maxEntries, count)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    if count > 0'u64:
+      let bytes = count * uint64(DirEntrySize)
+      if copyToUser(bufVa, addr dirBounce[0], bytes) != uaOk:
+        fsErrorCountValue = fsErrorCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+        discard fsRollbackForTask(taskCurrentId(), int(fdVal), count)
+        frame.rax = SysErrFault
+        return
+    dirReadCountValue = dirReadCountValue + 1'u64
+    dirEntryCountValue = dirEntryCountValue + count
+    frame.rax = count
   else:
     unknownSyscallCountValue = unknownSyscallCountValue + 1'u64
     frame.rax = SysErr

@@ -142,8 +142,21 @@ The flags are load-bearing:
   or auxv yet. Task IDs serve as process IDs with `parentId` and `exitStatus`;
   user tasks stay `tsDone` zombies until `taskReap`, `SYS_WAIT` blocks by
   re-executing `int 0x80` after wakeup, fault termination records
-  `0x8000000000000000 | vector`, and `SYS_SPAWN` loads from an in-memory user
-  buffer as a temporary bridge until a filesystem exists.
+  `0x8000000000000000 | vector`, and path-based `SYS_SPAWN` resolves a file in
+  the read-only initramfs and streams it into the same ELF loader.
+- **Read-only initramfs and VFS:** `tools/boot/build-initramfs.sh` packs a
+  deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
+  NUL-padded relative paths, file data after the table) into
+  `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`.
+  `src/fs.nim` validates the whole image before publishing it, normalizes
+  kernel-copied user paths (`.`, `..`, duplicate/trailing slashes, resolved
+  against the archive root), and exposes a fixed per-task descriptor table
+  (`MaxFdsPerTask = 8`) with `SYS_OPEN`/`SYS_READ`/`SYS_CLOSE`/`SYS_STAT`/
+  `SYS_GETDENTS` and 4 KiB/16-entry `MaxDirBatch` kernel bounce buffers. Paths
+  are root-relative until per-process working directories exist. Task
+  termination closes its descriptors; children of exiting tasks reparent to
+  task 0, and the kernel idle loop reaps finished orphaned user tasks with an
+  `orphanReaps` audit counter.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -174,6 +187,18 @@ The flags are load-bearing:
   stack. On a not-yet-done child the handler marks the task blocked and rewinds
   `rip` two bytes to the `int 0x80` instruction; the retried syscall completes
   normally after the parent is woken.
+- **POSIX tar/cpio initramfs format:** rejected for this milestone because a
+  custom fixed-record `KATFS1` archive is trivial to validate in freestanding
+  Nim without heap, string, or size-alignment assumptions; the archive builder
+  is deterministic and the byte format is documented in
+  `tools/boot/mkinitramfs.py` and `src/fs.nim`.
+- **Demand-loading program bytes or staging whole ELF images in a heap:**
+  rejected because there is no kernel heap under `--mm:none`; the archive is
+  already mapped in kernel rodata, so path spawn hands the existing
+  `loadElf64Kernel` reader a direct pointer to the validated file slice.
+- **Per-process current working directory in the first filesystem milestone:**
+  deferred; all paths resolve against the archive root now so the descriptor
+  and path layer exist before `SYS_CHDIR`, `cd`, and per-task cwd state.
 
 ## Interface Contract
 
@@ -182,7 +207,7 @@ Current targets, each backed by the exact commands recorded here.
 | Target | Purpose |
 | :--- | :--- |
 | `just doctor` | Verify the toolchain, firmware, checksums, and Nim recipe. |
-| `just build` | Build ELF test fixtures, generate C, compile freestanding objects, and link `build/kernel.elf`. |
+| `just build` | Build ELF test fixtures and the read-only initramfs archive, generate C, compile freestanding objects, and link `build/kernel.elf`. |
 | `just check-elf` | ELF/segment/section/request/symbol/map inspections (`tools/check/check-elf.sh`). |
 | `just test-boot` | Boot the FAT image under QEMU/OVMF and require exactly one `KATANA: BOOT OK\n`. |
 | `just test-exceptions` | Build and boot the deliberate-exception test variants, asserting each normalized diagnostic once. |
@@ -202,6 +227,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-user` | Build and boot the ring-3 syscall/fault/preemption address-space self-test and the negative stack-canary variant, asserting `KATANA: USER OK` or `KATANA: TASK FAIL: stack canary corrupt` once. |
 | `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
+| `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
 | `just debug` | `just run` plus `-S -gdb tcp:127.0.0.1:1234`. |

@@ -10,6 +10,7 @@ import ./exceptions
 import ./uaccess
 import ./memory
 import ./paging
+import ./fs
 import ./acpi
 import ./apic
 import ./timer
@@ -27,6 +28,7 @@ import ./usermode
 import ./usertest
 import ./uaucctest
 import ./elftest
+import ./fstest
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -54,6 +56,10 @@ proc kmain() {.exportc, cdecl.} =
   let pagingError = pagingInit()
   if pagingError != pgOk:
     bootFailPaging(pagingError)
+
+  let fsError = fsInit()
+  if fsError != fsOk:
+    bootFailFs(fsError)
 
   let acpiError = acpiInit()
   if acpiError != acOk:
@@ -144,6 +150,11 @@ proc kmain() {.exportc, cdecl.} =
   let elfTest = elfTestVariant()
   if elfTest >= 0:
     runElfTest(elfTest)
+    katanaHalt()
+
+  let fsTest = fsTestVariant()
+  if fsTest >= 0:
+    runFsTest(fsTest)
     katanaHalt()
 
   if memTestRequested():

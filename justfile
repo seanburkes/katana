@@ -166,7 +166,8 @@ doctor:
         exit 1
     fi
 
-# Generate freestanding Nim C, compile with Clang, link kernel.elf, build image.
+# Build ELF fixtures and initramfs, generate freestanding Nim C, compile with
+# Clang, link kernel.elf, and build the boot image.
 build:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -300,6 +301,10 @@ test-uaccess:
 # Build and boot ELF64 loader and process lifecycle self-test.
 test-elf:
     @tools/boot/test-elf.sh
+
+# Build and boot read-only initramfs and filesystem syscall self-test.
+test-fs:
+    @tools/boot/test-fs.sh
 
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:

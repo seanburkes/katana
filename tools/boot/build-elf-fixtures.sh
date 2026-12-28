@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the small static ELF64 fixtures used by the ELF loader self-test.
+# Build the small static ELF64 fixtures used by the ELF and filesystem tests,
+# then pack them together with text fixtures into the read-only initramfs.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -19,11 +20,13 @@ build_one() { # name source
         -T tools/fixtures/elf.ld "$out/$name.o" -o "$out/$name.elf"
 }
 
-build_one child  tools/fixtures/child.S
-build_one parent tools/fixtures/parent.S
-build_one fault  tools/fixtures/fault.S
+build_one child   tools/fixtures/child.S
+build_one parent  tools/fixtures/parent.S
+build_one fault   tools/fixtures/fault.S
+build_one fsprobe tools/fixtures/fsprobe.S
+build_one orphan  tools/fixtures/orphan.S
 
-for name in child parent fault; do
+for name in child parent fault fsprobe orphan; do
     elf="$out/$name.elf"
     header="$(readelf -hW "$elf")"
     grep -qE 'Class:[[:space:]]+ELF64' <<<"$header"
@@ -37,4 +40,11 @@ for name in child parent fault; do
         echo "build-elf-fixtures: $elf has a writable executable segment" >&2
         exit 1
     fi
+    size="$(stat -c %s "$elf")"
+    if (( size > 65536 )); then
+        echo "build-elf-fixtures: $elf exceeds MaxElfImageBytes ($size bytes)" >&2
+        exit 1
+    fi
 done
+
+tools/boot/build-initramfs.sh

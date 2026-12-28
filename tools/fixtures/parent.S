@@ -1,6 +1,6 @@
-/* Statically linked ELF64 parent fixture: validates argv, spawns the embedded
- * child ELF (passed as a user pointer), exercises EFAULT/ECHILD error paths,
- * blocks in SYS_WAIT until the child exits, observes status 42, and exits 7. */
+/* Statically linked ELF64 parent fixture: validates argv, spawns bin/child by
+ * path from the initramfs, exercises EFAULT/ECHILD error paths, blocks in
+ * SYS_WAIT until the child exits, observes status 42, and exits 7. */
 
 .equ SYS_WRITE, 1
 .equ SYS_EXIT, 2
@@ -31,11 +31,10 @@ _start:
     cmpq %rcx, %rax
     jne .Lparent_bad
 
-    /* SYS_SPAWN with an unmapped image pointer must return -EFAULT. */
+    /* SYS_SPAWN with an unmapped path pointer must return -EFAULT. */
     movabsq $0x0000008000100000, %rdi
-    movl $64, %esi
+    xorl %esi, %esi
     xorl %edx, %edx
-    xorl %ecx, %ecx
     movl $SYS_SPAWN, %eax
     int $0x80
     movq $-14, %rcx
@@ -66,15 +65,14 @@ _start:
     leaq .Lnewline(%rip), %rdi
     call .Lwrite_str
 
-    /* Build child argv on our stack and spawn the embedded ELF. */
+    /* Build child argv on our stack and spawn bin/child by path. */
     leaq .Lchild_arg0(%rip), %rax
     movq %rax, 16(%rsp)
     leaq .Lchild_arg1(%rip), %rax
     movq %rax, 24(%rsp)
-    leaq .Lchild_elf_start(%rip), %rdi
-    movq $(.Lchild_elf_end - .Lchild_elf_start), %rsi
-    leaq 16(%rsp), %rdx
-    movl $2, %ecx
+    leaq .Lchild_path(%rip), %rdi
+    leaq 16(%rsp), %rsi
+    movl $2, %edx
     movl $SYS_SPAWN, %eax
     int $0x80
     testq %rax, %rax
@@ -146,14 +144,12 @@ _start:
     .asciz "ELF: parent reaped child status=42\n"
 .Lbad:
     .asciz "ELF: parent bad state\n"
+.Lchild_path:
+    .asciz "bin/child"
 .Lchild_arg0:
     .asciz "child"
 .Lchild_arg1:
     .asciz "gamma"
-.p2align 4
-.Lchild_elf_start:
-    .incbin "build/elf-fixtures/child.elf"
-.Lchild_elf_end:
 
 .section .data
 .align 8

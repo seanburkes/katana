@@ -12,6 +12,7 @@ import ./timerqueue
 import ./serial
 import ./scheduler
 import ./paging
+import ./fs
 
 export scheduler.MaxTasks, scheduler.TaskId
 
@@ -43,6 +44,7 @@ type
     preemptTicks*: uint64
     waitBlocks*: uint64
     reaps*: uint64
+    orphanReaps*: uint64
     sched*: SchedAudit
 
   Task = object
@@ -82,12 +84,15 @@ var
   preemptTickCountValue {.volatile.}: uint64 = 0
   waitBlockCountValue {.volatile.}: uint64 = 0
   reapCountValue {.volatile.}: uint64 = 0
+  orphanReapCountValue {.volatile.}: uint64 = 0
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 proc katanaTaskTrap(): uint64 {.importc: "katana_task_trap", cdecl.}
 
 proc taskTrapReturnHook(frame: ptr ExceptionFrame,
   vector: int): ptr ExceptionFrame {.nimcall.}
+
+proc taskIdleReapHook() {.nimcall.}
 
 proc taskFail(reason: string) {.noreturn.} =
   discard serial.writeString("KATANA: TASK FAIL: ")
@@ -181,6 +186,7 @@ proc tasksInit*() =
   schedulerReady = true
   schedPolicyInitialize(0'u32, monotonicNsRaw())
   setTrapReturnHook(taskTrapReturnHook)
+  setTimerIdleHook(taskIdleReapHook)
 
 proc taskAuditSnapshot*(): TaskAudit =
   var guard = irqLock()
@@ -195,6 +201,7 @@ proc taskAuditSnapshot*(): TaskAudit =
   result.preemptTicks = preemptTickCountValue
   result.waitBlocks = waitBlockCountValue
   result.reaps = reapCountValue
+  result.orphanReaps = orphanReapCountValue
   result.sched = schedAuditSnapshot()
   irqUnlock(guard)
 
@@ -386,6 +393,7 @@ proc taskTerminateCurrentInTrap*(status: uint64 = 0'u64) =
   if tasks[cur].state != tsRunning or not tasks[cur].isUser:
     taskFail("trap terminate from non-user or non-running task")
   let id = TaskId(cur)
+  fsCloseAllForTask(id)
   tasks[cur].state = tsDone
   tasks[cur].exitStatus = status
   exitCountValue = exitCountValue + 1'u64
@@ -412,9 +420,30 @@ proc taskReap*(id: TaskId, outStatus: var uint64): bool =
   if tasks[slot].state != tsDone:
     return false
   outStatus = tasks[slot].exitStatus
+  fsCloseAllForTask(id)
   tasks[slot] = Task()
   reapCountValue = reapCountValue + 1'u64
   true
+
+proc taskReapOrphans*(): uint64 =
+  ## Reap finished user tasks whose parent is the boot kernel task. Called from
+  ## the idle loop and exposed for self-tests.
+  if not schedulerReady:
+    return 0'u64
+  var guard = irqLock()
+  var reaped = 0'u64
+  for i in 1 ..< MaxTasksInt:
+    if tasks[i].state == tsDone and tasks[i].isUser and
+        tasks[i].parentId == 0'u32:
+      var status = 0'u64
+      if taskReap(TaskId(i), status):
+        orphanReapCountValue = orphanReapCountValue + 1'u64
+        reaped = reaped + 1'u64
+  irqUnlock(guard)
+  reaped
+
+proc taskIdleReapHook() {.nimcall.} =
+  discard taskReapOrphans()
 
 proc taskStackCanaryIntact*(id: TaskId): bool =
   stackCanaryIntact(int(id))
@@ -442,6 +471,7 @@ proc taskExit*() {.noreturn.} =
     irqUnlock(guard)
     taskFail("exit from non-running task")
   let id = TaskId(cur)
+  fsCloseAllForTask(id)
   tasks[cur].state = tsDone
   tasks[cur].exitStatus = 0'u64
   exitCountValue = exitCountValue + 1'u64

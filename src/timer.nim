@@ -378,10 +378,22 @@ proc timerIdleWaitOnce*() =
   irqUnlock(guard)
   waitForInterrupt()
 
+type TimerIdleHook* = proc() {.nimcall.}
+
+var timerIdleHook: TimerIdleHook = nil
+
+proc setTimerIdleHook*(hook: TimerIdleHook) =
+  timerIdleHook = hook
+
+proc timerIdleHookInstalled*(): bool {.inline.} =
+  not timerIdleHook.isNil
+
 proc timerIdleLoop*() {.noreturn.} =
   if not timerReady:
     idleForever()
   while true:
+    if not timerIdleHook.isNil:
+      timerIdleHook()
     timerIdleWaitOnce()
 
 proc ticksToNs*(tickCount: uint64): uint64 =

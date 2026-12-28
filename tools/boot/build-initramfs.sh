@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Stage the read-only initramfs tree and pack it into build/initramfs.img.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+stage="build/initramfs-root"
+out="build/initramfs.img"
+rm -rf "$stage"
+mkdir -p "$stage/bin" "$stage/data/nested"
+
+cp build/elf-fixtures/child.elf "$stage/bin/child"
+cp build/elf-fixtures/fsprobe.elf "$stage/bin/fsprobe"
+cp build/elf-fixtures/orphan.elf "$stage/bin/orphan"
+printf 'KATANA initramfs\n' > "$stage/data/hello.txt"
+: > "$stage/data/empty"
+printf 'deep\n' > "$stage/data/nested/deep.txt"
+
+python3 tools/boot/mkinitramfs.py "$stage" "$out"
+
+size="$(stat -c %s "$out")"
+if (( size > 131072 )); then
+    echo "build-initramfs: archive exceeds 128 KiB ($size bytes)" >&2
+    exit 1
+fi
