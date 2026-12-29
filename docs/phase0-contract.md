@@ -305,21 +305,28 @@ The flags are load-bearing:
   `TTY_ISIG = 4` (mask 7, default canonical+echo+isig). Canonical input buffers
   until CR/LF, normalizes CR to NL, supports Backspace/DEL erase, Delete,
   Left/Right/Home/End cursor movement via `ESC [ A/B/C/D/H/F` and
-  `ESC [ 1/3/4/7/8 ~`, Ctrl-U whole-line kill, Ctrl-C discard + `^C\n` +
-  SIGINT event, Ctrl-Z discard + `^Z\n` + SIGTSTP event, and Ctrl-D EOF (empty
-  line yields a zero-length read; a non-empty line flushes without newline).
+  `ESC [ 1/3/4/7/8 ~` plus Ctrl-A/B/E/F aliases, Ctrl-W whitespace-delimited
+  word erase before the cursor, Ctrl-U prefix kill from start to cursor,
+  Ctrl-K suffix kill from cursor to end, Ctrl-Y yank of the single bounded
+  last-kill buffer (`LineHistorySize` bytes; each kill replaces it and it
+  survives submission until `lineInit`), Ctrl-C discard + `^C\n` + SIGINT
+  event, Ctrl-Z discard + `^Z\n` + SIGTSTP event, and Ctrl-D EOF (empty line
+  yields a zero-length read; a non-empty line flushes without newline).
   Canonical input decodes UTF-8 incrementally through `Utf8Decoder`: each
-  completed scalar is stored as canonical bytes with a per-scalar byte length
-  and display width, and an `editCursor` scalar index drives mid-line
-  insertion/deletion that shifts records and keeps byte starts/widths
-  consistent. At end-of-line, printable echo and Backspace keep compact output
-  (`echo` bytes / `eraseBackspaces = width` cells, 0 for combining marks and 2
-  for wide scalars); cursor movement, mid-line edits, history recall, and
-  off-end Ctrl-U emit a bounded full-line redraw that moves left with `\b`,
-  reprints the new UTF-8 bytes, blanks removed tail cells with spaces, and
-  returns to the new cursor column (`LineFeedResult.echo` holds up to 1024
-  bytes), while end-of-line Ctrl-U keeps `eraseBackspaces` for the summed cell
-  width. A bounded canonical escape parser consumes supported CSI edit keys,
+  completed scalar is stored as canonical bytes with a per-scalar byte length,
+  display width, and Unicode codepoint, and an `editCursor` scalar index
+  drives mid-line insertion/deletion that shifts records and keeps byte
+  starts/widths consistent. At end-of-line, printable echo and Backspace keep
+  compact output (`echo` bytes / `eraseBackspaces = width` cells, 0 for
+  combining marks and 2 for wide scalars); Ctrl-W and Ctrl-U at the end use
+  compact `eraseBackspaces` for the killed cells, while cursor movement,
+  mid-line edits, mid-line/prefix kills, history recall, and yank emit a
+  bounded full-line redraw that moves left with `\b`, reprints the new UTF-8
+  bytes, blanks removed tail cells with spaces, and returns to the new cursor
+  column (`LineFeedResult.echo` holds up to 1024 bytes). Ctrl-Y rebuilds
+  scalar/width records from the kill buffer, inserts all-or-nothing at the
+  cursor (capacity overflow rejects the whole yank), and leaves history
+  browsing. A bounded canonical escape parser consumes supported CSI edit keys,
   ignores unsupported/malformed sequences into `escapesIgnored` without
   inserting payload bytes, replays a lone ESC's following key, and cancels on
   control bytes so Enter/Ctrl-C are never swallowed; `ESC [ 3 ~` deletes the
@@ -333,7 +340,8 @@ The flags are load-bearing:
   splitting it, and leaving canonical mode resets partial UTF-8 decoder and
   escape parser state. Audit counters track lines/bytesIn/bytesOut/erases/
   lineKills/interrupts/suspends/eofs/overflows/utf8Invalid/cursorMoves/
-  historyRecalls/escapesIgnored. `src/consoleinput.nim` exposes a byte hook:
+  historyRecalls/escapesIgnored/wordErases/tailKills/yanks.
+  `src/consoleinput.nim` exposes a byte hook:
   `src/tty.nim`'s `ttyInputByteHook` feeds canonical bytes to `lineFeed`
   directly in the input IRQ top half, queues echo bytes in a bounded 4096-byte
   ring drained by the trap-return auxiliary hook (`ttyDrainPendingEcho`), and
@@ -748,7 +756,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |
 | `just test-pipe` | Build and boot the pipe/fcntl/O_CLOEXEC model + `/bin/pipeprobe` fixture, then drive the normal shell over COM1 to verify stdin redirection, single- and multi-stage pipelines (builtin and external stages), pipeline-stage output redirection, file contents, error recovery, and clean probe/audit summaries; asserts `KATANA: PIPE OK` on the model variant and exact live transcript. |
-| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, UTF-8 scalar echo/editing and width-aware erase counts, cursor Left/Right/Home/End/Delete editing with bounded redraw echo, history Up/Down recall and draft restore, escape recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
+| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, UTF-8 scalar echo/editing and width-aware erase counts, cursor Left/Right/Home/End/Delete editing with bounded redraw echo, Ctrl-W word erase, Ctrl-K suffix kill, Ctrl-Y all-or-nothing yank, Ctrl-A/B/E/F motion aliases, history Up/Down recall and draft restore, escape recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
 | `just test-jobs` | Build and boot the sessions/process-group/job-control model + `/bin/jobprobe` fixture (groups/sessions/foreground pgrp/stop-continue waits), then drive the normal shell over COM1 to verify `jobs`, `fg`/`bg`, Ctrl-Z stop/continue, Ctrl-C exit status 130, trailing `&` background jobs, and foreground-group isolation (Ctrl-C at the prompt leaves background jobs running); asserts `KATANA: JOB OK` and exact live transcript. |
 | `just test-fullscreen` | Build and boot `/bin/fullprobe` through the normal shell over COM1 with QEMU monitor screendumps; asserts the exact raw escape stream, alternate-screen main/cursor/attribute restoration, scroll-region newline isolation, ICH/DCH/ECH/IL/DL/SU/SD cell results, final marker, and clean shutdown. |
 | `just test-query` | Build and boot `/bin/queryprobe` through the normal shell over COM1 with QEMU monitor screendump; asserts exact raw query/mode stream, ring-3 CPR/DSR/DA replies including queued queries, invisible query/mode sequences (blank framebuffer cells), marker glyph, no failure diagnostics, and clean shutdown. |
