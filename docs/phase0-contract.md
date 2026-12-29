@@ -365,7 +365,18 @@ The flags are load-bearing:
   browsing) or keeps the untouched draft on a failed search, then submits
   normally, Ctrl-G cancels and redraws the untouched draft, Ctrl-C/Ctrl-Z keep
   their discard-and-signal behavior, and other controls/escape sequences are
-  consumed without editing the hidden line. C1
+  consumed without editing the hidden line. Bracketed paste markers are
+  recognized in normal canonical editing (not during search): `CSI 200~`
+  enters capture with no echo, printable ASCII and validated non-C1 UTF-8
+  scalars accumulate in a bounded `LineEditSize` buffer with CR/LF/TAB mapped
+  to one space and other C0/DEL/invalid UTF-8 discarded into `pasteDrops`, so
+  embedded Enter/Backspace/Ctrl-C/Ctrl-Z/Ctrl-R/Ctrl-S/escape bytes never edit,
+  signal, search, or submit the line. `CSI 201~` commits the whole buffered
+  text at the cursor through the existing UTF-8 insertion/redraw path in one
+  bounded redraw (oversized pastes reject all-or-nothing via `overflows`),
+  empty pastes are no-ops, a mismatched end-marker prefix flushes as literal
+  paste bytes, and leaving canonical mode resets incomplete capture with the
+  decoder/escape/search state. C1
   controls are ignored, malformed/overlong/truncated sequences are dropped and
   counted in `utf8Invalid` while a following non-continuation byte is replayed
   through normal ASCII/control handling, overflow rejects an entire scalar
@@ -374,7 +385,7 @@ The flags are load-bearing:
   lines/bytesIn/bytesOut/erases/lineKills/interrupts/suspends/eofs/overflows/
   utf8Invalid/cursorMoves/historyRecalls/escapesIgnored/wordErases/tailKills/
   yanks/wordMoves/wordKills/killCoalesces/yankPops/reverseSearches/
-  forwardSearches/searchCancels.
+  forwardSearches/searchCancels/pastes/pasteBytes/pasteDrops.
   `src/consoleinput.nim` exposes a byte hook:
   `src/tty.nim`'s `ttyInputByteHook` feeds canonical bytes to `lineFeed`
   directly in the input IRQ top half, queues echo bytes in a bounded 4096-byte
@@ -763,6 +774,14 @@ The flags are load-bearing:
   entry through the existing scalar rebuild path. Regex or case-insensitive
   matching, search wrapping past either history end, tab completion, history
   persistence, and multi-row wrap-aware redraw remain deferred.
+- **Passing bracketed-paste payloads through normal key dispatch or adding a
+  shell-side enable sequence:** rejected for this milestone. The line
+  discipline recognizes `CSI 200~`/`CSI 201~` directly and buffers sanitized
+  paste bytes until the closing marker, so pasted newlines/controls cannot
+  submit or signal; a single redraw reuses the existing UTF-8 insertion path.
+  Advertising `?2004h/l` from `/bin/init`, mouse/clipboard sources, paste undo,
+  paste during incremental search, and multi-line/wrap-aware editing remain
+  deferred.
 ## Interface Contract
 
 Current targets, each backed by the exact commands recorded here.
@@ -797,7 +816,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |
 | `just test-pipe` | Build and boot the pipe/fcntl/O_CLOEXEC model + `/bin/pipeprobe` fixture, then drive the normal shell over COM1 to verify stdin redirection, single- and multi-stage pipelines (builtin and external stages), pipeline-stage output redirection, file contents, error recovery, and clean probe/audit summaries; asserts `KATANA: PIPE OK` on the model variant and exact live transcript. |
-| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, UTF-8 scalar echo/editing and width-aware erase counts, cursor Left/Right/Home/End/Delete editing with bounded redraw echo, Ctrl-W word erase, Ctrl-K suffix kill, Ctrl-Y all-or-nothing yank, Ctrl-A/B/E/F motion aliases, history Up/Down recall and draft restore, Ctrl-R incremental reverse search and Ctrl-S incremental forward search display/advance/accept/Ctrl-G cancel, escape recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
+| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, UTF-8 scalar echo/editing and width-aware erase counts, cursor Left/Right/Home/End/Delete editing with bounded redraw echo, Ctrl-W word erase, Ctrl-K suffix kill, Ctrl-Y all-or-nothing yank, Ctrl-A/B/E/F motion aliases, history Up/Down recall and draft restore, Ctrl-R incremental reverse search and Ctrl-S incremental forward search display/advance/accept/Ctrl-G cancel, bracketed-paste literal capture/sanitization/commit/marker recovery/overflow, escape recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
 | `just test-jobs` | Build and boot the sessions/process-group/job-control model + `/bin/jobprobe` fixture (groups/sessions/foreground pgrp/stop-continue waits), then drive the normal shell over COM1 to verify `jobs`, `fg`/`bg`, Ctrl-Z stop/continue, Ctrl-C exit status 130, trailing `&` background jobs, and foreground-group isolation (Ctrl-C at the prompt leaves background jobs running); asserts `KATANA: JOB OK` and exact live transcript. |
 | `just test-fullscreen` | Build and boot `/bin/fullprobe` through the normal shell over COM1 with QEMU monitor screendumps; asserts the exact raw escape stream, alternate-screen main/cursor/attribute restoration, scroll-region newline isolation, ICH/DCH/ECH/IL/DL/SU/SD cell results, final marker, and clean shutdown. |
 | `just test-query` | Build and boot `/bin/queryprobe` through the normal shell over COM1 with QEMU monitor screendump; asserts exact raw query/mode stream, ring-3 CPR/DSR/DA replies including queued queries, invisible query/mode sequences (blank framebuffer cells), marker glyph, no failure diagnostics, and clean shutdown. |

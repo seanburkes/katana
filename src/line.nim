@@ -27,6 +27,9 @@ const
   SearchForwardPrefixCells = 12'u32
   SearchForwardFailedPrefixCells = 19'u32
   SearchSuffixCells = 3'u32
+  PasteEndMarker: array[6, uint8] = [
+    0x1B'u8, uint8(ord('[')), uint8(ord('2')), uint8(ord('0')),
+    uint8(ord('1')), uint8(ord('~'))]
 
 type
   LineEvent* = enum
@@ -69,6 +72,9 @@ type
     reverseSearches*: uint64
     forwardSearches*: uint64
     searchCancels*: uint64
+    pastes*: uint64
+    pasteBytes*: uint64
+    pasteDrops*: uint64
 
   EditScalar = object
     start: uint16
@@ -111,6 +117,11 @@ type
     searchQueryLen: uint32
     searchMatchPos: uint32
     searchScreenCells: uint32
+    pasteActive: bool
+    pasteBuf: array[LineEditSize, uint8]
+    pasteLen: uint32
+    pasteOverflow: bool
+    pasteMarkerPos: uint8
     killRing: array[LineKillRingEntries, array[LineHistorySize, uint8]]
     killRingLen: array[LineKillRingEntries, uint16]
     killRingCount: uint32
@@ -144,6 +155,12 @@ proc resetSearch(ld: var LineDiscipline) =
   ld.searchMatchPos = 0'u32
   ld.searchScreenCells = 0'u32
 
+proc resetPaste(ld: var LineDiscipline) =
+  ld.pasteActive = false
+  ld.pasteLen = 0'u32
+  ld.pasteOverflow = false
+  ld.pasteMarkerPos = 0'u8
+
 proc resetEscape(ld: var LineDiscipline) =
   ld.escState = esGround
   ld.escParam = 0'u32
@@ -162,6 +179,7 @@ proc lineSetFlags*(ld: var LineDiscipline, flags: uint64): bool =
     utf8Reset(ld.decoder)
     resetEscape(ld)
     resetSearch(ld)
+    resetPaste(ld)
   true
 
 proc lineHasInput*(ld: LineDiscipline): bool {.inline.} =
@@ -1017,6 +1035,88 @@ proc submitEditLine(ld: var LineDiscipline, res: var LineFeedResult,
   flushEditLine(ld, true)
   ld.audit.bytesIn = ld.audit.bytesIn + 1'u64
 
+proc appendPasteByte(ld: var LineDiscipline, value: uint8) =
+  if ld.pasteOverflow:
+    ld.audit.pasteDrops = ld.audit.pasteDrops + 1'u64
+    return
+  if ld.pasteLen >= uint32(LineEditSize):
+    ld.pasteOverflow = true
+    ld.audit.overflows = ld.audit.overflows + 1'u64
+    ld.audit.pasteDrops = ld.audit.pasteDrops + 1'u64
+    return
+  ld.pasteBuf[int(ld.pasteLen)] = value
+  ld.pasteLen = ld.pasteLen + 1'u32
+
+proc pasteAsciiData(ld: var LineDiscipline, value: uint8) =
+  if value == 9'u8 or value == 10'u8 or value == 13'u8:
+    appendPasteByte(ld, 32'u8)
+  elif value >= 32'u8 and value < 127'u8:
+    appendPasteByte(ld, value)
+  else:
+    ld.audit.pasteDrops = ld.audit.pasteDrops + 1'u64
+
+proc appendPasteScalar(ld: var LineDiscipline, cp: uint32) =
+  if cp <= 0x9F'u32:
+    ld.audit.pasteDrops = ld.audit.pasteDrops + 1'u64
+    return
+  var encoded: array[4, uint8]
+  let n = utf8Encode(cp, encoded)
+  if n == 0'u8:
+    ld.audit.utf8Invalid = ld.audit.utf8Invalid + 1'u64
+    ld.audit.pasteDrops = ld.audit.pasteDrops + 1'u64
+    return
+  var i = 0'u8
+  while i < n:
+    appendPasteByte(ld, encoded[int(i)])
+    inc i
+
+proc startPaste(ld: var LineDiscipline) =
+  ld.pasteActive = true
+  ld.pasteLen = 0'u32
+  ld.pasteOverflow = false
+  ld.pasteMarkerPos = 0'u8
+
+proc flushPasteMarkerPrefix(ld: var LineDiscipline, count: uint8) =
+  var i = 0'u8
+  while i < count:
+    pasteAsciiData(ld, PasteEndMarker[int(i)])
+    inc i
+
+proc finishPaste(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  ld.pasteActive = false
+  ld.pasteMarkerPos = 0'u8
+  ld.audit.pastes = ld.audit.pastes + 1'u64
+  if ld.pasteOverflow:
+    ld.pasteLen = 0'u32
+    ld.pasteOverflow = false
+    return
+  let n = int(ld.pasteLen)
+  ld.pasteLen = 0'u32
+  if n > 0:
+    breakKillChain(ld)
+    if insertTextAtCursor(ld, ld.pasteBuf, n, res, echoOn):
+      ld.audit.pasteBytes = ld.audit.pasteBytes + uint64(n)
+
+proc handlePasteByte(ld: var LineDiscipline, b: uint8,
+    res: var LineFeedResult, echoOn: bool): bool =
+  if ld.pasteMarkerPos > 0'u8:
+    if b == PasteEndMarker[int(ld.pasteMarkerPos)]:
+      if ld.pasteMarkerPos == 5'u8:
+        finishPaste(ld, res, echoOn)
+      else:
+        ld.pasteMarkerPos = ld.pasteMarkerPos + 1'u8
+      return true
+    flushPasteMarkerPrefix(ld, ld.pasteMarkerPos)
+    ld.pasteMarkerPos = 0'u8
+  if b == 0x1B'u8:
+    ld.pasteMarkerPos = 1'u8
+    return true
+  if b >= 0x80'u8:
+    return false
+  pasteAsciiData(ld, b)
+  true
+
 proc handleSearchAsciiByte(ld: var LineDiscipline, ch: uint8,
     res: var LineFeedResult, echoOn: bool): bool =
   if ch == 3'u8 or ch == 26'u8:
@@ -1126,6 +1226,9 @@ proc processAsciiByte(ld: var LineDiscipline, ch: uint8, res: var LineFeedResult
 
 proc processScalar(ld: var LineDiscipline, cp: uint32,
     res: var LineFeedResult, echoOn: bool) =
+  if ld.pasteActive:
+    appendPasteScalar(ld, cp)
+    return
   if cp <= 0x9F'u32:
     # C1 controls are valid UTF-8 but not printable line input.
     return
@@ -1242,6 +1345,8 @@ proc handleEscapeByte(ld: var LineDiscipline, b: uint8,
               cursorEnd(ld, res, echoOn)
             of 3'u32:
               deleteAtCursor(ld, res, echoOn)
+            of 200'u32:
+              startPaste(ld)
             else:
               recognized = false
           else:
@@ -1296,13 +1401,43 @@ proc lineFeed*(ld: var LineDiscipline, ch: uint8,
   ## scalars are echoed as their original bytes; cursor keys and Alt-B/F move
   ## by scalar/word with bounded redraw; kills fill a bounded kill ring and
   ## Ctrl-Y/Alt-Y yank/rotate it; Up/Down browse command history; Ctrl-R runs
-  ## an incremental reverse history search over that bounded ring.
+  ## an incremental reverse history search over that bounded ring. Bracketed
+  ## paste markers capture literal text and commit it on the closing marker.
   res = LineFeedResult()
   if not lineIsCanonical(ld):
     return
   let echoOn = (ld.flags and TtyEcho) != 0'u64
   var b = ch
   while true:
+    if ld.pasteActive:
+      if ld.decoder.remaining > 0'u8:
+        let step = utf8Feed(ld.decoder, b)
+        case step.status
+        of usNeedMore:
+          return
+        of usScalar:
+          processScalar(ld, step.codepoint, res, echoOn)
+          return
+        of usInvalid:
+          ld.audit.utf8Invalid = ld.audit.utf8Invalid + 1'u64
+          ld.audit.pasteDrops = ld.audit.pasteDrops + 1'u64
+          if not step.reprocess:
+            return
+      if handlePasteByte(ld, b, res, echoOn):
+        return
+      let step = utf8Feed(ld.decoder, b)
+      case step.status
+      of usNeedMore:
+        return
+      of usScalar:
+        processScalar(ld, step.codepoint, res, echoOn)
+        return
+      of usInvalid:
+        ld.audit.utf8Invalid = ld.audit.utf8Invalid + 1'u64
+        ld.audit.pasteDrops = ld.audit.pasteDrops + 1'u64
+        if not step.reprocess:
+          return
+      continue
     if ld.escState != esGround:
       if handleEscapeByte(ld, b, res, echoOn):
         return

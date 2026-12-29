@@ -1123,6 +1123,113 @@ proc testForwardSearchBoundsAndSignals(): LineAudit =
   expectPeekString(ld, "yz\n", "forward search raw roundtrip line")
   result = ld.audit
 
+proc testBracketedPasteBasic(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  var res = feedSeq(ld, "\x1b[200~")
+  require(res.echoLen == 0'u32 and res.eraseBackspaces == 0'u32 and
+      res.event == leNone, "paste start marker echoed or raised event")
+  res = feedSeq(ld, "echo first\nsecond\tthird\x03\x7f")
+  require(res.echoLen == 0'u32 and res.eraseBackspaces == 0'u32 and
+      res.event == leNone and ld.audit.pastes == 0'u64 and
+      ld.audit.pasteBytes == 0'u64 and ld.audit.pasteDrops == 2'u64,
+    "paste capture echoed or counted wrong")
+  res = feedSeq(ld, "\x1b[201~")
+  expectEchoBytes(res, "echo first second third", "paste commit echo")
+  require(ld.audit.pastes == 1'u64 and ld.audit.pasteBytes == 23'u64 and
+      ld.audit.pasteDrops == 2'u64, "paste commit audit mismatch")
+  res = feed(ld, uint8(ord('\n')))
+  expectEchoBytes(res, "\n", "paste line newline echo")
+  expectPeekString(ld, "echo first second third\n", "paste line result")
+  require(ld.audit.interrupts == 0'u64 and ld.audit.lines == 1'u64,
+    "paste control byte signaled or submitted early")
+  result = ld.audit
+
+proc testBracketedPasteMidlineAndUtf8(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "pre")
+  var res = feedSeq(ld, "\x1b[200~")
+  require(res.echoLen == 0'u32, "paste end-of-line start marker echoed")
+  res = feedSeq(ld, " X caf\xc3\xa9\xe4\xb8\xad")
+  require(res.echoLen == 0'u32 and ld.audit.pastes == 0'u64,
+    "paste UTF-8 echoed or finished early")
+  res = feedSeq(ld, "\x1b[201~")
+  expectRedrawEcho(res, 3'u32, "pre X caf\xc3\xa9\xe4\xb8\xad",
+    0'u32, 0'u32, "paste UTF-8 commit redraw")
+  require(ld.audit.pastes == 1'u64 and ld.audit.pasteBytes == 11'u64,
+    "paste UTF-8 byte audit mismatch")
+  res = feed(ld, 127'u8)
+  require(res.eraseBackspaces == 2'u32 and res.echoLen == 0'u32,
+    "paste wide scalar backspace mismatch")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "pre X caf\xc3\xa9\n", "paste UTF-8 line result")
+
+  discard feedSeq(ld, "ab")
+  discard feedSeq(ld, "\x1b[D")
+  discard feedSeq(ld, "\x1b[200~")
+  discard feedSeq(ld, "XY")
+  res = feedSeq(ld, "\x1b[201~")
+  expectRedrawEcho(res, 1'u32, "aXYb", 0'u32, 1'u32,
+    "paste mid-line redraw echo")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "aXYb\n", "paste mid-line line result")
+  result = ld.audit
+
+proc testBracketedPasteBoundsAndReset(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  var res = feedSeq(ld, "\x1b[200~\x1b[201~")
+  require(res.echoLen == 0'u32 and ld.audit.pastes == 1'u64 and
+      ld.audit.pasteBytes == 0'u64 and ld.audit.pasteDrops == 0'u64,
+    "empty paste mismatch")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "\n", "empty paste line result")
+
+  discard feedSeq(ld, "\x1b[200~")
+  discard feedSeq(ld, "a\x1b[20x")
+  res = feedSeq(ld, "\x1b[201~")
+  expectEchoBytes(res, "a[20x", "paste end-marker mismatch recovery echo")
+  require(ld.audit.pasteDrops == 1'u64 and ld.audit.pasteBytes == 5'u64,
+    "paste end-marker mismatch recovery audit")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "a[20x\n", "paste marker recovery line")
+
+  discard feedSeq(ld, "\x1b[200~")
+  res = feedSeq(ld, "ok\x03\x1a\x12\x13\x7f")
+  require(res.echoLen == 0'u32 and res.event == leNone,
+    "paste control byte echoed or raised event")
+  res = feedSeq(ld, "\x1b[201~")
+  expectEchoBytes(res, "ok", "paste control drop commit echo")
+  require(ld.audit.interrupts == 0'u64 and ld.audit.suspends == 0'u64 and
+      ld.audit.reverseSearches == 0'u64 and ld.audit.forwardSearches == 0'u64 and
+      ld.audit.pasteDrops == 6'u64, "paste control bytes were dispatched")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "ok\n", "paste control drop line")
+
+  let overBefore = ld.audit.overflows
+  discard feedSeq(ld, "\x1b[200~")
+  for i in 0 ..< LineEditSize + 4:
+    res = feed(ld, uint8(ord('a')))
+  require(res.echoLen == 0'u32, "oversized paste echoed before end marker")
+  res = feedSeq(ld, "\x1b[201~")
+  require(res.echoLen == 0'u32 and res.eraseBackspaces == 0'u32 and
+      ld.audit.overflows == overBefore + 1'u64,
+    "oversized paste was not rejected atomically")
+  discard feed(ld, uint8(ord('z')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "z\n", "oversized paste changed edit line")
+
+  discard feedSeq(ld, "keep")
+  discard feedSeq(ld, "\x1b[200~abc")
+  require(lineSetFlags(ld, 0'u64), "paste raw flag set failed")
+  require(lineSetFlags(ld, TtyDefaultFlags), "paste canonical flag set failed")
+  res = feed(ld, uint8(ord('z')))
+  expectEchoChar(res, 'z', "raw roundtrip did not clear paste capture")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "keepz\n", "paste raw roundtrip line result")
+  result = ld.audit
+
 proc testUtf8Editing(): LineAudit =
   var ld: LineDiscipline
   lineInit(ld)
@@ -1306,6 +1413,9 @@ proc addAudit(sum: var LineAudit, part: LineAudit) =
   sum.reverseSearches = sum.reverseSearches + part.reverseSearches
   sum.forwardSearches = sum.forwardSearches + part.forwardSearches
   sum.searchCancels = sum.searchCancels + part.searchCancels
+  sum.pastes = sum.pastes + part.pastes
+  sum.pasteBytes = sum.pasteBytes + part.pasteBytes
+  sum.pasteDrops = sum.pasteDrops + part.pasteDrops
 
 proc testModel(): LineAudit =
   addAudit(result, testCanonicalBasics())
@@ -1331,6 +1441,9 @@ proc testModel(): LineAudit =
   addAudit(result, testForwardSearchQueryAndFailure())
   addAudit(result, testForwardSearchUtf8Accept())
   addAudit(result, testForwardSearchBoundsAndSignals())
+  addAudit(result, testBracketedPasteBasic())
+  addAudit(result, testBracketedPasteMidlineAndUtf8())
+  addAudit(result, testBracketedPasteBoundsAndReset())
   discard serial.writeString("TTY: model ok\n")
 
 proc waitAndReap(id: TaskId): uint64 =
@@ -1422,6 +1535,12 @@ proc runPositive() =
     "model forward search audit did not advance")
   require(modelAudit.searchCancels >= 2'u64,
     "model search cancel audit did not advance")
+  require(modelAudit.pastes >= 5'u64,
+    "model paste audit did not advance")
+  require(modelAudit.pasteBytes >= 40'u64,
+    "model paste bytes audit did not advance")
+  require(modelAudit.pasteDrops >= 10'u64,
+    "model paste drops audit did not advance")
   require(taskCount() == 1, "tty test left tasks behind")
   require(fsOpenHandleCount() == 0 and fsOpenDescriptionCount() == 0,
     "tty test leaked descriptors")
@@ -1469,6 +1588,12 @@ proc runPositive() =
   writeU64(modelAudit.forwardSearches)
   discard serial.writeString(" searchCancels=")
   writeU64(modelAudit.searchCancels)
+  discard serial.writeString(" pastes=")
+  writeU64(modelAudit.pastes)
+  discard serial.writeString(" pasteBytes=")
+  writeU64(modelAudit.pasteBytes)
+  discard serial.writeString(" pasteDrops=")
+  writeU64(modelAudit.pasteDrops)
   discard serial.writeString("\n")
   discard serial.writeString("KATANA: TTY OK\n")
   katanaHalt()
