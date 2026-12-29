@@ -16,6 +16,18 @@ _start:
     jne .Lchild_bad
     cmpq $2, %r12
     jne .Lchild_bad
+    /* Fresh/spawned/exec image starts with the default x87/SSE image. */
+    movq %xmm0, %rax
+    testq %rax, %rax
+    jne .Lchild_bad
+    subq $16, %rsp
+    stmxcsr 8(%rsp)
+    cmpl $0x1F80, 8(%rsp)
+    jne .Lchild_bad_restore
+    addq $16, %rsp
+    fnstsw %ax
+    testw %ax, %ax
+    jne .Lchild_bad
     cmpq $0, child_bss(%rip)
     jne .Lchild_bad
     cmpq $0, child_bss+8(%rip)
@@ -40,6 +52,8 @@ _start:
     movl $SYS_EXIT, %eax
     movl $42, %edi
     int $0x80
+.Lchild_bad_restore:
+    addq $16, %rsp
 .Lchild_bad:
     leaq .Lbad(%rip), %rdi
     call .Lwrite_str

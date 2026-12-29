@@ -40,6 +40,13 @@ katana_read_cr4:
     ret
 .size katana_read_cr4, .-katana_read_cr4
 
+.global katana_write_cr4
+.type katana_write_cr4, @function
+katana_write_cr4:
+    movq %rdi, %cr4
+    ret
+.size katana_write_cr4, .-katana_write_cr4
+
 /* uint64_t katana_read_efer(void) ----- */
 .global katana_read_efer
 .type katana_read_efer, @function

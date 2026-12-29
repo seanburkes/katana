@@ -1,10 +1,11 @@
 ## Fixed-pool kernel tasks, cooperative yielding, timer preemption, and the
 ## unified interrupt-return context switch.
 ##
-## Policy: kernel tasks own only general-purpose registers. The kernel is built
-## with -mgeneral-regs-only and `check-elf` rejects FP/SIMD operands, so there
-## is no FP/SIMD task state to save. User-mode XSAVE/FP policy is out of scope.
-## Stacks are static 16 KiB BSS slots owned by a task until it exits.
+## Policy: kernel code is built with -mgeneral-regs-only and `check-elf`
+## rejects FP/SIMD register operands. User tasks still own x87/SSE register
+## state, so every task carries a 16-byte-aligned 512-byte FXSAVE image that is
+## saved/restored on real switches, copied on fork, and reset on exec. Stacks
+## are static 16 KiB BSS slots owned by a task until it exits.
 
 import ./exceptions
 import ./timer
@@ -13,6 +14,7 @@ import ./serial
 import ./scheduler
 import ./paging
 import ./signals
+import ./fpu
 
 export scheduler.MaxTasks, scheduler.TaskId
 
@@ -81,6 +83,7 @@ type
 var
   tasks: array[MaxTasks, Task]
   taskStacks {.align: 16.}: array[MaxTasks, array[TaskStackSize, uint8]]
+  fpuStates {.align: 16.}: array[MaxTasks, array[FpuStateSize, uint8]]
   currentTaskIdValue {.volatile.}: TaskId = 0'u32
   schedulerReady = false
   preemptEnabled {.volatile.}: bool = false
@@ -193,6 +196,18 @@ proc initStackCanary(id: int) =
   base[0] = StackCanaryA
   base[1] = StackCanaryB
 
+proc fpuStatePtr(id: int): pointer {.inline.} =
+  addr fpuStates[id][0]
+
+proc initTaskFpuState(id: int) =
+  fpuCopyDefault(fpuStatePtr(id))
+
+proc copyTaskFpuState(dst, src: int) =
+  let d = cast[ptr UncheckedArray[uint8]](fpuStatePtr(dst))
+  let s = cast[ptr UncheckedArray[uint8]](fpuStatePtr(src))
+  for i in 0 ..< FpuStateSize:
+    d[i] = s[i]
+
 proc stackCanaryIntact(id: int): bool =
   if id <= 0 or id >= MaxTasksInt:
     return true
@@ -270,8 +285,12 @@ proc tasksInit*() =
   ## timer; normal boot remains tickless until preemption is enabled.
   if schedulerReady:
     return
+  if not fpuInitialized():
+    taskFail("FPU not initialized")
   for i in 0 ..< MaxTasksInt:
     tasks[i] = Task()
+    initTaskFpuState(i)
+  fpuRestore(fpuStatePtr(0))
   tasks[0].state = tsRunning
   currentTaskIdValue = 0'u32
   preemptEnabled = false
@@ -310,6 +329,15 @@ proc taskAuditSnapshot*(): TaskAudit =
 
 proc taskCurrentId*(): TaskId {.inline.} =
   currentTaskIdValue
+
+proc taskResetCurrentFpuState*() =
+  ## Reset the current ring-3 task's FPU image and live CPU state to the
+  ## default x87/SSE template (used on a successful SYS_EXEC).
+  let cur = int(currentTaskIdValue)
+  if cur <= 0 or cur >= MaxTasksInt:
+    return
+  initTaskFpuState(cur)
+  fpuRestore(fpuStatePtr(cur))
 
 proc taskState*(id: TaskId): TaskState =
   if id >= TaskId(MaxTasks):
@@ -350,6 +378,7 @@ proc taskSpawn*(entry: TaskProc, arg: pointer,
   tasks[slot].state = tsReady
   tasks[slot].entry = entry
   tasks[slot].arg = arg
+  initTaskFpuState(slot)
   initStackCanary(slot)
   initTaskFrame(slot)
   schedPolicyLockSelection()
@@ -394,6 +423,7 @@ proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
     tasks[slot].sid = tasks[int(parentId)].sid
   tasks[slot].aspace = aspace
   hookInheritCwd(TaskId(slot), parentId)
+  initTaskFpuState(slot)
   initStackCanary(slot)
   initUserTaskFrame(slot, entry, initialRsp, arg)
   schedPolicyLockSelection()
@@ -461,6 +491,8 @@ proc taskForkCurrent*(frame: ptr ExceptionFrame, outChild: var TaskId):
   tasks[slot].sid = tasks[cur].sid
   tasks[slot].aspace = childAspace
   tasks[slot].state = tsReady
+  fpuSave(fpuStatePtr(cur))
+  copyTaskFpuState(slot, cur)
   initStackCanary(slot)
   initForkUserTaskFrame(slot, frame)
   schedPolicyLockSelection()
@@ -1107,6 +1139,7 @@ proc scheduleFromTrap(frame: ptr ExceptionFrame,
   schedPolicyNoteSwitchCost(switchCost)
   # Point the CPU at the next kernel stack for any eventual CPL3 -> CPL0
   # trap, then activate the next address space before touching its state.
+  fpuSave(fpuStatePtr(curId))
   setTssRsp0(nxt.kernelStackTop)
   let nextRoot =
     if nxt.aspace.rootPhys != 0'u64: nxt.aspace.rootPhys
@@ -1120,6 +1153,7 @@ proc scheduleFromTrap(frame: ptr ExceptionFrame,
     let destroyErr = destroyAddressSpace(cur.aspace)
     if destroyErr != pgOk:
       taskFail("address-space teardown failed")
+  fpuRestore(fpuStatePtr(nextId))
   cast[ptr ExceptionFrame](nxt.savedRsp)
 
 proc taskTrapReturnHook(frame: ptr ExceptionFrame,

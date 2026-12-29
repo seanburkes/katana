@@ -105,17 +105,6 @@ katana_user_fault_priv_start:
 katana_user_fault_priv_end:
 
 .p2align 4
-/* fldz; with CR0.TS=1 expect #NM. Bytes stay in .rodata so kernel
- * disassembly checks never see an FP/SIMD operand in executable code. */
-.global katana_user_fault_fp_start
-katana_user_fault_fp_start:
-    .byte 0xd9, 0xee
-.Lff_stop:
-    jmp .Lff_stop
-.global katana_user_fault_fp_end
-katana_user_fault_fp_end:
-
-.p2align 4
 /* Cross-page write must fail with -EFAULT, emit no partial serial output, and
  * leave the task alive to print a message from its code page and exit 0. */
 .global katana_user_badwrite_start
@@ -147,3 +136,190 @@ katana_user_badwrite_start:
     .ascii "USER: badwrite ok\n"
 .global katana_user_badwrite_end
 katana_user_badwrite_end:
+
+.p2align 4
+/* Per-task FPU state payload. Data page layout (at UserDataVa):
+ *   +0  expected 64-bit XMM0 pattern
+ *   +8  expected x87 st0 double bits
+ *   +16 TSC ticks to spin after one yield
+ *   +24 MXCSR value to keep for this task
+ * The payload verifies the fresh-task default image, installs its distinct
+ * XMM/x87/MXCSR state, yields once, then spins across timer preemption while
+ * checking all three values every iteration. Exit 0 on success, 91 on fail. */
+.global katana_user_fp_state_start
+katana_user_fp_state_start:
+    subq $16, %rsp
+    movq %xmm0, %rax
+    testq %rax, %rax
+    jne .Lfps_fail
+    fnstsw %ax
+    testw %ax, %ax
+    jne .Lfps_fail
+    stmxcsr 8(%rsp)
+    cmpl $0x1F80, 8(%rsp)
+    jne .Lfps_fail
+    movabsq $0x0000008000001000, %rbx
+    movq 0(%rbx), %r12
+    movq 8(%rbx), %r13
+    movq 16(%rbx), %r14
+    movl 24(%rbx), %r15d
+    movq %r12, %xmm0
+    movl %r15d, 12(%rsp)
+    ldmxcsr 12(%rsp)
+    fldl 8(%rbx)
+    movl $3, %eax
+    int $0x80
+    movq %xmm0, %rax
+    cmpq %r12, %rax
+    jne .Lfps_fail
+    stmxcsr 8(%rsp)
+    cmpl %r15d, 8(%rsp)
+    jne .Lfps_fail
+    fstl 0(%rsp)
+    movq 0(%rsp), %rax
+    cmpq %r13, %rax
+    jne .Lfps_fail
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    movq %rax, %r8
+.Lfps_loop:
+    movq %xmm0, %rax
+    cmpq %r12, %rax
+    jne .Lfps_fail
+    stmxcsr 8(%rsp)
+    cmpl %r15d, 8(%rsp)
+    jne .Lfps_fail
+    fstl 0(%rsp)
+    movq 0(%rsp), %rax
+    cmpq %r13, %rax
+    jne .Lfps_fail
+    rdtsc
+    shlq $32, %rdx
+    orq %rdx, %rax
+    subq %r8, %rax
+    cmpq %r14, %rax
+    jb .Lfps_loop
+    addq $16, %rsp
+    xorl %edi, %edi
+    movl $2, %eax
+    int $0x80
+.Lfps_fail:
+    movl $91, %edi
+    movl $2, %eax
+    int $0x80
+.Lfps_stop:
+    jmp .Lfps_stop
+.global katana_user_fp_state_end
+katana_user_fp_state_end:
+
+.p2align 4
+/* Fork FPU inheritance payload. Data page layout:
+ *   +0  parent XMM0 pattern, +8 child mutated XMM0 pattern,
+ *   +16 parent x87 double bits. The child checks inherited state, mutates XMM
+ *   and x87, and exits 0; the parent waits, checks its own state survived
+ *   unchanged, and exits 0. Fail exit 92. */
+.global katana_user_fp_fork_start
+katana_user_fp_fork_start:
+    subq $32, %rsp
+    movabsq $0x0000008000001000, %rbx
+    movq 0(%rbx), %r12
+    movq 8(%rbx), %r13
+    movq 16(%rbx), %r14
+    movq %r12, %xmm0
+    fldl 16(%rbx)
+    xorl %edi, %edi
+    xorl %esi, %esi
+    xorl %edx, %edx
+    movl $18, %eax
+    int $0x80
+    testq %rax, %rax
+    js .Lfpf_fail
+    jz .Lfpf_child
+    movq %rax, %r15
+    movq %r15, %rdi
+    leaq 0(%rsp), %rsi
+    xorl %edx, %edx
+    movl $4, %eax
+    int $0x80
+    cmpq %r15, %rax
+    jne .Lfpf_fail
+    cmpq $0, 0(%rsp)
+    jne .Lfpf_fail
+    movq %xmm0, %rax
+    cmpq %r12, %rax
+    jne .Lfpf_fail
+    fstl 8(%rsp)
+    movq 8(%rsp), %rax
+    cmpq %r14, %rax
+    jne .Lfpf_fail
+    addq $32, %rsp
+    xorl %edi, %edi
+    movl $2, %eax
+    int $0x80
+.Lfpf_child:
+    movq %xmm0, %rax
+    cmpq %r12, %rax
+    jne .Lfpf_fail
+    fstl 8(%rsp)
+    movq 8(%rsp), %rax
+    cmpq %r14, %rax
+    jne .Lfpf_fail
+    movq %r13, %xmm0
+    fstp %st(0)
+    fld1
+    movq %xmm0, %rax
+    cmpq %r13, %rax
+    jne .Lfpf_fail
+    fstl 8(%rsp)
+    movabsq $0x3FF0000000000000, %rcx
+    cmpq %rcx, 8(%rsp)
+    jne .Lfpf_fail
+    addq $32, %rsp
+    xorl %edi, %edi
+    movl $2, %eax
+    int $0x80
+.Lfpf_fail:
+    movl $92, %edi
+    movl $2, %eax
+    int $0x80
+.Lfpf_stop:
+    jmp .Lfpf_stop
+.global katana_user_fp_fork_end
+katana_user_fp_fork_end:
+
+.p2align 4
+/* Exec FPU reset payload: poison XMM0/MXCSR/x87 then SYS_EXEC /bin/child,
+ * whose fixture verifies the default FP image before exiting 42. */
+.global katana_user_fp_exec_start
+katana_user_fp_exec_start:
+    movabsq $0x1122334455667788, %rax
+    movq %rax, %xmm0
+    movl $0x3F80, %eax
+    subq $32, %rsp
+    movl %eax, 24(%rsp)
+    ldmxcsr 24(%rsp)
+    fld1
+    leaq .Lfpe_arg0(%rip), %rax
+    movq %rax, 0(%rsp)
+    leaq .Lfpe_arg1(%rip), %rax
+    movq %rax, 8(%rsp)
+    movq $0, 16(%rsp)
+    leaq .Lfpe_path(%rip), %rdi
+    movq %rsp, %rsi
+    movl $2, %edx
+    movl $17, %eax
+    int $0x80
+    movl $93, %edi
+    movl $2, %eax
+    int $0x80
+.Lfpe_stop:
+    jmp .Lfpe_stop
+.Lfpe_path:
+    .asciz "/bin/child"
+.Lfpe_arg0:
+    .asciz "child"
+.Lfpe_arg1:
+    .asciz "fpu"
+.global katana_user_fp_exec_end
+katana_user_fp_exec_end:

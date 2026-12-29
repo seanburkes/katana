@@ -1,11 +1,13 @@
 ## User-mode foundation self-test: address-space isolation model, ring-3
 ## syscalls (write/yield/exit), per-task user fault containment, timer
-## preemption of ring-3 tasks, stack canaries, and a negative canary variant.
+## preemption of ring-3 tasks, stack canaries, FPU policy, and a negative
+## canary variant.
 
 import ./address
 import ./exceptions
 import ./memory
 import ./paging
+import ./fpu
 import ./serial
 import ./tasks
 import ./timer
@@ -213,13 +215,12 @@ proc testUserFaults() =
   expectUserFault(userImageFaultCode(), 14, "code-write user fault failed")
   expectUserFault(userImageFaultUnmapped(), 14, "unmapped-read user fault failed")
   expectUserFault(userImageFaultPriv(), 13, "privileged-instruction user fault failed")
-  expectUserFault(userImageFaultFp(), 7, "FP-instruction user fault failed")
   let after = userAuditSnapshot()
-  if after.userFaults != baseline.userFaults + 5'u64:
+  if after.userFaults != baseline.userFaults + 4'u64:
     userTestFail("user fault total mismatch")
   if after.faultCounts[14] != baseline.faultCounts[14] + 3'u64 or
       after.faultCounts[13] != baseline.faultCounts[13] + 1'u64 or
-      after.faultCounts[7] != baseline.faultCounts[7] + 1'u64:
+      after.faultCounts[7] != baseline.faultCounts[7]:
     userTestFail("per-vector user fault counts mismatch")
 
 proc testUserPreemption() =
@@ -288,8 +289,8 @@ proc printSummary() =
 proc runUserSelfTest() =
   if not userModeInitialized():
     userTestFail("user mode was not initialized")
-  if not userNoFpEnforced():
-    userTestFail("CR0.TS is not set")
+  if not fpuPolicyOk():
+    userTestFail("FPU FXSAVE/SSE policy is not enabled")
   if idtGateDpl(int(SyscallVector)) != 3 or
       not idtGatePresent(int(SyscallVector)):
     userTestFail("syscall gate is not present at DPL 3")

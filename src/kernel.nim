@@ -17,6 +17,7 @@ import ./acpi
 import ./apic
 import ./timer
 import ./irqsafety
+import ./fpu
 import ./tasks
 import ./scheduler
 import ./concurrency
@@ -30,6 +31,7 @@ import ./consoletest
 import ./usermode
 import ./tty
 import ./usertest
+import ./fputest
 import ./uaucctest
 import ./elftest
 import ./fstest
@@ -94,6 +96,13 @@ proc kmain() {.exportc, cdecl.} =
   if timerError != teOk:
     bootFailTimer(timerError)
 
+  let fpuError = fpuInit()
+  if fpuError != fpuOk:
+    case fpuError
+    of fpuNoFxsr: fail("CPU lacks FXSR support")
+    of fpuNoSse: fail("CPU lacks SSE support")
+    of fpuNoSse2: fail("CPU lacks SSE2 support")
+    of fpuOk: discard
   tasksInit()
   userModeInit()
 
@@ -153,6 +162,11 @@ proc kmain() {.exportc, cdecl.} =
   let userTest = userTestVariant()
   if userTest >= 0:
     runUserTest(userTest)
+    katanaHalt()
+
+  let fpuTest = fpuTestVariant()
+  if fpuTest >= 0:
+    runFpuTest(fpuTest)
     katanaHalt()
 
   let uaccessTest = uaccessTestVariant()

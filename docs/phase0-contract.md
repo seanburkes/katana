@@ -154,9 +154,16 @@ The flags are load-bearing:
   release frees the frame, and `freeFrame()` refuses shared or DMA-leased
   frames. Ring 3 enters through a DPL-3 `int 0x80` gate; the CPU uses TSS `rsp0`
   to switch to the task's static kernel stack, and ring-3 faults terminate only
-  the offending task. No FP/SIMD state is saved: `CR0.TS` makes ring-3 FP raise
-  `#NM` until XSAVE support exists. Static kernel task stacks carry a checked
-  low-end canary.
+  the offending task. `src/fpu.nim` checks CPUID leaf-1 FXSR/SSE/SSE2 and enables
+  FXSAVE/FXRSTOR support by setting `CR4.OSFXSR`/`CR4.OSXMMEXCPT`, setting
+  `CR0.MP`, and clearing `CR0.EM`/`CR0.TS`; missing features fail boot with a
+  named diagnostic. Every task slot owns a 16-byte-aligned 512-byte image in
+  `src/tasks.nim` initialized to the default x87/SSE template (`FCW=0x037F`,
+  `MXCSR=0x1F80`, `MXCSR_MASK=0xFFFF`, zero XMM/x87 data). Real switches save
+  the outgoing live state with `fxsave` and restore the incoming image with
+  `fxrstor`; same-task returns skip both. `src/boot/fpu.S` and `check-elf` keep
+  the kernel itself compiled without FP/SIMD register operands. Static kernel
+  task stacks carry a checked low-end canary.
 - **Fault-safe user access:** Kernel access to user memory goes only through
   `src/uaccess.nim` (`copyFromUser`/`copyToUser`/`copyStringFromUser`). Range
   checks cover the user arena; copies run with maskable interrupts clear so the
@@ -198,19 +205,22 @@ The flags are load-bearing:
   (`rip`/`rsp` from the loader, GPRs cleared, user `rsp`/`ss` in the 16-byte
   `iretq` tail) and returns through the existing `iretq` path. The task keeps
   its id, parent, scheduler state/weight, cwd, and fd table (including offsets
-  and unlinked-open lifetimes; there is no `O_CLOEXEC`); `CR0.TS` still traps
-  ring-3 FP/SIMD. `SYS_EXEC` is single-threaded, trap-only, and preserves the
-  task's kernel stack and TSS `rsp0`. Audit counters track successful `execs`
-  and failed `execFaults`.
+  and unlinked-open lifetimes; there is no `O_CLOEXEC`), and resets its
+  per-task x87/SSE image and live CPU state to the default FXSAVE template
+  (`taskResetCurrentFpuState()`). `SYS_EXEC` is single-threaded, trap-only, and
+  preserves the task's kernel stack and TSS `rsp0`. Audit counters track
+  successful `execs` and failed `execFaults`.
 - **Fork and copy-on-write `SYS_FORK` (18):** `SYS_FORK()` takes no arguments
   and is callable only from a ring-3 task in syscall trap context. The parent
   receives the child `TaskId`; the child receives 0 and resumes after
   `int 0x80` with copied GPRs and user `rip`/`rflags`/`rsp`/`ss` on its own
   static kernel stack; task-slot, frame, or fs-resource exhaustion returns
   `-ENOMEM` (invalid context `-EINVAL`) with no partial task. The child inherits
-  the parent's cwd and scheduler weight and stays runnable only after all state
-  is installed. `cloneAddressSpace()` copies only the user PML4 subtree,
-  retains every leaf frame, and marks writable leaves read-only with software
+  the parent's cwd, scheduler weight, and a snapshot of the parent's live
+  FXSAVE image (`fpuSave`s the parent first, then copies the 512-byte image);
+  it stays runnable only after all state is installed. `cloneAddressSpace()`
+  copies only the user PML4 subtree, retains every leaf frame, and marks
+  writable leaves read-only with software
   PTE bit 9 (`FlagCow`) in both spaces; read-only code leaves stay shared
   without `FlagCow`; the parent's changed translations are invalidated. A
   user write `#PF` (`P=1/W=1/U=1`) or a kernel `copyToUser()` into a COW page
@@ -782,6 +792,14 @@ The flags are load-bearing:
   Advertising `?2004h/l` from `/bin/init`, mouse/clipboard sources, paste undo,
   paste during incremental search, and multi-line/wrap-aware editing remain
   deferred.
+- **Lazy `CR0.TS` FPU switching or XSAVE/AVX state now:** rejected/deferred for
+  this milestone. Eager `fxsave`/`fxrstor` of a fixed 512-byte image on real
+  switches is simple, auditable, and bounded for the 16-slot task table; a
+  fault-on-first-use owner tracker would add `#NM` handler and preemption
+  ordering complexity before lazy switching has a measured payoff. XSAVE/AVX
+  are deferred because the pinned `qemu64` CPU model exposes FXSR/SSE/SSE2
+  only; `src/fpu.nim` fails closed on missing baseline features instead of
+  assuming optional extended state.
 ## Interface Contract
 
 Current targets, each backed by the exact commands recorded here.
@@ -806,7 +824,8 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-notify` | Build and boot the notification policy/counter model self-test and the live poll/interrupt/hybrid virtio-blk mode tests, asserting `KATANA: NOTIFY OK` once per variant and verifying the mode diagnostics and disposable test disk on the host. |
 | `just test-queue` | Build and boot the multi-entry virtqueue model self-test and live multi-inflight/multi-sector/flush/timeout-recovery virtio-blk tests, asserting `KATANA: QUEUE OK` once per variant and verifying the diagnostics and disposable test disk on the host. |
 | `just test-console` | Build and boot the VA-allocator/PAT/console model (including bounded ANSI parser state/actions), live write-combining framebuffer console (including cursor, Backspace, clear-line, scroll, ANSI palette/attributes/cursor movement/erase/save-restore/reset pixels), and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
-| `just test-user` | Build and boot the ring-3 syscall/fault/preemption address-space self-test and the negative stack-canary variant, asserting `KATANA: USER OK` or `KATANA: TASK FAIL: stack canary corrupt` once. |
+| `just test-user` | Build and boot the ring-3 syscall/fault/preemption address-space self-test and the negative stack-canary variant, asserting FPU FXSAVE/SSE policy, four contained faults (no `#NM`), `KATANA: USER OK` or `KATANA: TASK FAIL: stack canary corrupt` once. |
+| `just test-fpu` | Build and boot the per-task FXSAVE/FXRSTOR state self-test, asserting CPUID/CR policy, ring-3 x87/SSE/MXCSR isolation across yields and timer preemption, fork snapshot inheritance/isolation, `SYS_EXEC` reset to the default state checked by `/bin/child`, audit deltas, reaping/frame accounting, stack canaries, TSS reset, and `KATANA: FPU OK` once. |
 | `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
 | `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |

@@ -64,13 +64,13 @@ else
     elif [[ "$(grep -aoF 'KATANA:' "$out" | wc -l | tr -d ' ')" != "2" ]]; then
         bad "positive: KATANA diagnostic count != 2"
     else
-        summary='USER: syscalls=9 writes=5 yields=1 exits=3 faults=5 pf=3 gp=1 nm=1'
+        summary='USER: syscalls=9 writes=5 yields=1 exits=3 faults=4 pf=3 gp=1 nm=0'
         if ! grep -aqF "$summary" "$out"; then
             bad "positive: missing summary '$summary'"
             tail -n 30 "$out" >&2 || true
         elif [[ "$(grep -aoF 'USER: FAULT vec=14' "$out" | wc -l | tr -d ' ')" != "3" ]] ||
              [[ "$(grep -aoF 'USER: FAULT vec=13' "$out" | wc -l | tr -d ' ')" != "1" ]] ||
-             [[ "$(grep -aoF 'USER: FAULT vec=7' "$out" | wc -l | tr -d ' ')" != "1" ]]; then
+             [[ "$(grep -aoF 'USER: FAULT vec=7' "$out" | wc -l | tr -d ' ')" != "0" ]]; then
             bad "positive: per-vector fault diagnostic counts mismatch"
         elif [[ "$(grep -aoF 'RING3: probe ok' "$out" | wc -l | tr -d ' ')" != "1" ]] ||
              ! grep -aqF 'T1 start' "$out" || ! grep -aqF 'T1 done' "$out" ||
@@ -80,7 +80,7 @@ else
             bad "positive: ring-3 spinner tasks did not interleave"
             tail -n 30 "$out" >&2 || true
         else
-            ok "positive: ring-3 write/yield/exit, 5 contained faults, preempted spinners ($out)"
+            ok "positive: ring-3 write/yield/exit, 4 contained faults, preempted spinners ($out)"
         fi
     fi
 fi

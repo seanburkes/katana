@@ -1,5 +1,5 @@
 ## Ring-3 support: address-space-backed user tasks, the int 0x80 syscall
-## dispatcher, user fault containment, and the no-FP/SIMD policy.
+## dispatcher, and user fault containment.
 ##
 ## Raw probe layout (one 4 KiB page each inside PML4 index 1):
 ##   0x0000008000000000  code  (user, readable, executable, not writable)
@@ -9,9 +9,8 @@
 ## ELF processes use their own linked segments plus the fixed stack window in
 ## src/elf.nim. All user-memory access goes through src/uaccess.nim.
 ##
-## No floating-point or SIMD state is owned by tasks. CR0.TS stays set so any
-## ring-3 x87/SSE/AVX instruction raises #NM instead of silently corrupting
-## state; the user fault hook terminates that task with a fault-tagged status.
+## Tasks own per-task x87/SSE state in src/tasks.nim; the new image after a
+## successful SYS_EXEC starts from the default FXSAVE template.
 
 import ./address
 import ./memory
@@ -93,8 +92,6 @@ const
   MaxUserWriteBytes* = 4096'u64
   MaxUserReadBytes* = 4096'u64
   MaxUserPathLen* = 128
-
-  Cr0Ts = 1'u64 shl 3
 
 type
   UserImage* = object
@@ -193,10 +190,14 @@ var
   katanaUserFaultUnmappedEnd {.importc: "katana_user_fault_unmapped_end".}: uint8
   katanaUserFaultPrivStart {.importc: "katana_user_fault_priv_start".}: uint8
   katanaUserFaultPrivEnd {.importc: "katana_user_fault_priv_end".}: uint8
-  katanaUserFaultFpStart {.importc: "katana_user_fault_fp_start".}: uint8
-  katanaUserFaultFpEnd {.importc: "katana_user_fault_fp_end".}: uint8
   katanaUserBadWriteStart {.importc: "katana_user_badwrite_start".}: uint8
   katanaUserBadWriteEnd {.importc: "katana_user_badwrite_end".}: uint8
+  katanaUserFpStateStart {.importc: "katana_user_fp_state_start".}: uint8
+  katanaUserFpStateEnd {.importc: "katana_user_fp_state_end".}: uint8
+  katanaUserFpForkStart {.importc: "katana_user_fp_fork_start".}: uint8
+  katanaUserFpForkEnd {.importc: "katana_user_fp_fork_end".}: uint8
+  katanaUserFpExecStart {.importc: "katana_user_fp_exec_start".}: uint8
+  katanaUserFpExecEnd {.importc: "katana_user_fp_exec_end".}: uint8
 
   writeBounce: array[MaxUserWriteBytes, uint8]
   readBounce: array[MaxUserReadBytes, uint8]
@@ -267,8 +268,6 @@ var
   lastFaultCr2Value {.volatile.}: uint64 = 0
   faultCountByVector {.volatile.}: array[32, uint64]
 
-proc readCr0(): uint64 {.importc: "katana_read_cr0", cdecl.}
-proc writeCr0(value: uint64) {.importc: "katana_write_cr0", cdecl.}
 proc katanaReadCr2(): uint64 {.importc: "katana_read_cr2", cdecl.}
 
 proc imageFrom(start, finish: ptr uint8): UserImage =
@@ -292,17 +291,20 @@ proc userImageFaultUnmapped*(): UserImage =
 proc userImageFaultPriv*(): UserImage =
   imageFrom(addr katanaUserFaultPrivStart, addr katanaUserFaultPrivEnd)
 
-proc userImageFaultFp*(): UserImage =
-  imageFrom(addr katanaUserFaultFpStart, addr katanaUserFaultFpEnd)
-
 proc userImageBadWrite*(): UserImage =
   imageFrom(addr katanaUserBadWriteStart, addr katanaUserBadWriteEnd)
 
+proc userImageFpState*(): UserImage =
+  imageFrom(addr katanaUserFpStateStart, addr katanaUserFpStateEnd)
+
+proc userImageFpFork*(): UserImage =
+  imageFrom(addr katanaUserFpForkStart, addr katanaUserFpForkEnd)
+
+proc userImageFpExec*(): UserImage =
+  imageFrom(addr katanaUserFpExecStart, addr katanaUserFpExecEnd)
+
 proc userModeInitialized*(): bool {.inline.} =
   userModeReady
-
-proc userNoFpEnforced*(): bool {.inline.} =
-  (readCr0() and Cr0Ts) != 0'u64
 
 proc userAuditSnapshot*(): UserAudit =
   var guard = irqLock()
@@ -1253,6 +1255,7 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       return
     discard fsCloseOnExecForTask(cur)
     rewriteExecFrame(frame, res.entry, res.initialRsp)
+    taskResetCurrentFpuState()
     execCountValue = execCountValue + 1'u64
   of SysFork:
     let cur = taskCurrentId()
@@ -1640,13 +1643,13 @@ proc userFaultHook(frame: ptr ExceptionFrame, vector: int) {.nimcall.} =
   taskTerminateCurrentInTrap(FaultExitTag or uint64(vector))
 
 proc userModeInit*() =
-  ## Install the syscall/fault hooks and enable the no-FP trap policy. Safe to
-  ## call once during normal boot; emits no output.
+  ## Install the syscall/fault hooks. Per-task FPU state is configured earlier
+  ## by fpuInit()/tasksInit(). Safe to call once during normal boot; emits no
+  ## output.
   if userModeReady:
     return
   setSyscallHandler(userSyscallDispatch)
   setUserFaultHook(userFaultHook)
   ttySetSignalHook(broadcastTerminalSignal)
   setTrapAuxHook(ttyDrainPendingEcho)
-  writeCr0(readCr0() or Cr0Ts)
   userModeReady = true

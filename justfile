@@ -294,6 +294,10 @@ test-console:
 test-user:
     @tools/boot/test-user.sh
 
+# Build and boot per-task FPU/SIMD state self-test (FXSAVE isolation/fork/exec).
+test-fpu:
+    @tools/boot/test-fpu.sh
+
 # Build and boot fault-safe user-copy self-test and kernel-#PF negative variant.
 test-uaccess:
     @tools/boot/test-uaccess.sh
