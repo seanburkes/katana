@@ -97,7 +97,7 @@ proc testArchiveValidation() =
     fail("embedded archive did not validate")
   if not fsReady():
     fail("filesystem not ready after boot init")
-  if fsEntryCount() != 19:
+  if fsEntryCount() != 20:
     fail("unexpected embedded archive entry count")
   if fsArchiveBytes() != archiveLen():
     fail("embedded archive size mismatch")
@@ -487,7 +487,7 @@ proc runPositive() =
   if tssRsp0() != 0'u64:
     fail("TSS rsp0 not cleared for boot task")
   discard serial.writeString(
-    "FS: summary malformed=21 entries=19 opens=6 reads=3 dirReads=5 spawns=2 orphans=1\n")
+    "FS: summary malformed=21 entries=20 opens=6 reads=3 dirReads=5 spawns=2 orphans=1\n")
   discard serial.writeString("KATANA: FS OK\n")
   katanaHalt()
 

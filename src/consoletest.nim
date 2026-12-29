@@ -160,6 +160,37 @@ proc checkModel() =
   require(consolePutCharLayout(bs, '\b', x, y) == coNone and bs.col == 0'u64,
     "backspace at column zero wrapped or failed")
 
+  var marg = consoleLayoutInit(4'u64, 4'u64)
+  require(consoleSetScrollMargins(marg, 1'u64, 2'u64),
+    "scroll margins setup failed")
+  require(not consoleSetScrollMargins(marg, 2'u64, 1'u64),
+    "inverted scroll margins accepted")
+  require(not consoleSetScrollMargins(marg, 0'u64, 4'u64),
+    "out-of-range scroll margins accepted")
+  marg.row = 1'u64
+  marg.col = 0'u64
+  require(consolePutCharLayout(marg, '\n', x, y) == coNone and
+    marg.row == 2'u64 and marg.scrolls == 0'u64,
+    "newline inside margin scrolled early")
+  require(consolePutCharLayout(marg, '\n', x, y) == coScroll and
+    marg.row == 2'u64 and marg.scrolls == 1'u64,
+    "newline at bottom margin did not scroll region")
+  marg.row = 2'u64
+  marg.col = 4'u64
+  require(consolePutCharLayout(marg, 'Z', x, y) == coScrollThenDraw and
+    x == 0'u64 and y == 2'u64 and marg.scrolls == 2'u64,
+    "wrap at bottom margin did not scroll region")
+  marg.row = 0'u64
+  marg.col = 1'u64
+  require(consolePutCharLayout(marg, '\n', x, y) == coNone and
+    marg.row == 1'u64 and marg.scrolls == 2'u64,
+    "newline above region misbehaved")
+  marg.row = 3'u64
+  marg.col = 1'u64
+  require(consolePutCharLayout(marg, '\n', x, y) == coNone and
+    marg.row == 3'u64 and marg.scrolls == 2'u64,
+    "newline below region scrolled unexpectedly")
+
   discard serial.writeString("CONSOLE: model ok\n")
 
 proc feedAnsi(p: var AnsiParser, ch: char): AnsiAction =
@@ -219,6 +250,18 @@ proc checkAnsiModel() =
   expectCsi("\x1b[u", aaRestoreCursor)
   expectCsi("\x1b[?25l", aaHideCursor)
   expectCsi("\x1b[?25h", aaShowCursor)
+  expectCsi("\x1b[?1049h", aaEnterAltScreen)
+  expectCsi("\x1b[?1049l", aaLeaveAltScreen)
+  expectCsi("\x1b[3;5r", aaSetScrollRegion)
+  expectCsi("\x1b[r", aaSetScrollRegion)
+  expectCsi("\x1b[2@", aaInsertChars)
+  expectCsi("\x1b[2P", aaDeleteChars)
+  expectCsi("\x1b[3X", aaEraseChars)
+  expectCsi("\x1b[2L", aaInsertLines)
+  expectCsi("\x1b[2M", aaDeleteLines)
+  expectCsi("\x1b[2S", aaScrollUp)
+  expectCsi("\x1b[2T", aaScrollDown)
+  expectCsi("\x1b[?1048h", aaNone)
   expectCsi("\x1b7", aaSaveCursor)
   expectCsi("\x1b8", aaRestoreCursor)
   expectCsi("\x1b[?3h", aaNone)
@@ -307,6 +350,13 @@ proc checkGlyphCell(col, row: uint64, ch: char) =
         if (bits and (1'u8 shl (7 - gx))) != 0'u8: fg
         else: bg
       if raw != expected:
+        discard serial.writeString("CONSOLE: glyph mismatch col=")
+        writeDec(col)
+        discard serial.writeString(" row=")
+        writeDec(row)
+        discard serial.writeString(" ch=")
+        discard serial.writeByte(uint8(ord(ch)))
+        discard serial.writeString("\n")
         consoleTestFail("console glyph pixel mismatch")
       inc gx
     inc gy
@@ -453,6 +503,109 @@ proc checkAnsiFramebuffer() =
   checkCellPixels(1'u64, 0'u64, ' ', ConsolePalette[15], ConsolePalette[0],
     true)
 
+proc checkFullscreenFramebuffer() =
+  require(consoleClearScreen(), "fullscreen clear setup failed")
+  require(consoleWriteString("\x1b[?25l"), "fullscreen hide cursor failed")
+  require(consoleWriteString(
+      "\x1b[1;1HAAAA\x1b[2;1HBBBB\x1b[3;1HCCCC\x1b[4;1HDDDD"),
+    "fullscreen region rows write failed")
+  require(consoleWriteString("\x1b[2;4r\x1b[4;1H\n"),
+    "fullscreen region scroll write failed")
+  checkGlyphCell(0'u64, 0'u64, 'A')
+  checkGlyphCell(0'u64, 1'u64, 'C')
+  checkGlyphCell(0'u64, 2'u64, 'D')
+  checkGlyphCell(0'u64, 3'u64, ' ')
+  let afterRegion = consoleLayout()
+  require(afterRegion.marginTop == 1'u64 and afterRegion.marginBottom == 3'u64,
+    "scroll margins not recorded")
+
+  require(consoleWriteString("\x1b[r"), "scroll margin reset failed")
+  require(consoleClearScreen(), "fullscreen chars clear failed")
+  require(consoleWriteString("\x1b[?25l"), "chars hide cursor failed")
+  require(consoleWriteString("\x1b[1;1HABCDE\x1b[1;2H\x1b[2P"),
+    "DCH write failed")
+  checkGlyphCell(0'u64, 0'u64, 'A')
+  checkGlyphCell(1'u64, 0'u64, 'D')
+  checkGlyphCell(2'u64, 0'u64, 'E')
+  checkGlyphCell(3'u64, 0'u64, ' ')
+  checkGlyphCell(4'u64, 0'u64, ' ')
+
+  require(consoleWriteString("\x1b[1;1HABCDE\x1b[1;2H\x1b[2@"),
+    "ICH write failed")
+  checkGlyphCell(0'u64, 0'u64, 'A')
+  checkGlyphCell(1'u64, 0'u64, ' ')
+  checkGlyphCell(2'u64, 0'u64, ' ')
+  checkGlyphCell(3'u64, 0'u64, 'B')
+  checkGlyphCell(4'u64, 0'u64, 'C')
+  checkGlyphCell(6'u64, 0'u64, 'E')
+
+  require(consoleWriteString("\x1b[1;1HABCDE\x1b[1;2H\x1b[2X"),
+    "ECH write failed")
+  checkGlyphCell(0'u64, 0'u64, 'A')
+  checkGlyphCell(1'u64, 0'u64, ' ')
+  checkGlyphCell(2'u64, 0'u64, ' ')
+  checkGlyphCell(3'u64, 0'u64, 'D')
+  checkGlyphCell(4'u64, 0'u64, 'E')
+
+  require(consoleClearScreen(), "fullscreen lines clear failed")
+  require(consoleWriteString("\x1b[?25l"), "lines hide cursor failed")
+  require(consoleWriteString(
+      "\x1b[1;1HAAAA\x1b[2;1HBBBB\x1b[3;1HCCCC\x1b[4;1HDDDD" &
+      "\x1b[2;4r\x1b[2;1H\x1b[L"),
+    "IL write failed")
+  checkGlyphCell(0'u64, 0'u64, 'A')
+  checkGlyphCell(0'u64, 1'u64, ' ')
+  checkGlyphCell(0'u64, 2'u64, 'B')
+  checkGlyphCell(0'u64, 3'u64, 'C')
+  checkGlyphCell(0'u64, 4'u64, ' ')
+  require(consoleWriteString("\x1b[2;1H\x1b[M"), "DL write failed")
+  checkGlyphCell(0'u64, 0'u64, 'A')
+  checkGlyphCell(0'u64, 1'u64, 'B')
+  checkGlyphCell(0'u64, 2'u64, 'C')
+  checkGlyphCell(0'u64, 3'u64, ' ')
+
+  require(consoleClearScreen(), "fullscreen scroll clear failed")
+  require(consoleWriteString("\x1b[?25l"), "scroll hide cursor failed")
+  require(consoleWriteString(
+      "\x1b[1;1HU1\x1b[2;1HU2\x1b[3;1HU3\x1b[2;3r\x1b[S"),
+    "SU write failed")
+  checkGlyphCell(0'u64, 0'u64, 'U')
+  checkGlyphCell(1'u64, 0'u64, '1')
+  checkGlyphCell(0'u64, 1'u64, 'U')
+  checkGlyphCell(1'u64, 1'u64, '3')
+  checkGlyphCell(0'u64, 2'u64, ' ')
+  require(consoleWriteString("\x1b[T"), "SD write failed")
+  checkGlyphCell(0'u64, 0'u64, 'U')
+  checkGlyphCell(1'u64, 0'u64, '1')
+  checkGlyphCell(0'u64, 1'u64, ' ')
+  checkGlyphCell(0'u64, 2'u64, 'U')
+  checkGlyphCell(1'u64, 2'u64, '3')
+
+  require(consoleWriteString("\x1b[r"), "final margin reset failed")
+  require(consoleClearScreen(), "fullscreen alt clear failed")
+  require(consoleWriteString("\x1b[?25l\x1b[1;1HMAIN\x1b[2;5H\x1b[31m"),
+    "alt main setup failed")
+  require(consoleWriteString("\x1b[?1049h"), "alt enter failed")
+  let altHome = consoleLayout()
+  require(altHome.col == 0'u64 and altHome.row == 0'u64,
+    "alt screen did not home cursor")
+  checkGlyphCell(0'u64, 0'u64, ' ')
+  require(consoleWriteString("\x1b[0;32mALT"), "alt write failed")
+  checkCellPixels(0'u64, 0'u64, 'A', ConsolePalette[2], ConsolePalette[0],
+    false)
+  require(consoleWriteString("\x1b[?1049l"), "alt leave failed")
+  let restored = consoleLayout()
+  require(restored.col == 4'u64 and restored.row == 1'u64,
+    "alt leave did not restore cursor")
+  checkGlyphCell(0'u64, 0'u64, 'M')
+  checkGlyphCell(1'u64, 0'u64, 'A')
+  checkGlyphCell(2'u64, 0'u64, 'I')
+  checkGlyphCell(3'u64, 0'u64, 'N')
+  require(consoleWriteString("R"), "alt post-restore write failed")
+  checkCellPixels(4'u64, 1'u64, 'R', ConsolePalette[1], ConsolePalette[0],
+    false)
+  require(consoleWriteString("\x1b[0m\x1b[?25h"), "alt final show failed")
+
 proc checkFramebufferConsole() =
   require(framebufferInit() == fbOk, "framebuffer init failed")
   let info = framebufferInfo()
@@ -532,6 +685,7 @@ proc checkFramebufferConsole() =
   checkGlyphCell(2'u64, 0'u64, ' ')
 
   checkAnsiFramebuffer()
+  checkFullscreenFramebuffer()
 
   discard serial.writeString("CONSOLE: fb ok\n")
 

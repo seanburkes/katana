@@ -342,6 +342,10 @@ test-tty:
 test-jobs:
     @tools/boot/test-jobs.sh
 
+# Build and boot full-screen terminal operations with /bin/fullprobe + screendump.
+test-fullscreen:
+    @tools/boot/test-fullscreen.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

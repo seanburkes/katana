@@ -42,6 +42,8 @@ type
     col*: uint64
     row*: uint64
     scrolls*: uint64
+    marginTop*: uint64
+    marginBottom*: uint64
 
   ConsoleOp* = enum
     coNone
@@ -70,6 +72,29 @@ proc consoleLayoutInit*(cols, rows: uint64): ConsoleLayout =
   result.col = 0'u64
   result.row = 0'u64
   result.scrolls = 0'u64
+  result.marginTop = 0'u64
+  result.marginBottom = result.rows - 1'u64
+
+proc consoleSetScrollMargins*(layout: var ConsoleLayout, top, bottom: uint64):
+    bool =
+  ## Set zero-based inclusive scroll margins. Requires top <= bottom < rows.
+  if layout.rows == 0'u64 or top > bottom or bottom >= layout.rows:
+    return false
+  layout.marginTop = top
+  layout.marginBottom = bottom
+  true
+
+proc advanceLineLayout(layout: var ConsoleLayout): bool =
+  ## Move down one line, scrolling the scroll region when on its bottom margin.
+  let bottom = if layout.marginBottom < layout.rows: layout.marginBottom
+    else: layout.rows - 1'u64
+  if layout.row == bottom:
+    layout.row = bottom
+    inc layout.scrolls
+    return true
+  if layout.row + 1'u64 < layout.rows:
+    layout.row = layout.row + 1'u64
+  false
 
 proc consolePutCharLayout*(layout: var ConsoleLayout, ch: char,
                            outX, outY: var uint64): ConsoleOp =
@@ -78,10 +103,7 @@ proc consolePutCharLayout*(layout: var ConsoleLayout, ch: char,
   outY = 0'u64
   if ch == '\n':
     layout.col = 0'u64
-    inc layout.row
-    if layout.row >= layout.rows:
-      layout.row = layout.rows - 1'u64
-      inc layout.scrolls
+    if advanceLineLayout(layout):
       return coScroll
     return coNone
   if ch == '\r':
@@ -91,10 +113,7 @@ proc consolePutCharLayout*(layout: var ConsoleLayout, ch: char,
     let nextCol = ((layout.col div ConsoleTabWidth) + 1'u64) * ConsoleTabWidth
     if nextCol >= layout.cols:
       layout.col = 0'u64
-      inc layout.row
-      if layout.row >= layout.rows:
-        layout.row = layout.rows - 1'u64
-        inc layout.scrolls
+      if advanceLineLayout(layout):
         return coScroll
       return coNone
     layout.col = nextCol
@@ -111,11 +130,7 @@ proc consolePutCharLayout*(layout: var ConsoleLayout, ch: char,
   var needScroll = false
   if layout.col >= layout.cols:
     layout.col = 0'u64
-    inc layout.row
-    if layout.row >= layout.rows:
-      layout.row = layout.rows - 1'u64
-      inc layout.scrolls
-      needScroll = true
+    needScroll = advanceLineLayout(layout)
   outX = layout.col
   outY = layout.row
   inc layout.col
@@ -124,10 +139,20 @@ proc consolePutCharLayout*(layout: var ConsoleLayout, ch: char,
   else:
     coDraw
 
+type
+  AltReturnState = object
+    valid: bool
+    saved: SavedCursor
+    marginTop: uint64
+    marginBottom: uint64
+
 var
   consoleModeValue = cmUninitialized
   consoleLayoutValue: ConsoleLayout
-  consoleCells: array[MaxConsoleCells, ConsoleCell]
+  mainCells: array[MaxConsoleCells, ConsoleCell]
+  altCells: array[MaxConsoleCells, ConsoleCell]
+  usingAltScreenValue = false
+  altReturn: AltReturnState
   ansiParser: AnsiParser
   currentFg: uint8 = ConsoleDefaultFg
   currentBg: uint8 = ConsoleDefaultBg
@@ -147,30 +172,80 @@ proc cellIndex(col, row: uint64): int {.inline.} =
 proc cellAt(col, row: uint64): ConsoleCell {.inline.} =
   if col >= consoleLayoutValue.cols or row >= consoleLayoutValue.rows:
     return defaultCell()
-  consoleCells[cellIndex(col, row)]
+  let idx = cellIndex(col, row)
+  if usingAltScreenValue: altCells[idx] else: mainCells[idx]
 
 proc setCell(col, row: uint64, cell: ConsoleCell) {.inline.} =
   if col < consoleLayoutValue.cols and row < consoleLayoutValue.rows:
-    consoleCells[cellIndex(col, row)] = cell
+    let idx = cellIndex(col, row)
+    if usingAltScreenValue: altCells[idx] = cell
+    else: mainCells[idx] = cell
 
 proc clearCellGrid(cell: ConsoleCell) =
   let count = int(consoleLayoutValue.cols * consoleLayoutValue.rows)
   for i in 0 ..< count:
     if i < MaxConsoleCells:
-      consoleCells[i] = cell
+      if usingAltScreenValue: altCells[i] = cell
+      else: mainCells[i] = cell
 
-proc shiftCellGrid() =
-  let cols = int(consoleLayoutValue.cols)
-  let rows = int(consoleLayoutValue.rows)
-  if cols <= 0 or rows <= 0:
+proc scrollRegionCellsUp(topRow, bottomRow, n: uint64, blank: ConsoleCell) =
+  if topRow > bottomRow or bottomRow >= consoleLayoutValue.rows or n == 0'u64:
     return
-  for row in 0 ..< rows - 1:
-    for col in 0 ..< cols:
-      consoleCells[row * cols + col] = consoleCells[(row + 1) * cols + col]
-  let last = (rows - 1) * cols
-  let blank = blankCell(currentBg)
-  for col in 0 ..< cols:
-    consoleCells[last + col] = blank
+  let cols = consoleLayoutValue.cols
+  let regionRows = bottomRow - topRow + 1'u64
+  if n >= regionRows:
+    var row = topRow
+    while row <= bottomRow:
+      var col = 0'u64
+      while col < cols:
+        setCell(col, row, blank)
+        inc col
+      inc row
+    return
+  var row = topRow
+  while row + n <= bottomRow:
+    var col = 0'u64
+    while col < cols:
+      setCell(col, row, cellAt(col, row + n))
+      inc col
+    inc row
+  while row <= bottomRow:
+    var col = 0'u64
+    while col < cols:
+      setCell(col, row, blank)
+      inc col
+    inc row
+
+proc scrollRegionCellsDown(topRow, bottomRow, n: uint64, blank: ConsoleCell) =
+  if topRow > bottomRow or bottomRow >= consoleLayoutValue.rows or n == 0'u64:
+    return
+  let cols = consoleLayoutValue.cols
+  let regionRows = bottomRow - topRow + 1'u64
+  if n >= regionRows:
+    var row = topRow
+    while row <= bottomRow:
+      var col = 0'u64
+      while col < cols:
+        setCell(col, row, blank)
+        inc col
+      inc row
+    return
+  var row = bottomRow
+  while row >= topRow + n:
+    var col = 0'u64
+    while col < cols:
+      setCell(col, row, cellAt(col, row - n))
+      inc col
+    if row == 0'u64:
+      break
+    dec row
+  row = topRow
+  while row < topRow + n:
+    var col = 0'u64
+    while col < cols:
+      setCell(col, row, blank)
+      inc col
+    inc row
 
 proc cellEffectiveColors(cell: ConsoleCell, invert: bool,
                          fgRgb, bgRgb: var uint32) =
@@ -234,9 +309,40 @@ proc eraseCursorAtCurrent() =
 proc activeBgRgb(): uint32 {.inline.} =
   ConsolePalette[int(currentBg and 15'u8)]
 
+proc redrawRow(row: uint64) =
+  if consoleModeValue != cmFramebuffer:
+    return
+  var col = 0'u64
+  while col < consoleLayoutValue.cols:
+    drawCell(col, row, cellAt(col, row), false)
+    inc col
+
+proc redrawRegion(topRow, bottomRow: uint64) =
+  if consoleModeValue != cmFramebuffer:
+    return
+  var row = topRow
+  while row <= bottomRow and row < consoleLayoutValue.rows:
+    redrawRow(row)
+    inc row
+
+proc redrawAllCells() =
+  if consoleModeValue != cmFramebuffer:
+    return
+  discard fillScreen(ConsoleBackground)
+  var row = 0'u64
+  while row < consoleLayoutValue.rows:
+    redrawRow(row)
+    inc row
+
 proc consoleScrollScreen() =
-  shiftCellGrid()
-  discard scrollUpPixels(uint64(FontHeight), activeBgRgb())
+  let top = consoleLayoutValue.marginTop
+  let bottom = if consoleLayoutValue.marginBottom < consoleLayoutValue.rows:
+    consoleLayoutValue.marginBottom else: consoleLayoutValue.rows - 1'u64
+  scrollRegionCellsUp(top, bottom, 1'u64, blankCell(currentBg))
+  if consoleModeValue == cmFramebuffer:
+    discard scrollUpRectPixels(0'u64, top * uint64(FontHeight),
+      framebufferInfo().width, (bottom - top + 1'u64) * uint64(FontHeight),
+      uint64(FontHeight), activeBgRgb())
 
 proc clampCols(cols: uint64): uint64 =
   if cols > uint64(MaxConsoleCols): uint64(MaxConsoleCols) else: cols
@@ -253,6 +359,8 @@ proc resetTerminalState(): bool =
   currentAttrs = 0'u8
   cursorVisibleValue = true
   savedCursor = SavedCursor()
+  usingAltScreenValue = false
+  altReturn = AltReturnState()
   if consoleModeValue == cmFramebuffer:
     let info = framebufferInfo()
     consoleLayoutValue = consoleLayoutInit(
@@ -488,6 +596,125 @@ proc applyAnsiAction(input: AnsiAction) =
       eraseCellRect(0'u64, row, cols, row + 1'u64)
   of aaSgr:
     applySgr(input)
+  of aaEnterAltScreen:
+    if not usingAltScreenValue:
+      altReturn.valid = true
+      altReturn.saved = SavedCursor(
+        valid: true,
+        col: effectiveCursorCol(),
+        row: effectiveCursorRow(),
+        fg: currentFg,
+        bg: currentBg,
+        attrs: currentAttrs,
+        visible: cursorVisibleValue)
+      altReturn.marginTop = consoleLayoutValue.marginTop
+      altReturn.marginBottom = consoleLayoutValue.marginBottom
+      usingAltScreenValue = true
+      clearCellGrid(defaultCell())
+      consoleLayoutValue.marginTop = 0'u64
+      consoleLayoutValue.marginBottom = consoleLayoutValue.rows - 1'u64
+      consoleLayoutValue.col = 0'u64
+      consoleLayoutValue.row = 0'u64
+      if consoleModeValue == cmFramebuffer:
+        discard fillScreen(ConsoleBackground)
+  of aaLeaveAltScreen:
+    if usingAltScreenValue:
+      usingAltScreenValue = false
+      if altReturn.valid:
+        consoleLayoutValue.col = clampCursorCol(altReturn.saved.col)
+        consoleLayoutValue.row = clampCursorRow(altReturn.saved.row)
+        currentFg = altReturn.saved.fg
+        currentBg = altReturn.saved.bg
+        currentAttrs = altReturn.saved.attrs
+        cursorVisibleValue = altReturn.saved.visible
+        consoleLayoutValue.marginTop = altReturn.marginTop
+        consoleLayoutValue.marginBottom = altReturn.marginBottom
+        altReturn.valid = false
+      redrawAllCells()
+  of aaSetScrollRegion:
+    let rows = consoleLayoutValue.rows
+    let top = uint64(ansiCoordParam(input, 0))
+    var bottom = uint64(ansiParam(input, 1, uint32(rows)))
+    if bottom == 0'u64 or bottom > rows:
+      bottom = rows
+    if top >= 1'u64 and top <= rows and top < bottom:
+      consoleLayoutValue.marginTop = top - 1'u64
+      consoleLayoutValue.marginBottom = bottom - 1'u64
+      consoleLayoutValue.col = 0'u64
+      consoleLayoutValue.row = 0'u64
+  of aaInsertChars:
+    let n = uint64(ansiCountParam(input, 0))
+    let row = effectiveCursorRow()
+    let col = effectiveCursorCol()
+    let cols = consoleLayoutValue.cols
+    let blank = blankCell(currentBg)
+    if col < cols and n > 0'u64:
+      var c = cols
+      while c > col:
+        dec c
+        if c >= col + n:
+          setCell(c, row, cellAt(c - n, row))
+        else:
+          setCell(c, row, blank)
+      redrawRow(row)
+  of aaDeleteChars:
+    let n = uint64(ansiCountParam(input, 0))
+    let row = effectiveCursorRow()
+    let col = effectiveCursorCol()
+    let cols = consoleLayoutValue.cols
+    let blank = blankCell(currentBg)
+    if col < cols and n > 0'u64:
+      var c = col
+      while c < cols:
+        if c + n < cols:
+          setCell(c, row, cellAt(c + n, row))
+        else:
+          setCell(c, row, blank)
+        inc c
+      redrawRow(row)
+  of aaEraseChars:
+    let n = uint64(ansiCountParam(input, 0))
+    let row = effectiveCursorRow()
+    let col = effectiveCursorCol()
+    let cols = consoleLayoutValue.cols
+    let blank = blankCell(currentBg)
+    if col < cols and n > 0'u64:
+      var c = col
+      let limit = if n >= cols - col: cols else: col + n
+      while c < limit:
+        setCell(c, row, blank)
+        inc c
+      redrawRow(row)
+  of aaInsertLines:
+    let n = uint64(ansiCountParam(input, 0))
+    let row = effectiveCursorRow()
+    let top = consoleLayoutValue.marginTop
+    let bottom = consoleLayoutValue.marginBottom
+    if row >= top and row <= bottom and n > 0'u64:
+      scrollRegionCellsDown(row, bottom, n, blankCell(currentBg))
+      redrawRegion(row, bottom)
+  of aaDeleteLines:
+    let n = uint64(ansiCountParam(input, 0))
+    let row = effectiveCursorRow()
+    let top = consoleLayoutValue.marginTop
+    let bottom = consoleLayoutValue.marginBottom
+    if row >= top and row <= bottom and n > 0'u64:
+      scrollRegionCellsUp(row, bottom, n, blankCell(currentBg))
+      redrawRegion(row, bottom)
+  of aaScrollUp:
+    let n = uint64(ansiCountParam(input, 0))
+    let top = consoleLayoutValue.marginTop
+    let bottom = consoleLayoutValue.marginBottom
+    if n > 0'u64:
+      scrollRegionCellsUp(top, bottom, n, blankCell(currentBg))
+      redrawRegion(top, bottom)
+  of aaScrollDown:
+    let n = uint64(ansiCountParam(input, 0))
+    let top = consoleLayoutValue.marginTop
+    let bottom = consoleLayoutValue.marginBottom
+    if n > 0'u64:
+      scrollRegionCellsDown(top, bottom, n, blankCell(currentBg))
+      redrawRegion(top, bottom)
   of aaSaveCursor:
     savedCursor = SavedCursor(
       valid: true,

@@ -52,6 +52,16 @@ type
     aaRestoreCursor,
     aaShowCursor,
     aaHideCursor,
+    aaEnterAltScreen,
+    aaLeaveAltScreen,
+    aaSetScrollRegion,
+    aaInsertChars,
+    aaDeleteChars,
+    aaEraseChars,
+    aaInsertLines,
+    aaDeleteLines,
+    aaScrollUp,
+    aaScrollDown,
     aaReset
 
   AnsiAction* = object
@@ -126,15 +136,23 @@ proc finishCsi(parser: var AnsiParser, finalByte: uint8): AnsiAction =
       return AnsiAction(kind: aaNone)
 
   if parser.privateMark != 0'u8:
-    if parser.privateMark == uint8(ord('?')) and
-        parser.paramCount == 1 and parser.params[0] == 25'u32:
-      case finalByte
-      of uint8(ord('h')):
-        return makeAction(parser, aaShowCursor)
-      of uint8(ord('l')):
-        return makeAction(parser, aaHideCursor)
-      else:
-        return AnsiAction(kind: aaNone)
+    if parser.privateMark == uint8(ord('?')) and parser.paramCount == 1:
+      if parser.params[0] == 25'u32:
+        case finalByte
+        of uint8(ord('h')):
+          return makeAction(parser, aaShowCursor)
+        of uint8(ord('l')):
+          return makeAction(parser, aaHideCursor)
+        else:
+          return AnsiAction(kind: aaNone)
+      elif parser.params[0] == 1049'u32:
+        case finalByte
+        of uint8(ord('h')):
+          return makeAction(parser, aaEnterAltScreen)
+        of uint8(ord('l')):
+          return makeAction(parser, aaLeaveAltScreen)
+        else:
+          return AnsiAction(kind: aaNone)
     return AnsiAction(kind: aaNone)
 
   case finalByte
@@ -153,6 +171,14 @@ proc finishCsi(parser: var AnsiParser, finalByte: uint8): AnsiAction =
   of uint8(ord('m')): return makeAction(parser, aaSgr)
   of uint8(ord('s')): return makeAction(parser, aaSaveCursor)
   of uint8(ord('u')): return makeAction(parser, aaRestoreCursor)
+  of uint8(ord('r')): return makeAction(parser, aaSetScrollRegion)
+  of uint8(ord('@')): return makeAction(parser, aaInsertChars)
+  of uint8(ord('P')): return makeAction(parser, aaDeleteChars)
+  of uint8(ord('X')): return makeAction(parser, aaEraseChars)
+  of uint8(ord('L')): return makeAction(parser, aaInsertLines)
+  of uint8(ord('M')): return makeAction(parser, aaDeleteLines)
+  of uint8(ord('S')): return makeAction(parser, aaScrollUp)
+  of uint8(ord('T')): return makeAction(parser, aaScrollDown)
   else:
     return AnsiAction(kind: aaNone)
 

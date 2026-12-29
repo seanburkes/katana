@@ -130,8 +130,10 @@ The flags are load-bearing:
   (`A/B/C/D/E/F/G/d/H/f`), erase display/line (`J/K` modes 0/1/2), SGR
   (`0/1/7/22/27`, 30-37/90-97 fg, 39/49 defaults, 40-47/100-107 bg; unknown
   params ignored), save/restore cursor (`ESC 7/8` and CSI `s/u`), show/hide
-  cursor (`CSI ?25h/l`), and `ESC c` reset; ESC `7/8/c` and CAN/SUB/ESC recovery
-  are handled. Erase/scroll blanks use the current background color with
+  cursor (`CSI ?25h/l`), alternate screen (`CSI ?1049h/l`), scroll region
+  (`CSI Pt;Pb r`), insert/delete/erase chars (`@/P/X`), insert/delete lines
+  (`L/M`), scroll up/down (`S/T`), and `ESC c` reset; ESC `7/8/c` and
+  CAN/SUB/ESC recovery are handled. Erase/scroll blanks use the current background color with
   default blank attributes; `ED2` preserves cursor position (the shell `clear`
   builtin emits `ESC[2J ESC[H`). DECSC/DECRC saves position + SGR + cursor
   visibility. Unsupported/malformed sequences are ignored without rendering;
@@ -239,8 +241,8 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (19 entries including `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`, and
-  `/bin/jobprobe`; the validated archive cap is 256 KiB). `src/fs.nim` validates the whole image
+  (20 entries including `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
+  `/bin/jobprobe`, and `/bin/fullprobe`; the validated archive cap is 256 KiB). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
   descriptor table (`MaxFdsPerTask = 8`) whose slots reference shared
@@ -353,6 +355,26 @@ The flags are load-bearing:
   `/bin/jobprobe spin` is the stoppable foreground/background fixture. Audit
   fields track getpid/setpgid/getpgid/getsid/setsid/tcgetpgrp/tcsetpgrp calls
   and faults, group kills, stops/continues, and `ttySuspends`/`ttyEchoDrops`.
+- **Full-screen terminal operations:** `src/console.nim` keeps two static
+  cell grids (`mainCells`/`altCells`), an active-grid selector, and an
+  `AltReturnState` saving cursor position/SGR attributes/cursor visibility and
+  scroll margins. `CSI ?1049h` saves that state, clears/enters the alternate
+  grid, homes the cursor, and resets margins to full screen; `?1049l` restores
+  the main grid and saved state and redraws the full framebuffer without
+  disturbing main cells. `ConsoleLayout` carries zero-based inclusive scroll
+  margins (`marginTop`/`marginBottom`) so newline/tab/wrap scrolling is confined
+  to the region; `consoleScrollScreen` shifts region cells and uses
+  `framebuffer.scrollUpRectPixels` to move only the region's pixel rectangle.
+  `CSI Pt;Pb r` validates/defaults/clamps margins and homes the cursor; full
+  margins are restored by `CSI r` and reset. ICH (`@`), DCH (`P`), ECH (`X`),
+  IL (`L`), DL (`M`), SU (`S`), and SD (`T`) use the current background for BCE
+  blanks, shift only within the line/scroll region, redraw the affected row or
+  region, and leave cursor position unchanged except for DECSTBM/1049 homes.
+  `/bin/fullprobe` emits a deterministic split-write stream exercising all of
+  these plus alt-screen round-trip red attribute preservation;
+  `tools/boot/test-fullscreen.sh` checks the exact raw COM1 stream once and
+  PPM framebuffer cells for the final screen. Audit/console model checks live
+  in `src/consoletest.nim` parser, layout, and exact-pixel variants.
 - **Console input, keyboard, I/O APIC, and init:** `src/acpi.nim` captures the
   first MADT I/O APIC address/GSI base and retains up to 16 Interrupt Source
   Override records (bus/source IRQ/GSI/flags, validating polarity/trigger and
@@ -393,8 +415,9 @@ The flags are load-bearing:
   pipelines using `dup`/`dup2`/`pipe`/`fork`/`exec`/`wait`: builtins
   save/restore fd 0/1, and redirected `run` uses fork + dup2 + exec + wait
   while unredirected `run` keeps the `SYS_SPAWN` path. `/bin/fdprobe`,
-  `/bin/pipeprobe`, `/bin/ttyprobe`, and `/bin/jobprobe` exercise descriptors,
-  pipes, terminal control, and job control directly.
+  `/bin/pipeprobe`, `/bin/ttyprobe`, `/bin/jobprobe`, and `/bin/fullprobe`
+  exercise descriptors, pipes, terminal control, job control, and full-screen
+  operations directly.
 - **QEMU monitor test seam:** `tools/boot/run-qemu.sh` keeps `-monitor none` by
   default and accepts `KATANA_QEMU_MONITOR` to attach a monitor URL (for example
   a Unix socket). `tools/boot/qemu_monitor.py` sends bounded HMP `sendkey` and
@@ -463,10 +486,17 @@ The flags are load-bearing:
   a pixel-correct cursor/backspace/scroll model; the following terminal-control
   milestone adds the bounded CSI state machine, palette/attributes, and cursor
   addressing so parser state does not complicate the hardware integration.
-- **Full VT/ANSI emulation (alt screen, scroll regions, responses, 256/true
-  color):** deferred beyond the initial terminal. The bounded parser deliberately
-  supports only the shell-friendly subset and ignores unknown sequences without
-  replying on the input side; full-screen extras belong to a later slice.
+- **Full VT/ANSI emulation beyond full-screen operations (query responses,
+  mouse/bracketed paste, UTF-8/wide glyphs, 256/true color, custom tab stops,
+  origin/autowrap modes, sixel):** deferred. This slice implements alternate
+  screen, scroll regions, insert/delete/erase chars/lines, and scroll up/down
+  with bounded static grids; query replies and input-mode extensions need their
+  own input-path milestone, and wide/UTF-8 cells need a glyph-width model.
+- **Heap-allocated screen buffers or unlimited screen state:** rejected under
+  the fixed-capacity `--mm:none` contract. The main and alternate grids are
+  static `MaxConsoleCells` arrays with bounded framing; scroll/insert/delete
+  counts are clamped to region/screen dimensions and malformed sequences stay
+  ignored without input-side replies.
 - **Keeping console fds in a separate side table:** rejected. A descriptor
   whose kind lives in the slot rather than in two or three parallel tables lets
   `dup2` replace a file with the terminal (or vice versa) without special cases;
@@ -622,6 +652,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-pipe` | Build and boot the pipe/fcntl/O_CLOEXEC model + `/bin/pipeprobe` fixture, then drive the normal shell over COM1 to verify stdin redirection, single- and multi-stage pipelines (builtin and external stages), pipeline-stage output redirection, file contents, error recovery, and clean probe/audit summaries; asserts `KATANA: PIPE OK` on the model variant and exact live transcript. |
 | `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
 | `just test-jobs` | Build and boot the sessions/process-group/job-control model + `/bin/jobprobe` fixture (groups/sessions/foreground pgrp/stop-continue waits), then drive the normal shell over COM1 to verify `jobs`, `fg`/`bg`, Ctrl-Z stop/continue, Ctrl-C exit status 130, trailing `&` background jobs, and foreground-group isolation (Ctrl-C at the prompt leaves background jobs running); asserts `KATANA: JOB OK` and exact live transcript. |
+| `just test-fullscreen` | Build and boot `/bin/fullprobe` through the normal shell over COM1 with QEMU monitor screendumps; asserts the exact raw escape stream, alternate-screen main/cursor/attribute restoration, scroll-region newline isolation, ICH/DCH/ECH/IL/DL/SU/SD cell results, final marker, and clean shutdown. |
 | `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear, raw serial mirror of `clear`/`termprobe` escape streams, and exact palette/attribute cells for `/bin/termprobe`; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |

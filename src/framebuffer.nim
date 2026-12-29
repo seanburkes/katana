@@ -265,3 +265,35 @@ proc scrollUpPixels*(pixels: uint64, rgb: uint32): bool =
       x = x + 1'u64
     y = y + 1'u64
   true
+
+proc scrollUpRectPixels*(x, y, width, height, pixels: uint64,
+    rgb: uint32): bool =
+  ## Move a rectangular slice of the framebuffer up by `pixels` scanlines and
+  ## fill the exposed bottom rows with `rgb`. Used by scroll regions without
+  ## touching rows outside the rectangle.
+  if not fbReady or width == 0'u64 or height == 0'u64 or pixels == 0'u64 or
+      pixels >= height:
+    return false
+  if x >= fbInfo.width or y >= fbInfo.height or
+      width > fbInfo.width - x or height > fbInfo.height - y:
+    return false
+  var row = 0'u64
+  while row < height - pixels:
+    let dst = fbInfo.baseVa + (y + row) * fbInfo.pitch + x * BytesPerPixel
+    let src = fbInfo.baseVa + (y + row + pixels) * fbInfo.pitch +
+      x * BytesPerPixel
+    var col = 0'u64
+    while col < width:
+      let value = cast[ptr uint32](src + col * BytesPerPixel)[]
+      cast[ptr uint32](dst + col * BytesPerPixel)[] = value
+      col = col + 1'u64
+    row = row + 1'u64
+  let blank = encodePixel(rgb)
+  while row < height:
+    let dst = fbInfo.baseVa + (y + row) * fbInfo.pitch + x * BytesPerPixel
+    var col = 0'u64
+    while col < width:
+      cast[ptr uint32](dst + col * BytesPerPixel)[] = blank
+      col = col + 1'u64
+    row = row + 1'u64
+  true
