@@ -72,7 +72,7 @@ else
             "$(grep -aoF 'TTY: kill ok' "$out" | wc -l | tr -d ' ')" != "1" ]]; then
         bad "model: missing ttyprobe marker"
         tail -n 100 "$out" >&2 || true
-    elif ! grep -aqE '^TTY: summary lines=[0-9]+ erases=[0-9]+ interrupts=[0-9]+ eofs=[0-9]+ termios=[1-9][0-9]* signals=[1-9][0-9]* kills=[1-9][0-9]*$' "$out"; then
+    elif ! grep -aqE '^TTY: summary lines=[0-9]+ erases=[0-9]+ interrupts=[0-9]+ eofs=[0-9]+ termios=[1-9][0-9]* signals=[1-9][0-9]* kills=[1-9][0-9]* utf8Invalid=[1-9][0-9]*$' "$out"; then
         bad "model: summary mismatch"
         grep -aoE 'TTY: summary .*' "$out" >&2 || true
     else
@@ -188,6 +188,21 @@ expect_exact("ctrl-d eof", b"\x04", b"katana:/> ")
 expect_exact("ctrl-c prompt",
              b"echo partial\x03",
              b"echo partial^C\nkatana:/> ")
+
+expect_exact("utf8 echo",
+             b"echo caf\xc3\xa9\n",
+             b"echo caf\xc3\xa9\ncaf\xc3\xa9\nkatana:/> ")
+expect_exact("utf8 wide backspace",
+             b"echo A\xe4\xb8\xad\x7fB\n",
+             b"echo A\xe4\xb8\xad" + b"\x08 \x08" * 2 +
+             b"B\nAB\nkatana:/> ")
+expect_exact("utf8 combining backspace",
+             b"echo e\xcc\x81\x7fZ\n",
+             b"echo e\xcc\x81Z\neZ\nkatana:/> ")
+expect_exact("utf8 wide ctrl-u",
+             b"echo x\xe4\xb8\xad\x15echo ok\n",
+             b"echo x\xe4\xb8\xad" + b"\x08 \x08" * 8 +
+             b"echo ok\nok\nkatana:/> ")
 
 expect_exact("waitint ready", b"run /bin/ttyprobe waitint\n",
              b"run /bin/ttyprobe waitint\nTTY: waitint ready\n", 15.0)

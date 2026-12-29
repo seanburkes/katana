@@ -209,6 +209,165 @@ proc testInterruptAndFlags(): LineAudit =
   require(not lineIsCanonical(ld), "raw mode still canonical")
   result = ld.audit
 
+proc testUtf8Editing(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+
+  # Split 2-byte scalar: no echo until completion, then exact UTF-8 echo and
+  # cooked bytes.
+  var res = feed(ld, uint8(ord('A')))
+  expectEchoBytes(res, "A", "UTF-8 prefix ASCII echo")
+  res = feed(ld, 0xC3'u8)
+  require(res.echoLen == 0'u32, "UTF-8 lead echoed early")
+  res = feed(ld, 0xA9'u8)
+  expectEchoBytes(res, "\xC3\xA9", "UTF-8 2-byte echo")
+  res = feed(ld, uint8(ord('\n')))
+  expectEchoBytes(res, "\n", "UTF-8 newline echo")
+  expectPeekString(ld, "A\xC3\xA9\n", "UTF-8 cooked line")
+  require(ld.audit.bytesIn == 4'u64, "UTF-8 bytesIn audit mismatch")
+
+  # Wide scalar occupies two cells; Backspace removes the whole scalar and
+  # requests two cell erases.
+  res = feed(ld, 0xE4'u8)
+  require(res.echoLen == 0'u32, "wide lead echoed early")
+  discard feed(ld, 0xB8'u8)
+  res = feed(ld, 0xAD'u8)
+  expectEchoBytes(res, "\xE4\xB8\xAD", "wide scalar echo")
+  res = feed(ld, 127'u8)
+  require(res.eraseBackspaces == 2'u32 and res.echoLen == 0'u32,
+    "wide Backspace erase count wrong")
+  discard feed(ld, uint8(ord('X')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "X\n", "wide backspace line result")
+
+  # Combining scalar is stored/echoed but has zero cell width; deleting it
+  # requests no visual erase and leaves the base scalar.
+  discard feed(ld, uint8(ord('e')))
+  discard feed(ld, 0xCC'u8)
+  res = feed(ld, 0x81'u8)
+  expectEchoBytes(res, "\xCC\x81", "combining scalar echo")
+  res = feed(ld, 8'u8)
+  require(res.eraseBackspaces == 0'u32, "combining Backspace erased cells")
+  discard feed(ld, uint8(ord('Z')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "eZ\n", "combining backspace line result")
+
+  # Ctrl-U reports total cell width across ASCII, wide, and combining scalars.
+  discard feed(ld, uint8(ord('a')))
+  discard feed(ld, uint8(ord('b')))
+  discard feed(ld, 0xE4'u8)
+  discard feed(ld, 0xB8'u8)
+  discard feed(ld, 0xAD'u8)
+  discard feed(ld, 0xCC'u8)
+  discard feed(ld, 0x81'u8)
+  res = feed(ld, 21'u8)
+  require(res.eraseBackspaces == 4'u32 and res.echoLen == 0'u32,
+    "UTF-8 Ctrl-U erase count wrong")
+  discard feed(ld, uint8(ord('o')))
+  discard feed(ld, uint8(ord('k')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "ok\n", "UTF-8 Ctrl-U line result")
+
+  # 4-byte scalar completion echoes all four bytes at once.
+  discard feed(ld, 0xF0'u8)
+  discard feed(ld, 0x9F'u8)
+  discard feed(ld, 0x98'u8)
+  res = feed(ld, 0x80'u8)
+  expectEchoBytes(res, "\xF0\x9F\x98\x80", "emoji scalar echo")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "\xF0\x9F\x98\x80\n", "emoji cooked line")
+
+  # Invalid bytes are ignored/audited; following ASCII/control bytes replay.
+  res = feed(ld, 0x80'u8)
+  require(res.echoLen == 0'u32 and ld.audit.utf8Invalid == 1'u64,
+    "lone continuation not ignored/audited")
+  discard feed(ld, 0xE2'u8)
+  discard feed(ld, 0x82'u8)
+  res = feed(ld, uint8(ord('B')))
+  expectEchoBytes(res, "B", "truncated sequence replay ASCII echo")
+  require(ld.audit.utf8Invalid == 2'u64, "truncated invalid not audited")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "B\n", "truncated replay line")
+
+  discard feed(ld, 0xC0'u8)
+  discard feed(ld, 0xAF'u8)
+  require(ld.audit.utf8Invalid == 4'u64, "overlong bytes not audited")
+  discard feed(ld, uint8(ord('C')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "C\n", "overlong byte line")
+
+  # A valid UTF-8 C1 control (U+0080) is ignored, not stored or echoed, and
+  # does not count as malformed UTF-8.
+  discard feed(ld, 0xC2'u8)
+  res = feed(ld, 0x80'u8)
+  require(res.echoLen == 0'u32 and ld.audit.utf8Invalid == 4'u64,
+    "C1 control not ignored/audited")
+  discard feed(ld, uint8(ord('D')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "D\n", "C1 control line")
+
+  # Truncated sequence before Ctrl-C drops the partial bytes, then signals.
+  discard feed(ld, 0xE2'u8)
+  discard feed(ld, 0x82'u8)
+  res = feed(ld, 3'u8)
+  require(res.event == leSigInt and ld.audit.utf8Invalid == 5'u64,
+    "truncated Ctrl-C did not signal/replay")
+  expectEchoBytes(res, "^C\n", "truncated Ctrl-C echo")
+  var tmp: array[8, uint8]
+  var got = 0'u64
+  var event = 0'u64
+  require(linePeek(ld, addr tmp[0], 8'u64, got, event) and
+    got == 0'u64 and event == 1'u64, "truncated Ctrl-C event mismatch")
+  lineConsumeEvent(ld)
+
+  # Truncated sequence before newline drops the partial bytes and submits the
+  # (empty) line.
+  discard feed(ld, 0xE2'u8)
+  res = feed(ld, uint8(ord('\n')))
+  expectEchoBytes(res, "\n", "truncated newline echo")
+  require(ld.audit.utf8Invalid == 6'u64, "truncated newline not audited")
+  expectPeekString(ld, "\n", "truncated newline empty line")
+
+  # A fresh lead byte interrupts a partial sequence and starts a new scalar.
+  discard feed(ld, 0xC3'u8)
+  res = feed(ld, 0xE4'u8)
+  require(res.echoLen == 0'u32 and ld.audit.utf8Invalid == 7'u64,
+    "lead after partial not replayed")
+  discard feed(ld, 0xB8'u8)
+  discard feed(ld, 0xAD'u8)
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "\xE4\xB8\xAD\n", "lead replay line")
+
+  # Overflow rejects an entire scalar without splitting it.
+  var count = 0
+  while count < 253:
+    discard feed(ld, uint8(ord('a')))
+    inc count
+  let overBefore = ld.audit.overflows
+  discard feed(ld, 0xF0'u8)
+  discard feed(ld, 0x9F'u8)
+  discard feed(ld, 0x98'u8)
+  res = feed(ld, 0x80'u8)
+  require(res.echoLen == 0'u32 and ld.audit.overflows == overBefore + 1'u64,
+    "overflowed scalar echoed or not counted")
+  res = feed(ld, 21'u8)
+  require(res.eraseBackspaces == 253'u32, "overflow Ctrl-U erase wrong")
+  discard feed(ld, uint8(ord('z')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "z\n", "overflow recovery line")
+
+  # Leaving canonical mode discards pending partial decoder bytes.
+  discard feed(ld, 0xE2'u8)
+  let invalidBefore = ld.audit.utf8Invalid
+  require(lineSetFlags(ld, 0'u64), "UTF-8 raw flag set failed")
+  require(lineSetFlags(ld, TtyDefaultFlags), "UTF-8 canonical flag set failed")
+  res = feed(ld, uint8(ord('Q')))
+  expectEchoBytes(res, "Q", "raw roundtrip cleared partial UTF-8")
+  require(ld.audit.utf8Invalid == invalidBefore,
+    "raw roundtrip reused partial UTF-8")
+  discard feed(ld, 21'u8)
+  result = ld.audit
+
 proc addAudit(sum: var LineAudit, part: LineAudit) =
   sum.lines = sum.lines + part.lines
   sum.bytesIn = sum.bytesIn + part.bytesIn
@@ -219,11 +378,13 @@ proc addAudit(sum: var LineAudit, part: LineAudit) =
   sum.suspends = sum.suspends + part.suspends
   sum.eofs = sum.eofs + part.eofs
   sum.overflows = sum.overflows + part.overflows
+  sum.utf8Invalid = sum.utf8Invalid + part.utf8Invalid
 
 proc testModel(): LineAudit =
   addAudit(result, testCanonicalBasics())
   addAudit(result, testEditingEofAndOverflow())
   addAudit(result, testInterruptAndFlags())
+  addAudit(result, testUtf8Editing())
   discard serial.writeString("TTY: model ok\n")
 
 proc waitAndReap(id: TaskId): uint64 =
@@ -287,6 +448,8 @@ proc runPositive() =
   require(modelAudit.suspends >= 1'u64, "model suspend audit did not advance")
   require(modelAudit.eofs >= 2'u64, "model EOF audit did not advance")
   require(modelAudit.overflows >= 8'u64, "model overflow audit did not advance")
+  require(modelAudit.utf8Invalid >= 7'u64,
+    "model UTF-8 invalid audit did not advance")
   require(taskCount() == 1, "tty test left tasks behind")
   require(fsOpenHandleCount() == 0 and fsOpenDescriptionCount() == 0,
     "tty test leaked descriptors")
@@ -306,6 +469,8 @@ proc runPositive() =
   writeU64(after.signalCalls)
   discard serial.writeString(" kills=")
   writeU64(after.killCalls)
+  discard serial.writeString(" utf8Invalid=")
+  writeU64(modelAudit.utf8Invalid)
   discard serial.writeString("\n")
   discard serial.writeString("KATANA: TTY OK\n")
   katanaHalt()

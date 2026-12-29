@@ -89,6 +89,31 @@ proc utf8Feed*(decoder: var Utf8Decoder, b: uint8): Utf8Step =
 proc inRange(cp, lo, hi: uint32): bool {.inline.} =
   cp >= lo and cp <= hi
 
+proc utf8Encode*(cp: uint32, dst: var array[4, uint8]): uint8 =
+  ## Encode one valid scalar into canonical UTF-8 bytes. Returns 0 for
+  ## surrogates or values outside the Unicode scalar range.
+  if cp < 0x80'u32:
+    dst[0] = uint8(cp)
+    return 1'u8
+  if cp < 0x800'u32:
+    dst[0] = uint8(0xC0'u32 or (cp shr 6))
+    dst[1] = uint8(0x80'u32 or (cp and 0x3F'u32))
+    return 2'u8
+  if cp >= 0xD800'u32 and cp <= 0xDFFF'u32:
+    return 0'u8
+  if cp < 0x10000'u32:
+    dst[0] = uint8(0xE0'u32 or (cp shr 12))
+    dst[1] = uint8(0x80'u32 or ((cp shr 6) and 0x3F'u32))
+    dst[2] = uint8(0x80'u32 or (cp and 0x3F'u32))
+    return 3'u8
+  if cp <= 0x10FFFF'u32:
+    dst[0] = uint8(0xF0'u32 or (cp shr 18))
+    dst[1] = uint8(0x80'u32 or ((cp shr 12) and 0x3F'u32))
+    dst[2] = uint8(0x80'u32 or ((cp shr 6) and 0x3F'u32))
+    dst[3] = uint8(0x80'u32 or (cp and 0x3F'u32))
+    return 4'u8
+  0'u8
+
 proc utf8CellWidth*(cp: uint32): uint8 =
   ## Zero-based display width of one scalar: 0 for combining/format/style
   ## scalars, 2 for East Asian wide/fullwidth and emoji ranges, else 1.

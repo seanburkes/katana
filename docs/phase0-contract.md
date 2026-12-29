@@ -305,9 +305,19 @@ The flags are load-bearing:
   until CR/LF, normalizes CR to NL, supports Backspace/DEL erase with `\b \b`
   echo, Ctrl-U line kill, Ctrl-C discard + `^C\n` + SIGINT event, Ctrl-Z
   discard + `^Z\n` + SIGTSTP event, and Ctrl-D EOF (empty line yields a
-  zero-length read; a non-empty line flushes without newline); audit counters
-  track lines/bytesIn/bytesOut/erases/lineKills/interrupts/suspends/eofs/
-  overflows. `src/consoleinput.nim` exposes a byte hook: `src/tty.nim`'s
+  zero-length read; a non-empty line flushes without newline). Canonical
+  input decodes UTF-8 incrementally through `Utf8Decoder`: each completed
+  scalar is stored as canonical bytes with a per-scalar byte length and display
+  width; echo returns the exact UTF-8 bytes (up to 4 bytes in `LineFeedResult`),
+  Backspace removes one scalar and requests `eraseBackspaces = width` cells
+  (0 for combining marks, 2 for wide scalars), Ctrl-U requests the summed cell
+  width of the line, C1 controls are ignored, malformed/overlong/truncated
+  sequences are dropped and counted in `utf8Invalid` while a following
+  non-continuation byte is replayed through normal ASCII/control handling,
+  overflow rejects an entire scalar without splitting it, and leaving
+  canonical mode resets partial decoder state. Audit counters track
+  lines/bytesIn/bytesOut/erases/lineKills/interrupts/suspends/eofs/overflows/
+  utf8Invalid. `src/consoleinput.nim` exposes a byte hook: `src/tty.nim`'s
   `ttyInputByteHook` feeds canonical bytes to `lineFeed` directly in the input
   IRQ top half, queues echo bytes in a bounded 1024-byte ring drained by the
   trap-return auxiliary hook (`ttyDrainPendingEcho`), and invokes a registered
@@ -413,7 +423,9 @@ The flags are load-bearing:
   `usInvalid`; it rejects overlong forms, UTF-16 surrogates, values above
   `U+10FFFF`, invalid leads, and lone continuations, and reports `reprocess`
   when a non-continuation byte interrupted a partial sequence so the caller
-  can emit `U+FFFD` and replay that byte. `utf8CellWidth` classifies scalars
+  can emit `U+FFFD` and replay that byte. `utf8Encode` produces the canonical
+  1–4 byte sequence for a valid scalar (returning 0 for surrogates or values
+  above `U+10FFFF`). `utf8CellWidth` classifies scalars
   as width 0 (combining marks, variation selectors, zero-width format
   controls, Hangul medial/final Jamo), width 2 (East Asian wide/fullwidth and
   common emoji/CJK extension ranges), or width 1 otherwise. `src/console.nim`
@@ -719,7 +731,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |
 | `just test-pipe` | Build and boot the pipe/fcntl/O_CLOEXEC model + `/bin/pipeprobe` fixture, then drive the normal shell over COM1 to verify stdin redirection, single- and multi-stage pipelines (builtin and external stages), pipeline-stage output redirection, file contents, error recovery, and clean probe/audit summaries; asserts `KATANA: PIPE OK` on the model variant and exact live transcript. |
-| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
+| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, UTF-8 scalar echo/editing and width-aware erase counts, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
 | `just test-jobs` | Build and boot the sessions/process-group/job-control model + `/bin/jobprobe` fixture (groups/sessions/foreground pgrp/stop-continue waits), then drive the normal shell over COM1 to verify `jobs`, `fg`/`bg`, Ctrl-Z stop/continue, Ctrl-C exit status 130, trailing `&` background jobs, and foreground-group isolation (Ctrl-C at the prompt leaves background jobs running); asserts `KATANA: JOB OK` and exact live transcript. |
 | `just test-fullscreen` | Build and boot `/bin/fullprobe` through the normal shell over COM1 with QEMU monitor screendumps; asserts the exact raw escape stream, alternate-screen main/cursor/attribute restoration, scroll-region newline isolation, ICH/DCH/ECH/IL/DL/SU/SD cell results, final marker, and clean shutdown. |
 | `just test-query` | Build and boot `/bin/queryprobe` through the normal shell over COM1 with QEMU monitor screendump; asserts exact raw query/mode stream, ring-3 CPR/DSR/DA replies including queued queries, invisible query/mode sequences (blank framebuffer cells), marker glyph, no failure diagnostics, and clean shutdown. |

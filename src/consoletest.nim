@@ -487,6 +487,32 @@ proc checkUtf8Model() =
   require(d.remaining == 0'u8 and d.codepoint == 0'u32,
     "UTF-8 reset left partial state")
 
+  # Encoding is the inverse of decoding for every accepted scalar length.
+  var enc: array[4, uint8]
+  require(utf8Encode(0x41'u32, enc) == 1'u8 and enc[0] == 0x41'u8,
+    "UTF-8 encode ASCII failed")
+  require(utf8Encode(0xE9'u32, enc) == 2'u8 and enc[0] == 0xC3'u8 and
+    enc[1] == 0xA9'u8, "UTF-8 encode 2-byte failed")
+  require(utf8Encode(0x4E2D'u32, enc) == 3'u8 and enc[0] == 0xE4'u8 and
+    enc[1] == 0xB8'u8 and enc[2] == 0xAD'u8, "UTF-8 encode 3-byte failed")
+  require(utf8Encode(0x1F600'u32, enc) == 4'u8 and enc[0] == 0xF0'u8 and
+    enc[1] == 0x9F'u8 and enc[2] == 0x98'u8 and enc[3] == 0x80'u8,
+    "UTF-8 encode 4-byte failed")
+  require(utf8Encode(0xD800'u32, enc) == 0'u8, "UTF-8 encoded surrogate")
+  require(utf8Encode(0x110000'u32, enc) == 0'u8, "UTF-8 encoded out of range")
+  for cp in [0x41'u32, 0xE9'u32, 0x4E2D'u32, 0x1F600'u32, 0x10FFFF'u32]:
+    let n = utf8Encode(cp, enc)
+    require(n >= 1'u8 and n <= 4'u8, "UTF-8 roundtrip length wrong")
+    var rd: Utf8Decoder
+    utf8Reset(rd)
+    var last = Utf8Step()
+    for i in 0 ..< int(n):
+      last = utf8Feed(rd, enc[i])
+      if i + 1 < int(n):
+        require(last.status == usNeedMore, "UTF-8 roundtrip ended early")
+    require(last.status == usScalar and last.codepoint == cp,
+      "UTF-8 encode/decode roundtrip mismatch")
+
   # Pure scalar layout: narrow advances 1, combining 0, wide 2, and bad wide
   # positions wrap or scroll before drawing.
   var layout = consoleLayoutInit(5'u64, 2'u64)
