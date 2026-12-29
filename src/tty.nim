@@ -20,7 +20,7 @@ const
   TtyAccessWrite* = 1'u8
   TtyAccessReadWrite* = 2'u8
   TtyAccessMask* = 3'u8
-  TtyEchoRingSize* = 1024
+  TtyEchoRingSize* = 4096
   TtyReplyRingSize* = 256
 
 type

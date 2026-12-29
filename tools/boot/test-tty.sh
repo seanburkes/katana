@@ -72,7 +72,7 @@ else
             "$(grep -aoF 'TTY: kill ok' "$out" | wc -l | tr -d ' ')" != "1" ]]; then
         bad "model: missing ttyprobe marker"
         tail -n 100 "$out" >&2 || true
-    elif ! grep -aqE '^TTY: summary lines=[0-9]+ erases=[0-9]+ interrupts=[0-9]+ eofs=[0-9]+ termios=[1-9][0-9]* signals=[1-9][0-9]* kills=[1-9][0-9]* utf8Invalid=[1-9][0-9]*$' "$out"; then
+    elif ! grep -aqE '^TTY: summary lines=[0-9]+ erases=[0-9]+ interrupts=[0-9]+ eofs=[0-9]+ termios=[1-9][0-9]* signals=[1-9][0-9]* kills=[1-9][0-9]* utf8Invalid=[1-9][0-9]* cursorMoves=[1-9][0-9]* historyRecalls=[1-9][0-9]* escapesIgnored=[1-9][0-9]*$' "$out"; then
         bad "model: summary mismatch"
         grep -aoE 'TTY: summary .*' "$out" >&2 || true
     else
@@ -203,6 +203,29 @@ expect_exact("utf8 wide ctrl-u",
              b"echo x\xe4\xb8\xad\x15echo ok\n",
              b"echo x\xe4\xb8\xad" + b"\x08 \x08" * 8 +
              b"echo ok\nok\nkatana:/> ")
+
+expect_exact("cursor left insert end",
+             b"echo ac\x1b[Db\x1b[Fd\n",
+             b"echo ac" + b"\x08" * 7 + b"echo ac" + b"\x08" * 7 +
+             b"echo abc" + b"\x08" * 8 +
+             b"echo abcd\nabcd\nkatana:/> ")
+expect_exact("mid-line backspace",
+             b"echo abXc\x1b[D\x7f\n",
+             b"echo abXc" + b"\x08" * 9 + b"echo abXc" + b"\x08" * 9 +
+             b"echo abc " + b"\x08" * 2 +
+             b"\nabc\nkatana:/> ")
+expect_exact("history one", b"echo one\n",
+             b"echo one\none\nkatana:/> ")
+expect_exact("history two", b"echo two\n",
+             b"echo two\ntwo\nkatana:/> ")
+expect_exact("history draft restore",
+             b"echo dr\x1b[A\x1b[B\n",
+             b"echo dr" + b"\x08" * 7 + b"echo two" + b"\x08" * 8 +
+             b"echo dr " + b"\x08" +
+             b"\ndr\nkatana:/> ")
+expect_exact("history recall run",
+             b"\x1b[A\n",
+             b"echo dr\ndr\nkatana:/> ")
 
 expect_exact("waitint ready", b"run /bin/ttyprobe waitint\n",
              b"run /bin/ttyprobe waitint\nTTY: waitint ready\n", 15.0)

@@ -209,6 +209,231 @@ proc testInterruptAndFlags(): LineAudit =
   require(not lineIsCanonical(ld), "raw mode still canonical")
   result = ld.audit
 
+proc feedSeq(ld: var LineDiscipline, s: static string): LineFeedResult =
+  for i in 0 ..< s.len:
+    result = feed(ld, uint8(ord(s[i])))
+
+proc testCursorEditing(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+
+  # Left moves into the line; mid-line insertion redraws with the cursor
+  # returned to the insertion column; End returns to the tail.
+  discard feedSeq(ld, "ac")
+  var res = feedSeq(ld, "\x1b[D")
+  expectEchoBytes(res, "\x08\x08ac\x08", "cursor Left redraw echo")
+  require(res.eraseBackspaces == 0'u32, "cursor Left used compact erase")
+  res = feed(ld, uint8(ord('b')))
+  expectEchoBytes(res, "\x08abc\x08", "mid-line insert redraw echo")
+  res = feedSeq(ld, "\x1b[F")
+  expectEchoBytes(res, "\x08\x08abc", "cursor End redraw echo")
+  res = feed(ld, uint8(ord('d')))
+  expectEchoChar(res, 'd', "end insert after End not compact")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "abcd\n", "cursor insert line result")
+  require(ld.audit.cursorMoves == 2'u64, "cursor move audit mismatch")
+  require(ld.audit.erases == 0'u64, "cursor insert counted erases")
+
+  # Home, Right, Delete remove the scalar at the cursor and redraw the shorter
+  # line with blank tail cells.
+  discard feedSeq(ld, "abc")
+  res = feedSeq(ld, "\x1b[H")
+  expectEchoBytes(res, "\x08\x08\x08abc\x08\x08\x08", "Home redraw echo")
+  res = feedSeq(ld, "\x1b[C")
+  expectEchoBytes(res, "abc\x08\x08", "Right redraw echo")
+  res = feedSeq(ld, "\x1b[3~")
+  expectEchoBytes(res, "\x08ac \x08\x08", "Delete redraw echo")
+  require(ld.audit.erases == 1'u64, "Delete did not count an erase")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "ac\n", "Delete line result")
+
+  # Mid-line Backspace removes the scalar before the cursor and blanks the
+  # trailing cell.
+  discard feedSeq(ld, "abc")
+  res = feedSeq(ld, "\x1b[D")
+  expectEchoBytes(res, "\x08\x08\x08abc\x08", "Left from end redraw echo")
+  res = feed(ld, 127'u8)
+  expectEchoBytes(res, "\x08\x08ac \x08\x08", "mid-line Backspace redraw echo")
+  require(ld.audit.erases == 2'u64, "mid-line Backspace erase audit")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "ac\n", "mid-line Backspace line result")
+
+  # Cursor movement and Delete cross a wide scalar using column widths, not
+  # byte or scalar counts.
+  discard feedSeq(ld, "A\xe4\xb8\xadB")
+  res = feedSeq(ld, "\x1b[H")
+  expectEchoBytes(res, "\x08\x08\x08\x08A\xe4\xb8\xadB\x08\x08\x08\x08",
+    "wide Home redraw echo")
+  res = feedSeq(ld, "\x1b[C")
+  expectEchoBytes(res, "A\xe4\xb8\xadB\x08\x08\x08", "wide Right redraw echo")
+  res = feedSeq(ld, "\x1b[3~")
+  expectEchoBytes(res, "\x08AB  \x08\x08\x08", "wide Delete redraw echo")
+  require(ld.audit.erases == 3'u64, "wide Delete erase audit")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "AB\n", "wide Delete line result")
+
+  # Ctrl-U from the middle clears the whole line, blanks old cells, and moves
+  # the cursor to column zero; end-of-line Ctrl-U keeps compact eraseBackspaces.
+  discard feedSeq(ld, "abc")
+  discard feedSeq(ld, "\x1b[H")
+  discard feedSeq(ld, "\x1b[C")
+  res = feed(ld, 21'u8)
+  expectEchoBytes(res, "\x08   \x08\x08\x08", "mid-line Ctrl-U redraw echo")
+  require(ld.audit.lineKills == 1'u64, "mid-line Ctrl-U kill audit")
+  discard feed(ld, uint8(ord('z')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "z\n", "mid-line Ctrl-U line result")
+
+  # Tilde forms and Home/End aliases move the cursor.
+  discard feedSeq(ld, "xy")
+  res = feedSeq(ld, "\x1b[1~")
+  expectEchoBytes(res, "\x08\x08xy\x08\x08", "1~ Home redraw echo")
+  res = feedSeq(ld, "\x1b[4~")
+  expectEchoBytes(res, "xy", "4~ End redraw echo")
+  res = feedSeq(ld, "\x1b[7~")
+  expectEchoBytes(res, "\x08\x08xy\x08\x08", "7~ Home redraw echo")
+  res = feedSeq(ld, "\x1b[8~")
+  expectEchoBytes(res, "xy", "8~ End redraw echo")
+  discard feed(ld, uint8(ord('z')))
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "xyz\n", "Home/End alias line result")
+
+  # Unsupported/lone/truncated escape sequences are ignored without inserting
+  # their payload; the following key/control still works.
+  discard feed(ld, uint8(ord('a')))
+  discard feed(ld, 27'u8)
+  res = feed(ld, uint8(ord('b')))
+  expectEchoChar(res, 'b', "lone ESC did not replay printable")
+  require(ld.audit.escapesIgnored == 1'u64, "lone ESC ignored audit mismatch")
+  res = feedSeq(ld, "\x1b[2J")
+  require(res.echoLen == 0'u32 and ld.audit.escapesIgnored == 2'u64,
+    "unsupported CSI inserted or not audited")
+  res = feedSeq(ld, "\x1b[?25h")
+  require(res.echoLen == 0'u32 and ld.audit.escapesIgnored == 3'u64,
+    "parameterized CSI inserted or not audited")
+  discard feed(ld, 27'u8)
+  discard feed(ld, uint8(ord('[')))
+  res = feed(ld, uint8(ord('\n')))
+  expectEchoBytes(res, "\n", "truncated CSI newline echo")
+  require(ld.audit.escapesIgnored == 4'u64,
+    "truncated CSI newline ignored audit mismatch")
+  expectPeekString(ld, "ab\n", "escape recovery line result")
+
+  discard feed(ld, uint8(ord('x')))
+  discard feed(ld, 27'u8)
+  discard feed(ld, uint8(ord('[')))
+  res = feed(ld, 3'u8)
+  require(res.event == leSigInt and ld.audit.escapesIgnored == 5'u64,
+    "truncated CSI Ctrl-C did not replay signal")
+  expectEchoBytes(res, "^C\n", "truncated CSI Ctrl-C echo")
+  var tmp: array[8, uint8]
+  var got = 0'u64
+  var event = 0'u64
+  require(linePeek(ld, addr tmp[0], 8'u64, got, event) and
+    got == 0'u64 and event == 1'u64, "truncated CSI Ctrl-C event mismatch")
+  lineConsumeEvent(ld)
+  # Overflowed/unknown numeric CSI is ignored silently.
+  res = feedSeq(ld, "\x1b[999999999~")
+  require(res.echoLen == 0'u32 and ld.audit.escapesIgnored == 6'u64,
+    "overflowed CSI parameter not ignored/audited")
+
+  # Leaving canonical mode discards a pending escape sequence so the next
+  # ASCII byte is edited normally.
+  discard feed(ld, 27'u8)
+  discard feed(ld, uint8(ord('[')))
+  require(lineSetFlags(ld, 0'u64), "escape test raw flag set failed")
+  require(lineSetFlags(ld, TtyDefaultFlags), "escape test canonical set failed")
+  res = feed(ld, uint8(ord('Z')))
+  expectEchoChar(res, 'Z', "raw roundtrip did not clear pending CSI")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "Z\n", "raw roundtrip escape line result")
+  result = ld.audit
+
+proc testHistory(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  for ch in "one\n":
+    discard feed(ld, uint8(ord(ch)))
+  expectPeekString(ld, "one\n", "history first submit")
+  for ch in "two\n":
+    discard feed(ld, uint8(ord(ch)))
+  expectPeekString(ld, "two\n", "history second submit")
+
+  # A draft is saved on the first Up and restored after walking back down.
+  discard feedSeq(ld, "dr")
+  var res = feedSeq(ld, "\x1b[A")
+  expectEchoBytes(res, "\x08\x08two", "history Up newest redraw echo")
+  require(ld.audit.historyRecalls == 1'u64, "history Up recall audit")
+  res = feedSeq(ld, "\x1b[A")
+  expectEchoBytes(res, "\x08\x08\x08one", "history Up older redraw echo")
+  require(ld.audit.historyRecalls == 2'u64, "history second Up recall audit")
+  res = feedSeq(ld, "\x1b[A")
+  require(res.echoLen == 0'u32 and ld.audit.historyRecalls == 2'u64,
+    "history Up past oldest was not a no-op")
+  res = feedSeq(ld, "\x1b[B")
+  expectEchoBytes(res, "\x08\x08\x08two", "history Down newer redraw echo")
+  require(ld.audit.historyRecalls == 3'u64, "history Down recall audit")
+  res = feedSeq(ld, "\x1b[B")
+  expectEchoBytes(res, "\x08\x08\x08dr \x08", "history Down draft redraw echo")
+  require(ld.audit.historyRecalls == 4'u64, "history draft restore audit")
+  res = feedSeq(ld, "\x1b[B")
+  require(res.echoLen == 0'u32 and ld.audit.historyRecalls == 4'u64,
+    "history Down past draft was not a no-op")
+
+  # Editing a recalled line leaves browsing; a following Down is silent and a
+  # new Up saves the edited line as the next draft.
+  res = feedSeq(ld, "\x1b[A")
+  expectEchoBytes(res, "\x08\x08two", "history re-enter redraw echo")
+  res = feed(ld, 127'u8)
+  require(res.eraseBackspaces == 1'u32 and res.echoLen == 0'u32,
+    "history recalled Backspace not compact")
+  res = feedSeq(ld, "\x1b[B")
+  require(res.echoLen == 0'u32, "Down after editing recalled line was not silent")
+  res = feedSeq(ld, "\x1b[A")
+  expectEchoBytes(res, "\x08\x08two", "history re-browse newest echo")
+  res = feedSeq(ld, "\x1b[B")
+  expectEchoBytes(res, "\x08\x08\x08tw \x08", "history edited draft restore echo")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "tw\n", "history edited draft line result")
+
+  # History recall rebuilds UTF-8 scalar/width records so cursor editing works
+  # on the recalled line.
+  var utf8Ld: LineDiscipline
+  lineInit(utf8Ld)
+  discard feedSeq(utf8Ld, "A\xc3\xa9\n")
+  expectPeekString(utf8Ld, "A\xc3\xa9\n", "history UTF-8 submit")
+  res = feedSeq(utf8Ld, "\x1b[A")
+  expectEchoBytes(res, "A\xc3\xa9", "history UTF-8 Recall echo")
+  res = feedSeq(utf8Ld, "\x1b[D")
+  expectEchoBytes(res, "\x08\x08A\xc3\xa9\x08", "history UTF-8 Left echo")
+  res = feed(utf8Ld, uint8(ord('x')))
+  expectEchoBytes(res, "\x08Ax\xc3\xa9\x08", "history UTF-8 insert echo")
+  discard feed(utf8Ld, uint8(ord('\n')))
+  expectPeekString(utf8Ld, "Ax\xc3\xa9\n", "history UTF-8 edit line result")
+
+  # The bounded ring retains the newest 8 submitted lines.
+  var ringLd: LineDiscipline
+  lineInit(ringLd)
+  for i in 0 ..< 10:
+    discard feed(ringLd, uint8(ord('0') + uint8(i)))
+    discard feed(ringLd, uint8(ord('\n')))
+  res = feedSeq(ringLd, "\x1b[A")
+  expectEchoChar(res, '9', "history ring newest mismatch")
+  for d in countdown(8, 2):
+    res = feedSeq(ringLd, "\x1b[A")
+    require(res.echoLen == 2'u32 and res.echo[0] == 8'u8 and
+        res.echo[1] == uint8(ord('0') + uint8(d)),
+      "history ring older mismatch")
+  res = feedSeq(ringLd, "\x1b[A")
+  require(res.echoLen == 0'u32, "history ring retained more than 8 entries")
+  result = ld.audit
+  result.cursorMoves = result.cursorMoves + utf8Ld.audit.cursorMoves +
+    ringLd.audit.cursorMoves
+  result.historyRecalls = result.historyRecalls +
+    utf8Ld.audit.historyRecalls + ringLd.audit.historyRecalls
+  result.escapesIgnored = result.escapesIgnored +
+    utf8Ld.audit.escapesIgnored + ringLd.audit.escapesIgnored
+
 proc testUtf8Editing(): LineAudit =
   var ld: LineDiscipline
   lineInit(ld)
@@ -379,12 +604,17 @@ proc addAudit(sum: var LineAudit, part: LineAudit) =
   sum.eofs = sum.eofs + part.eofs
   sum.overflows = sum.overflows + part.overflows
   sum.utf8Invalid = sum.utf8Invalid + part.utf8Invalid
+  sum.cursorMoves = sum.cursorMoves + part.cursorMoves
+  sum.historyRecalls = sum.historyRecalls + part.historyRecalls
+  sum.escapesIgnored = sum.escapesIgnored + part.escapesIgnored
 
 proc testModel(): LineAudit =
   addAudit(result, testCanonicalBasics())
   addAudit(result, testEditingEofAndOverflow())
   addAudit(result, testInterruptAndFlags())
   addAudit(result, testUtf8Editing())
+  addAudit(result, testCursorEditing())
+  addAudit(result, testHistory())
   discard serial.writeString("TTY: model ok\n")
 
 proc waitAndReap(id: TaskId): uint64 =
@@ -450,6 +680,12 @@ proc runPositive() =
   require(modelAudit.overflows >= 8'u64, "model overflow audit did not advance")
   require(modelAudit.utf8Invalid >= 7'u64,
     "model UTF-8 invalid audit did not advance")
+  require(modelAudit.cursorMoves >= 12'u64,
+    "model cursor move audit did not advance")
+  require(modelAudit.historyRecalls >= 10'u64,
+    "model history recall audit did not advance")
+  require(modelAudit.escapesIgnored >= 6'u64,
+    "model escape ignored audit did not advance")
   require(taskCount() == 1, "tty test left tasks behind")
   require(fsOpenHandleCount() == 0 and fsOpenDescriptionCount() == 0,
     "tty test leaked descriptors")
@@ -471,6 +707,12 @@ proc runPositive() =
   writeU64(after.killCalls)
   discard serial.writeString(" utf8Invalid=")
   writeU64(modelAudit.utf8Invalid)
+  discard serial.writeString(" cursorMoves=")
+  writeU64(modelAudit.cursorMoves)
+  discard serial.writeString(" historyRecalls=")
+  writeU64(modelAudit.historyRecalls)
+  discard serial.writeString(" escapesIgnored=")
+  writeU64(modelAudit.escapesIgnored)
   discard serial.writeString("\n")
   discard serial.writeString("KATANA: TTY OK\n")
   katanaHalt()
