@@ -24,6 +24,8 @@ const
   LineKillRingEntries* = 8
   SearchPrefixCells = 20'u32
   SearchFailedPrefixCells = 27'u32
+  SearchForwardPrefixCells = 12'u32
+  SearchForwardFailedPrefixCells = 19'u32
   SearchSuffixCells = 3'u32
 
 type
@@ -65,6 +67,7 @@ type
     killCoalesces*: uint64
     yankPops*: uint64
     reverseSearches*: uint64
+    forwardSearches*: uint64
     searchCancels*: uint64
 
   EditScalar = object
@@ -103,6 +106,7 @@ type
     historyDraftLen: uint32
     historyDraftCursor: uint32
     searchActive: bool
+    searchForward: bool
     searchQuery: array[LineHistorySize, uint8]
     searchQueryLen: uint32
     searchMatchPos: uint32
@@ -135,6 +139,7 @@ proc lineIsCanonical*(ld: LineDiscipline): bool {.inline.} =
 
 proc resetSearch(ld: var LineDiscipline) =
   ld.searchActive = false
+  ld.searchForward = false
   ld.searchQueryLen = 0'u32
   ld.searchMatchPos = 0'u32
   ld.searchScreenCells = 0'u32
@@ -798,7 +803,8 @@ proc historyEntryContains(ld: LineDiscipline, idx: int,
     inc start
   false
 
-proc findHistoryMatch(ld: LineDiscipline, startAge: uint32): uint32 =
+proc findHistoryMatchBackward(ld: LineDiscipline,
+    startAge: uint32): uint32 =
   var age = if startAge < 1'u32: 1'u32 else: startAge
   while age <= ld.historyCount:
     let idx = historyAgeIndex(ld, age)
@@ -808,11 +814,30 @@ proc findHistoryMatch(ld: LineDiscipline, startAge: uint32): uint32 =
     age = age + 1'u32
   0'u32
 
-proc searchStatusCells(ld: LineDiscipline): uint32 =
-  let prefixCells =
+proc findHistoryMatchForward(ld: LineDiscipline,
+    startAge: uint32): uint32 =
+  if ld.historyCount == 0'u32:
+    return 0'u32
+  var age =
+    if startAge > ld.historyCount: ld.historyCount else: startAge
+  while age >= 1'u32:
+    let idx = historyAgeIndex(ld, age)
+    if historyEntryContains(ld, idx, ld.searchQuery,
+        int(ld.searchQueryLen)):
+      return age
+    age = age - 1'u32
+  0'u32
+
+proc searchStatusPrefixCells(ld: LineDiscipline): uint32 =
+  if ld.searchForward:
+    if ld.searchMatchPos != 0'u32: SearchForwardPrefixCells
+    else: SearchForwardFailedPrefixCells
+  else:
     if ld.searchMatchPos != 0'u32: SearchPrefixCells
     else: SearchFailedPrefixCells
-  result = prefixCells +
+
+proc searchStatusCells(ld: LineDiscipline): uint32 =
+  result = searchStatusPrefixCells(ld) +
     textDisplayCells(ld.searchQuery, int(ld.searchQueryLen)) +
     SearchSuffixCells
   if ld.searchMatchPos != 0'u32:
@@ -821,10 +846,16 @@ proc searchStatusCells(ld: LineDiscipline): uint32 =
       int(ld.historyLen[idx]))
 
 proc emitSearchStatus(ld: LineDiscipline, res: var LineFeedResult) =
-  if ld.searchMatchPos != 0'u32:
-    echoText(res, "(reverse-i-search) '")
+  if ld.searchForward:
+    if ld.searchMatchPos != 0'u32:
+      echoText(res, "(i-search) '")
+    else:
+      echoText(res, "(failed i-search) '")
   else:
-    echoText(res, "(failed reverse-i-search) '")
+    if ld.searchMatchPos != 0'u32:
+      echoText(res, "(reverse-i-search) '")
+    else:
+      echoText(res, "(failed reverse-i-search) '")
   var i = 0'u32
   while i < ld.searchQueryLen:
     echoByte(res, ld.searchQuery[int(i)])
@@ -851,32 +882,75 @@ proc redrawSearchStatus(ld: var LineDiscipline, res: var LineFeedResult,
       echoRepeat(res, 8'u8, maxCells - newCells)
   ld.searchScreenCells = newCells
 
-proc reverseSearch(ld: var LineDiscipline, res: var LineFeedResult,
-    echoOn: bool) =
+proc searchStep(ld: var LineDiscipline, forward: bool,
+    res: var LineFeedResult, echoOn: bool) =
   breakKillChain(ld)
   if not ld.searchActive:
     ld.searchActive = true
+    ld.searchForward = forward
     ld.searchQueryLen = 0'u32
-    ld.searchMatchPos = findHistoryMatch(ld, 1'u32)
+    ld.searchMatchPos =
+      if forward: findHistoryMatchForward(ld, ld.historyCount)
+      else: findHistoryMatchBackward(ld, 1'u32)
     let oldCursorCells = cursorCells(ld)
     let oldCells = ld.editCells
     redrawSearchStatus(ld, res, oldCursorCells, oldCells, echoOn)
-    ld.audit.reverseSearches = ld.audit.reverseSearches + 1'u64
+    if forward:
+      ld.audit.forwardSearches = ld.audit.forwardSearches + 1'u64
+    else:
+      ld.audit.reverseSearches = ld.audit.reverseSearches + 1'u64
+    return
+  if ld.searchForward != forward:
+    let oldScreenCells = ld.searchScreenCells
+    var startAge = 0'u32
+    if forward:
+      if ld.searchMatchPos == 0'u32:
+        startAge = ld.historyCount
+      elif ld.searchMatchPos > 1'u32:
+        startAge = ld.searchMatchPos - 1'u32
+    else:
+      if ld.searchMatchPos == 0'u32:
+        startAge = 1'u32
+      else:
+        startAge = ld.searchMatchPos + 1'u32
+    var nextPos = 0'u32
+    if startAge != 0'u32:
+      nextPos =
+        if forward: findHistoryMatchForward(ld, startAge)
+        else: findHistoryMatchBackward(ld, startAge)
+    ld.searchForward = forward
+    if nextPos != 0'u32:
+      ld.searchMatchPos = nextPos
+    redrawSearchStatus(ld, res, oldScreenCells, oldScreenCells, echoOn)
+    if forward:
+      ld.audit.forwardSearches = ld.audit.forwardSearches + 1'u64
+    else:
+      ld.audit.reverseSearches = ld.audit.reverseSearches + 1'u64
     return
   if ld.searchMatchPos == 0'u32:
     return
-  let nextPos = findHistoryMatch(ld, ld.searchMatchPos + 1'u32)
+  var nextPos = 0'u32
+  if forward:
+    if ld.searchMatchPos > 1'u32:
+      nextPos = findHistoryMatchForward(ld, ld.searchMatchPos - 1'u32)
+  else:
+    nextPos = findHistoryMatchBackward(ld, ld.searchMatchPos + 1'u32)
   if nextPos == 0'u32:
     return
   ld.searchMatchPos = nextPos
   let oldScreenCells = ld.searchScreenCells
   redrawSearchStatus(ld, res, oldScreenCells, oldScreenCells, echoOn)
-  ld.audit.reverseSearches = ld.audit.reverseSearches + 1'u64
+  if forward:
+    ld.audit.forwardSearches = ld.audit.forwardSearches + 1'u64
+  else:
+    ld.audit.reverseSearches = ld.audit.reverseSearches + 1'u64
 
 proc searchQueryChanged(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
   let oldScreenCells = ld.searchScreenCells
-  ld.searchMatchPos = findHistoryMatch(ld, 1'u32)
+  ld.searchMatchPos =
+    if ld.searchForward: findHistoryMatchForward(ld, ld.historyCount)
+    else: findHistoryMatchBackward(ld, 1'u32)
   redrawSearchStatus(ld, res, oldScreenCells, oldScreenCells, echoOn)
 
 proc appendSearchQuery(ld: var LineDiscipline, src: openArray[uint8],
@@ -910,6 +984,7 @@ proc acceptSearch(ld: var LineDiscipline, res: var LineFeedResult,
   let oldScreenCells = ld.searchScreenCells
   let matchPos = ld.searchMatchPos
   ld.searchActive = false
+  ld.searchForward = false
   ld.searchQueryLen = 0'u32
   ld.searchMatchPos = 0'u32
   ld.searchScreenCells = 0'u32
@@ -926,6 +1001,7 @@ proc cancelSearch(ld: var LineDiscipline, res: var LineFeedResult,
     return
   let oldScreenCells = ld.searchScreenCells
   ld.searchActive = false
+  ld.searchForward = false
   ld.searchQueryLen = 0'u32
   ld.searchMatchPos = 0'u32
   ld.searchScreenCells = 0'u32
@@ -946,8 +1022,11 @@ proc handleSearchAsciiByte(ld: var LineDiscipline, ch: uint8,
   if ch == 3'u8 or ch == 26'u8:
     cancelSearch(ld, res, echoOn)
     return false
-  if ch == 18'u8: # Ctrl-R: start or advance reverse history search
-    reverseSearch(ld, res, echoOn)
+  if ch == 18'u8: # Ctrl-R: start, switch, or advance reverse search
+    searchStep(ld, false, res, echoOn)
+    return true
+  if ch == 19'u8: # Ctrl-S: start, switch, or advance forward search
+    searchStep(ld, true, res, echoOn)
     return true
   if ch == 7'u8: # Ctrl-G: cancel search and restore the draft
     cancelSearch(ld, res, echoOn)
@@ -1002,7 +1081,9 @@ proc processAsciiByte(ld: var LineDiscipline, ch: uint8, res: var LineFeedResult
   elif ch == 25'u8: # Ctrl-Y: yank the most recently killed text
     yank(ld, res, echoOn)
   elif ch == 18'u8: # Ctrl-R: incremental reverse history search
-    reverseSearch(ld, res, echoOn)
+    searchStep(ld, false, res, echoOn)
+  elif ch == 19'u8: # Ctrl-S: incremental forward history search
+    searchStep(ld, true, res, echoOn)
   elif ch == 3'u8: # Ctrl-C
     if (ld.flags and TtyIsig) != 0'u64:
       resetEdit(ld)

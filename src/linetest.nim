@@ -978,6 +978,151 @@ proc testReverseSearchBoundsAndSignals(): LineAudit =
   expectPeekString(ld, "yz\n", "reverse search raw roundtrip line")
   result = ld.audit
 
+proc testForwardSearchDisplayAndAdvance(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "alpha one\n")
+  expectPeekString(ld, "alpha one\n", "forward search history one")
+  discard feedSeq(ld, "beta two\n")
+  expectPeekString(ld, "beta two\n", "forward search history two")
+  discard feedSeq(ld, "gamma three\n")
+  expectPeekString(ld, "gamma three\n", "forward search history three")
+  discard feedSeq(ld, "draft")
+
+  var res = feedSeq(ld, "\x13")
+  expectRedrawEcho(res, 5'u32, "(i-search) '': alpha one",
+    0'u32, 0'u32, "forward search empty oldest")
+  require(ld.audit.forwardSearches == 1'u64 and
+      ld.audit.reverseSearches == 0'u64 and
+      ld.audit.searchCancels == 0'u64, "forward search enter audit")
+  res = feedSeq(ld, "\x13")
+  expectRedrawEcho(res, 24'u32, "(i-search) '': beta two",
+    1'u32, 1'u32, "forward search repeat newer")
+  require(ld.audit.forwardSearches == 2'u64, "forward search repeat audit")
+  res = feedSeq(ld, "\x13")
+  expectRedrawEcho(res, 23'u32, "(i-search) '': gamma three",
+    0'u32, 0'u32, "forward search repeat newest")
+  require(ld.audit.forwardSearches == 3'u64, "forward search newest audit")
+  res = feedSeq(ld, "\x13")
+  require(res.echoLen == 0'u32 and ld.audit.forwardSearches == 3'u64,
+    "forward search past newest was not a no-op")
+  res = feedSeq(ld, "\x12")
+  expectRedrawEcho(res, 26'u32, "(reverse-i-search) '': beta two",
+    0'u32, 0'u32, "forward search switch to reverse")
+  require(ld.audit.reverseSearches == 1'u64, "direction switch reverse audit")
+  res = feedSeq(ld, "\x13")
+  expectRedrawEcho(res, 31'u32, "(i-search) '': gamma three",
+    5'u32, 5'u32, "reverse search switch to forward")
+  require(ld.audit.forwardSearches == 4'u64, "direction switch forward audit")
+  res = feed(ld, 7'u8)
+  expectRedrawEcho(res, 26'u32, "draft", 21'u32, 21'u32,
+    "forward search cancel restores draft")
+  require(ld.audit.searchCancels == 1'u64, "forward search cancel audit")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "draft\n", "forward search draft intact after cancel")
+  result = ld.audit
+
+proc testForwardSearchQueryAndFailure(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "echo old one\n")
+  expectPeekString(ld, "echo old one\n", "forward query history one")
+  discard feedSeq(ld, "middle\n")
+  expectPeekString(ld, "middle\n", "forward query history two")
+  discard feedSeq(ld, "echo new one\n")
+  expectPeekString(ld, "echo new one\n", "forward query history three")
+  discard feedSeq(ld, "x")
+
+  var res = feedSeq(ld, "\x13")
+  expectRedrawEcho(res, 1'u32, "(i-search) '': echo old one",
+    0'u32, 0'u32, "forward query enter oldest")
+  res = feedSeq(ld, "echo n")
+  expectRedrawEcho(res, 32'u32, "(i-search) 'echo n': echo new one",
+    0'u32, 0'u32, "forward query narrows to newest match")
+  require(ld.audit.forwardSearches == 1'u64,
+    "forward query narrowing changed search count")
+  res = feed(ld, uint8(ord('z')))
+  expectRedrawEcho(res, 33'u32, "(failed i-search) 'echo nz': ",
+    4'u32, 4'u32, "forward query failed display")
+  res = feedSeq(ld, "\n")
+  expectRedrawEchoSuffix(res, 29'u32, "x", 28'u32, 28'u32, "\n",
+    "forward query failed enter submits draft")
+  expectPeekString(ld, "x\n", "forward query failed line result")
+  result = ld.audit
+
+proc testForwardSearchUtf8Accept(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "caf\xc3\xa9\n")
+  expectPeekString(ld, "caf\xc3\xa9\n", "forward UTF-8 history one")
+  discard feedSeq(ld, "zzz\n")
+  expectPeekString(ld, "zzz\n", "forward UTF-8 history two")
+  discard feedSeq(ld, "x")
+
+  var res = feedSeq(ld, "\x13")
+  expectRedrawEcho(res, 1'u32, "(i-search) '': caf\xc3\xa9",
+    0'u32, 0'u32, "forward UTF-8 empty oldest match")
+  res = feed(ld, 0xC3'u8)
+  require(res.echoLen == 0'u32, "forward UTF-8 lead echoed early")
+  res = feed(ld, 0xA9'u8)
+  expectRedrawEcho(res, 19'u32,
+    "(i-search) '\xc3\xa9': caf\xc3\xa9", 0'u32, 0'u32,
+    "forward UTF-8 scalar query")
+  res = feed(ld, 127'u8)
+  expectRedrawEcho(res, 20'u32, "(i-search) '': caf\xc3\xa9",
+    1'u32, 1'u32, "forward UTF-8 backspace whole scalar")
+  res = feedSeq(ld, "\n")
+  expectRedrawEchoSuffix(res, 19'u32, "caf\xc3\xa9", 15'u32, 15'u32, "\n",
+    "forward UTF-8 accept redraw")
+  expectPeekString(ld, "caf\xc3\xa9\n", "forward UTF-8 accepted line")
+  result = ld.audit
+
+proc testForwardSearchBoundsAndSignals(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  var res = feedSeq(ld, "\x13")
+  expectRedrawEcho(res, 0'u32, "(failed i-search) '': ",
+    0'u32, 0'u32, "forward search empty history display")
+  require(ld.audit.forwardSearches == 1'u64,
+    "forward search empty history audit")
+  res = feed(ld, 7'u8)
+  expectRedrawEcho(res, 22'u32, "", 22'u32, 22'u32,
+    "forward search empty history cancel")
+  require(ld.audit.searchCancels == 1'u64,
+    "forward search empty history cancel audit")
+
+  discard feedSeq(ld, "one\n")
+  expectPeekString(ld, "one\n", "forward bound history")
+  discard feedSeq(ld, "x")
+  discard feedSeq(ld, "\x13")
+  for i in 0 ..< LineHistorySize:
+    discard feed(ld, uint8(ord('a')))
+  let overBefore = ld.audit.overflows
+  res = feed(ld, uint8(ord('a')))
+  require(res.echoLen == 0'u32 and ld.audit.overflows == overBefore + 1'u64,
+    "forward query overflow not rejected/counted")
+  res = feed(ld, 3'u8)
+  expectRedrawEchoSuffix(res, 278'u32, "x", 277'u32, 277'u32, "^C\n",
+    "forward search Ctrl-C cancel and signal")
+  require(res.event == leSigInt, "forward search Ctrl-C did not signal")
+  var buf: array[8, uint8]
+  var got = 0'u64
+  var event = 0'u64
+  require(linePeek(ld, addr buf[0], 8'u64, got, event) and
+      got == 0'u64 and event == 1'u64, "forward search Ctrl-C event mismatch")
+  lineConsumeEvent(ld)
+
+  discard feed(ld, uint8(ord('y')))
+  discard feedSeq(ld, "\x13")
+  require(lineSetFlags(ld, 0'u64), "forward search raw flag set failed")
+  require(lineSetFlags(ld, TtyDefaultFlags),
+    "forward search canonical flag set failed")
+  res = feed(ld, uint8(ord('z')))
+  expectEchoChar(res, 'z', "forward search raw roundtrip did not clear mode")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "yz\n", "forward search raw roundtrip line")
+  result = ld.audit
+
 proc testUtf8Editing(): LineAudit =
   var ld: LineDiscipline
   lineInit(ld)
@@ -1159,6 +1304,7 @@ proc addAudit(sum: var LineAudit, part: LineAudit) =
   sum.killCoalesces = sum.killCoalesces + part.killCoalesces
   sum.yankPops = sum.yankPops + part.yankPops
   sum.reverseSearches = sum.reverseSearches + part.reverseSearches
+  sum.forwardSearches = sum.forwardSearches + part.forwardSearches
   sum.searchCancels = sum.searchCancels + part.searchCancels
 
 proc testModel(): LineAudit =
@@ -1181,6 +1327,10 @@ proc testModel(): LineAudit =
   addAudit(result, testReverseSearchQueryAndFailure())
   addAudit(result, testReverseSearchUtf8Accept())
   addAudit(result, testReverseSearchBoundsAndSignals())
+  addAudit(result, testForwardSearchDisplayAndAdvance())
+  addAudit(result, testForwardSearchQueryAndFailure())
+  addAudit(result, testForwardSearchUtf8Accept())
+  addAudit(result, testForwardSearchBoundsAndSignals())
   discard serial.writeString("TTY: model ok\n")
 
 proc waitAndReap(id: TaskId): uint64 =
@@ -1268,6 +1418,8 @@ proc runPositive() =
     "model yank pop audit did not advance")
   require(modelAudit.reverseSearches >= 5'u64,
     "model reverse search audit did not advance")
+  require(modelAudit.forwardSearches >= 5'u64,
+    "model forward search audit did not advance")
   require(modelAudit.searchCancels >= 2'u64,
     "model search cancel audit did not advance")
   require(taskCount() == 1, "tty test left tasks behind")
@@ -1313,6 +1465,8 @@ proc runPositive() =
   writeU64(modelAudit.yankPops)
   discard serial.writeString(" reverseSearches=")
   writeU64(modelAudit.reverseSearches)
+  discard serial.writeString(" forwardSearches=")
+  writeU64(modelAudit.forwardSearches)
   discard serial.writeString(" searchCancels=")
   writeU64(modelAudit.searchCancels)
   discard serial.writeString("\n")

@@ -346,20 +346,26 @@ The flags are load-bearing:
   submitted line; Up/Down browse newest-first, save/restore the current draft
   and cursor, and rebuild UTF-8 scalar/width records on recall, while editing
   a recalled line leaves browsing and boundary Up/Down is a no-op. Ctrl-R
-  (`0x12`) enters incremental reverse history search over that ring without
-  mutating the edit buffer: an initially empty query matches the newest entry,
-  repeated Ctrl-R advances to older matches, and typed ASCII/UTF-8 scalars
-  extend a bounded `LineHistorySize`-byte query, re-searching from newest;
-  Backspace/DEL removes one whole query scalar (never a partial UTF-8
-  sequence), and query-capacity overflow increments `overflows` without
+  (`0x12`) and Ctrl-S (`0x13`) enter incremental reverse and forward history
+  search over that ring without mutating the edit buffer. An empty reverse
+  query first matches the newest entry and repeated Ctrl-R advances older; an
+  empty forward query first matches the oldest entry and repeated Ctrl-S
+  advances newer. Pressing the opposite search key while active switches
+  direction from the current match toward the requested history end. Typed
+  ASCII/UTF-8 scalars extend a bounded `LineHistorySize`-byte query and
+  re-search from the active direction's boundary (newest for reverse, oldest
+  for forward); Backspace/DEL removes one whole query scalar (never a partial
+  UTF-8 sequence), and query-capacity overflow increments `overflows` without
   changing the query. While searching, the edit row renders
   `(reverse-i-search) '<query>': <match>` or
-  `(failed reverse-i-search) '<query>': ` using display-cell backspace redraws
-  and old-tail blanking; Enter accepts the matched history entry into the edit
-  buffer (leaving history browsing) or keeps the untouched draft on a failed
-  search, then submits normally, Ctrl-G cancels and redraws the untouched
-  draft, Ctrl-C/Ctrl-Z keep their discard-and-signal behavior, and other
-  controls/escape sequences are consumed without editing the hidden line. C1
+  `(failed reverse-i-search) '<query>': ` for reverse and
+  `(i-search) '<query>': <match>` or `(failed i-search) '<query>': ` for
+  forward, using display-cell backspace redraws and old-tail blanking; Enter
+  accepts the matched history entry into the edit buffer (leaving history
+  browsing) or keeps the untouched draft on a failed search, then submits
+  normally, Ctrl-G cancels and redraws the untouched draft, Ctrl-C/Ctrl-Z keep
+  their discard-and-signal behavior, and other controls/escape sequences are
+  consumed without editing the hidden line. C1
   controls are ignored, malformed/overlong/truncated sequences are dropped and
   counted in `utf8Invalid` while a following non-continuation byte is replayed
   through normal ASCII/control handling, overflow rejects an entire scalar
@@ -368,7 +374,7 @@ The flags are load-bearing:
   lines/bytesIn/bytesOut/erases/lineKills/interrupts/suspends/eofs/overflows/
   utf8Invalid/cursorMoves/historyRecalls/escapesIgnored/wordErases/tailKills/
   yanks/wordMoves/wordKills/killCoalesces/yankPops/reverseSearches/
-  searchCancels.
+  forwardSearches/searchCancels.
   `src/consoleinput.nim` exposes a byte hook:
   `src/tty.nim`'s `ttyInputByteHook` feeds canonical bytes to `lineFeed`
   directly in the input IRQ top half, queues echo bytes in a bounded 4096-byte
@@ -751,12 +757,12 @@ The flags are load-bearing:
   putting the overlay directly on `virtio-blk` so unlink lifetime, allocation
   accounting, and persistence are exercised together on a disposable disk.
 - **Searching a copy of the edit line or rendering search in a second row:**
-  rejected. Reverse search only mutates search state and renders a derived
-  status from the existing fixed history ring, so cancel is just a redraw of
-  the untouched edit line and accept loads the matched entry through the
-  existing scalar rebuild path. Forward search (`Ctrl-S`), regex or
-  case-insensitive matching, tab completion, history persistence, and
-  multi-row wrap-aware redraw remain deferred.
+  rejected. Reverse and forward search only mutate a directional search view
+  and render a derived status from the existing fixed history ring, so cancel
+  is just a redraw of the untouched edit line and accept loads the matched
+  entry through the existing scalar rebuild path. Regex or case-insensitive
+  matching, search wrapping past either history end, tab completion, history
+  persistence, and multi-row wrap-aware redraw remain deferred.
 ## Interface Contract
 
 Current targets, each backed by the exact commands recorded here.
@@ -791,7 +797,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |
 | `just test-pipe` | Build and boot the pipe/fcntl/O_CLOEXEC model + `/bin/pipeprobe` fixture, then drive the normal shell over COM1 to verify stdin redirection, single- and multi-stage pipelines (builtin and external stages), pipeline-stage output redirection, file contents, error recovery, and clean probe/audit summaries; asserts `KATANA: PIPE OK` on the model variant and exact live transcript. |
-| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, UTF-8 scalar echo/editing and width-aware erase counts, cursor Left/Right/Home/End/Delete editing with bounded redraw echo, Ctrl-W word erase, Ctrl-K suffix kill, Ctrl-Y all-or-nothing yank, Ctrl-A/B/E/F motion aliases, history Up/Down recall and draft restore, Ctrl-R incremental reverse search display/accept/Ctrl-G cancel, escape recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
+| `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, UTF-8 scalar echo/editing and width-aware erase counts, cursor Left/Right/Home/End/Delete editing with bounded redraw echo, Ctrl-W word erase, Ctrl-K suffix kill, Ctrl-Y all-or-nothing yank, Ctrl-A/B/E/F motion aliases, history Up/Down recall and draft restore, Ctrl-R incremental reverse search and Ctrl-S incremental forward search display/advance/accept/Ctrl-G cancel, escape recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
 | `just test-jobs` | Build and boot the sessions/process-group/job-control model + `/bin/jobprobe` fixture (groups/sessions/foreground pgrp/stop-continue waits), then drive the normal shell over COM1 to verify `jobs`, `fg`/`bg`, Ctrl-Z stop/continue, Ctrl-C exit status 130, trailing `&` background jobs, and foreground-group isolation (Ctrl-C at the prompt leaves background jobs running); asserts `KATANA: JOB OK` and exact live transcript. |
 | `just test-fullscreen` | Build and boot `/bin/fullprobe` through the normal shell over COM1 with QEMU monitor screendumps; asserts the exact raw escape stream, alternate-screen main/cursor/attribute restoration, scroll-region newline isolation, ICH/DCH/ECH/IL/DL/SU/SD cell results, final marker, and clean shutdown. |
 | `just test-query` | Build and boot `/bin/queryprobe` through the normal shell over COM1 with QEMU monitor screendump; asserts exact raw query/mode stream, ring-3 CPR/DSR/DA replies including queued queries, invisible query/mode sequences (blank framebuffer cells), marker glyph, no failure diagnostics, and clean shutdown. |
