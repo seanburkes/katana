@@ -346,6 +346,10 @@ test-jobs:
 test-fullscreen:
     @tools/boot/test-fullscreen.sh
 
+# Build and boot terminal query-reply/input-mode tests with /bin/queryprobe.
+test-query:
+    @tools/boot/test-query.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash

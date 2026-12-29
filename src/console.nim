@@ -9,6 +9,7 @@ import ./framebuffer
 import ./font8x16
 import ./serial
 import ./ansi
+import ./terminput
 
 const
   ConsoleForeground* = 0x00FFFFFF'u32
@@ -146,6 +147,8 @@ type
     marginTop: uint64
     marginBottom: uint64
 
+  ConsoleResponseHook* = proc(src: ptr uint8, len: uint64) {.nimcall.}
+
 var
   consoleModeValue = cmUninitialized
   consoleLayoutValue: ConsoleLayout
@@ -159,6 +162,20 @@ var
   currentAttrs: uint8 = 0'u8
   cursorVisibleValue = true
   savedCursor: SavedCursor
+  inputModes: TerminalInputModes
+  responseHook: ConsoleResponseHook = nil
+
+proc setConsoleResponseHook*(hook: ConsoleResponseHook) =
+  responseHook = hook
+
+proc consoleBracketedPasteEnabled*(): bool {.inline.} =
+  inputModes.bracketedPaste
+
+proc consoleMouseMode*(): MouseMode {.inline.} =
+  inputModes.mouseMode
+
+proc consoleMouseSgrEnabled*(): bool {.inline.} =
+  inputModes.mouseSgr
 
 proc defaultCell(): ConsoleCell {.inline.} =
   ConsoleCell(ch: ' ', fg: ConsoleDefaultFg, bg: ConsoleDefaultBg, attrs: 0'u8)
@@ -361,6 +378,7 @@ proc resetTerminalState(): bool =
   savedCursor = SavedCursor()
   usingAltScreenValue = false
   altReturn = AltReturnState()
+  inputModes = TerminalInputModes()
   if consoleModeValue == cmFramebuffer:
     let info = framebufferInfo()
     consoleLayoutValue = consoleLayoutInit(
@@ -524,6 +542,56 @@ proc applySgr(input: AnsiAction) =
   else:
     for i in 0 ..< input.paramCount:
       applyOneParam(input.params[i])
+
+proc appendResponseByte(buf: var array[64, uint8], pos: var uint64,
+    value: uint8) =
+  if pos < uint64(buf.len):
+    buf[int(pos)] = value
+    pos = pos + 1'u64
+
+proc appendResponseLiteral(buf: var array[64, uint8], pos: var uint64,
+    s: static string) =
+  for i in 0 ..< s.len:
+    appendResponseByte(buf, pos, uint8(ord(s[i])))
+
+proc appendResponseDec(buf: var array[64, uint8], pos: var uint64,
+    value: uint64) =
+  var digits: array[20, uint8]
+  var count = 0
+  var x = value
+  if x == 0'u64:
+    appendResponseByte(buf, pos, uint8(ord('0')))
+    return
+  while x > 0'u64:
+    digits[count] = uint8(ord('0') + int(x mod 10'u64))
+    inc count
+    x = x div 10'u64
+  while count > 0:
+    dec count
+    appendResponseByte(buf, pos, digits[count])
+
+proc sendResponse(kind: AnsiActionKind) =
+  if responseHook.isNil:
+    return
+  var buf: array[64, uint8]
+  var pos = 0'u64
+  case kind
+  of aaQueryStatus:
+    appendResponseLiteral(buf, pos, "\x1b[0n")
+  of aaQueryCursor:
+    appendResponseLiteral(buf, pos, "\x1b[")
+    appendResponseDec(buf, pos, effectiveCursorRow() + 1'u64)
+    appendResponseByte(buf, pos, uint8(ord(';')))
+    appendResponseDec(buf, pos, effectiveCursorCol() + 1'u64)
+    appendResponseByte(buf, pos, uint8(ord('R')))
+  of aaQueryPrimaryDa:
+    appendResponseLiteral(buf, pos, "\x1b[?1;2c")
+  of aaQuerySecondaryDa:
+    appendResponseLiteral(buf, pos, "\x1b[>1;10;0c")
+  else:
+    discard
+  if pos > 0'u64:
+    responseHook(addr buf[0], pos)
 
 proc applyAnsiAction(input: AnsiAction) =
   ## Apply one non-print/control parser action. Cursor erase/redraw is handled
@@ -736,6 +804,31 @@ proc applyAnsiAction(input: AnsiAction) =
     cursorVisibleValue = true
   of aaHideCursor:
     cursorVisibleValue = false
+  of aaQueryStatus, aaQueryCursor, aaQueryPrimaryDa, aaQuerySecondaryDa:
+    sendResponse(input.kind)
+  of aaEnableBracketedPaste:
+    inputModes.bracketedPaste = true
+  of aaDisableBracketedPaste:
+    inputModes.bracketedPaste = false
+  of aaEnableMouseNormal:
+    inputModes.mouseMode = mmNormal
+  of aaDisableMouseNormal:
+    if inputModes.mouseMode == mmNormal:
+      inputModes.mouseMode = mmOff
+  of aaEnableMouseButton:
+    inputModes.mouseMode = mmButton
+  of aaDisableMouseButton:
+    if inputModes.mouseMode == mmButton:
+      inputModes.mouseMode = mmOff
+  of aaEnableMouseAny:
+    inputModes.mouseMode = mmAny
+  of aaDisableMouseAny:
+    if inputModes.mouseMode == mmAny:
+      inputModes.mouseMode = mmOff
+  of aaEnableMouseSgr:
+    inputModes.mouseSgr = true
+  of aaDisableMouseSgr:
+    inputModes.mouseSgr = false
   of aaReset:
     discard resetTerminalState()
 

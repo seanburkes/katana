@@ -21,6 +21,7 @@ const
   TtyAccessReadWrite* = 2'u8
   TtyAccessMask* = 3'u8
   TtyEchoRingSize* = 1024
+  TtyReplyRingSize* = 256
 
 type
   TtySignalProc* = proc(sig: uint64) {.nimcall.}
@@ -35,6 +36,11 @@ var
   echoTail = 0'u32
   echoCount = 0'u32
   echoDrops = 0'u64
+  replyRing: array[TtyReplyRingSize, uint8]
+  replyHead = 0'u32
+  replyTail = 0'u32
+  replyCount = 0'u32
+  replyDrops = 0'u64
   ttySessionIdValue {.volatile.}: TaskId = 0'u32
   ttyForegroundPgidValue {.volatile.}: TaskId = 0'u32
 
@@ -76,6 +82,23 @@ proc ttyInputByteHook(value: uint8): bool {.nimcall.} =
       ttySignalHook(sig)
   true
 
+proc ttyResponseHook(src: ptr uint8, length: uint64) {.nimcall.} =
+  if src.isNil or length == 0'u64:
+    return
+  let bytes = cast[ptr UncheckedArray[uint8]](src)
+  var guard = irqLock()
+  var i = 0'u64
+  while i < length:
+    if replyCount >= uint32(TtyReplyRingSize):
+      replyDrops = replyDrops + 1'u64
+    else:
+      replyRing[int(replyTail)] = bytes[int(i)]
+      replyTail = (replyTail + 1'u32) mod uint32(TtyReplyRingSize)
+      replyCount = replyCount + 1'u32
+    i = i + 1'u64
+  irqUnlock(guard)
+  consoleInputWake()
+
 proc ttyInit*() =
   var guard = irqLock()
   lineInit(lineDisc)
@@ -84,10 +107,15 @@ proc ttyInit*() =
   echoTail = 0'u32
   echoCount = 0'u32
   echoDrops = 0'u64
+  replyHead = 0'u32
+  replyTail = 0'u32
+  replyCount = 0'u32
+  replyDrops = 0'u64
   ttySessionIdValue = 0'u32
   ttyForegroundPgidValue = 0'u32
   irqUnlock(guard)
   setConsoleInputByteHook(ttyInputByteHook)
+  setConsoleResponseHook(ttyResponseHook)
   inputHookRegistered = true
 
 proc ttySetSignalHook*(hook: TtySignalProc) =
@@ -216,9 +244,25 @@ proc ttyPeekInput*(dst: ptr uint8, maxLen: uint64, outGot: var uint64,
   outEvent = 0'u64
   outSignal = 0'u64
   ensureLine()
+  var guard = irqLock()
+  if replyCount > 0'u32 and not dst.isNil and maxLen > 0'u64:
+    var n = maxLen
+    if n > uint64(replyCount):
+      n = uint64(replyCount)
+    let d = cast[ptr UncheckedArray[uint8]](dst)
+    var i = 0'u64
+    while i < n:
+      d[int(i)] = replyRing[int((replyHead + uint32(i)) mod
+        uint32(TtyReplyRingSize))]
+      i = i + 1'u64
+    outGot = n
+    outEvent = 2'u64
+    irqUnlock(guard)
+    return true
+  irqUnlock(guard)
   if not ttyIsCanonical():
     return consoleInputPeek(dst, maxLen, outGot)
-  var guard = irqLock()
+  guard = irqLock()
   if not inputHookRegistered:
     while true:
       var rawByte = 0'u8
@@ -238,6 +282,18 @@ proc ttyPeekInput*(dst: ptr uint8, maxLen: uint64, outGot: var uint64,
 
 proc ttyConsumeInput*(amount: uint64, event: uint64) =
   ensureLine()
+  if event == 2'u64:
+    var guard = irqLock()
+    var consumed = amount
+    if consumed > uint64(replyCount):
+      consumed = uint64(replyCount)
+    var i = 0'u64
+    while i < consumed:
+      replyHead = (replyHead + 1'u32) mod uint32(TtyReplyRingSize)
+      replyCount = replyCount - 1'u32
+      i = i + 1'u64
+    irqUnlock(guard)
+    return
   if not ttyIsCanonical():
     if amount > 0'u64:
       consoleInputConsume(amount)

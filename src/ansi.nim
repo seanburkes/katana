@@ -62,6 +62,20 @@ type
     aaDeleteLines,
     aaScrollUp,
     aaScrollDown,
+    aaQueryStatus,
+    aaQueryCursor,
+    aaQueryPrimaryDa,
+    aaQuerySecondaryDa,
+    aaEnableBracketedPaste,
+    aaDisableBracketedPaste,
+    aaEnableMouseNormal,
+    aaDisableMouseNormal,
+    aaEnableMouseButton,
+    aaDisableMouseButton,
+    aaEnableMouseAny,
+    aaDisableMouseAny,
+    aaEnableMouseSgr,
+    aaDisableMouseSgr,
     aaReset
 
   AnsiAction* = object
@@ -136,23 +150,39 @@ proc finishCsi(parser: var AnsiParser, finalByte: uint8): AnsiAction =
       return AnsiAction(kind: aaNone)
 
   if parser.privateMark != 0'u8:
-    if parser.privateMark == uint8(ord('?')) and parser.paramCount == 1:
-      if parser.params[0] == 25'u32:
-        case finalByte
-        of uint8(ord('h')):
-          return makeAction(parser, aaShowCursor)
-        of uint8(ord('l')):
-          return makeAction(parser, aaHideCursor)
-        else:
-          return AnsiAction(kind: aaNone)
-      elif parser.params[0] == 1049'u32:
-        case finalByte
-        of uint8(ord('h')):
-          return makeAction(parser, aaEnterAltScreen)
-        of uint8(ord('l')):
-          return makeAction(parser, aaLeaveAltScreen)
-        else:
-          return AnsiAction(kind: aaNone)
+    if parser.privateMark == uint8(ord('?')) and
+        (finalByte == uint8(ord('h')) or finalByte == uint8(ord('l'))):
+      if parser.paramCount != 1:
+        return AnsiAction(kind: aaNone)
+      let enable = finalByte == uint8(ord('h'))
+      case parser.params[0]
+      of 25'u32:
+        return makeAction(parser, if enable: aaShowCursor else: aaHideCursor)
+      of 1049'u32:
+        return makeAction(parser, if enable: aaEnterAltScreen
+          else: aaLeaveAltScreen)
+      of 2004'u32:
+        return makeAction(parser, if enable: aaEnableBracketedPaste
+          else: aaDisableBracketedPaste)
+      of 1000'u32:
+        return makeAction(parser, if enable: aaEnableMouseNormal
+          else: aaDisableMouseNormal)
+      of 1002'u32:
+        return makeAction(parser, if enable: aaEnableMouseButton
+          else: aaDisableMouseButton)
+      of 1003'u32:
+        return makeAction(parser, if enable: aaEnableMouseAny
+          else: aaDisableMouseAny)
+      of 1006'u32:
+        return makeAction(parser, if enable: aaEnableMouseSgr
+          else: aaDisableMouseSgr)
+      else:
+        return AnsiAction(kind: aaNone)
+    if parser.privateMark == uint8(ord('>')) and
+        finalByte == uint8(ord('c')):
+      if parser.paramCount == 0 or
+          (parser.paramCount == 1 and parser.params[0] == 0'u32):
+        return makeAction(parser, aaQuerySecondaryDa)
     return AnsiAction(kind: aaNone)
 
   case finalByte
@@ -179,6 +209,22 @@ proc finishCsi(parser: var AnsiParser, finalByte: uint8): AnsiAction =
   of uint8(ord('M')): return makeAction(parser, aaDeleteLines)
   of uint8(ord('S')): return makeAction(parser, aaScrollUp)
   of uint8(ord('T')): return makeAction(parser, aaScrollDown)
+  of uint8(ord('n')):
+    if parser.paramCount > 1:
+      return AnsiAction(kind: aaNone)
+    var code = 6'u32
+    if parser.paramCount == 1 and parser.params[0] != 0'u32:
+      code = parser.params[0]
+    if code == 5'u32:
+      return makeAction(parser, aaQueryStatus)
+    elif code == 6'u32:
+      return makeAction(parser, aaQueryCursor)
+    return AnsiAction(kind: aaNone)
+  of uint8(ord('c')):
+    if parser.paramCount == 0 or
+        (parser.paramCount == 1 and parser.params[0] == 0'u32):
+      return makeAction(parser, aaQueryPrimaryDa)
+    return AnsiAction(kind: aaNone)
   else:
     return AnsiAction(kind: aaNone)
 

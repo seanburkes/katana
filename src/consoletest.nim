@@ -9,9 +9,28 @@ import ./framebuffer
 import ./console
 import ./font8x16
 import ./ansi
+import ./terminput
 
 const
   KatanaConsoleTest {.intdefine.} = -1
+
+var
+  responseBuf: array[128, uint8]
+  responseLen = 0
+
+proc captureResponse(src: ptr uint8, len: uint64) {.nimcall.} =
+  responseLen = 0
+  if src.isNil:
+    return
+  let s = cast[ptr UncheckedArray[uint8]](src)
+  var n = len
+  if n > uint64(responseBuf.len):
+    n = uint64(responseBuf.len)
+  var i = 0'u64
+  while i < n:
+    responseBuf[int(i)] = s[int(i)]
+    i = i + 1'u64
+  responseLen = int(n)
 
 proc katanaHalt() {.importc: "katana_halt", noreturn.}
 
@@ -262,6 +281,28 @@ proc checkAnsiModel() =
   expectCsi("\x1b[2S", aaScrollUp)
   expectCsi("\x1b[2T", aaScrollDown)
   expectCsi("\x1b[?1048h", aaNone)
+  expectCsi("\x1b[5n", aaQueryStatus)
+  expectCsi("\x1b[6n", aaQueryCursor)
+  expectCsi("\x1b[n", aaQueryCursor)
+  expectCsi("\x1b[0n", aaQueryCursor)
+  expectCsi("\x1b[7n", aaNone)
+  expectCsi("\x1b[c", aaQueryPrimaryDa)
+  expectCsi("\x1b[0c", aaQueryPrimaryDa)
+  expectCsi("\x1b[>c", aaQuerySecondaryDa)
+  expectCsi("\x1b[>0c", aaQuerySecondaryDa)
+  expectCsi("\x1b[1c", aaNone)
+  expectCsi("\x1b[?2004h", aaEnableBracketedPaste)
+  expectCsi("\x1b[?2004l", aaDisableBracketedPaste)
+  expectCsi("\x1b[?1000h", aaEnableMouseNormal)
+  expectCsi("\x1b[?1000l", aaDisableMouseNormal)
+  expectCsi("\x1b[?1002h", aaEnableMouseButton)
+  expectCsi("\x1b[?1002l", aaDisableMouseButton)
+  expectCsi("\x1b[?1003h", aaEnableMouseAny)
+  expectCsi("\x1b[?1003l", aaDisableMouseAny)
+  expectCsi("\x1b[?1006h", aaEnableMouseSgr)
+  expectCsi("\x1b[?1006l", aaDisableMouseSgr)
+  expectCsi("\x1b[?1005h", aaNone)
+  expectCsi("\x1b[?2004;1000h", aaNone)
   expectCsi("\x1b7", aaSaveCursor)
   expectCsi("\x1b8", aaRestoreCursor)
   expectCsi("\x1b[?3h", aaNone)
@@ -606,6 +647,171 @@ proc checkFullscreenFramebuffer() =
     false)
   require(consoleWriteString("\x1b[0m\x1b[?25h"), "alt final show failed")
 
+proc expectBytes(buf: array[128, uint8], got: uint64, want: static string,
+    label: string) =
+  if got != uint64(want.len):
+    discard serial.writeString("CONSOLE: bytes len got=")
+    writeDec(got)
+    discard serial.writeString(" want=")
+    writeDec(uint64(want.len))
+    discard serial.writeString("\n")
+    consoleTestFail(label)
+  for i in 0 ..< want.len:
+    if buf[i] != uint8(ord(want[i])):
+      discard serial.writeString("CONSOLE: byte mismatch idx=")
+      writeDec(uint64(i))
+      discard serial.writeString("\n")
+      consoleTestFail(label)
+
+proc expectResponse(want: static string, label: string) =
+  if responseLen != want.len:
+    consoleTestFail(label)
+  for i in 0 ..< want.len:
+    if responseBuf[i] != uint8(ord(want[i])):
+      consoleTestFail(label)
+
+proc checkInputModeModel() =
+  var modes: TerminalInputModes
+  var ev = MouseEvent(button: 0'u8, col: 10'u32, row: 5'u32, press: true)
+  var outBuf: array[128, uint8]
+  require(encodeMouseEvent(modes, ev, addr outBuf[0],
+      uint64(outBuf.len)) == 0'u64, "mouse encoded while mode off")
+
+  modes.mouseMode = mmNormal
+  var n = encodeMouseEvent(modes, ev, addr outBuf[0], uint64(outBuf.len))
+  require(n == 6'u64 and outBuf[0] == 0x1b'u8 and outBuf[1] == uint8(ord('[')) and
+    outBuf[2] == uint8(ord('M')) and outBuf[3] == 32'u8 and
+    outBuf[4] == 42'u8 and outBuf[5] == 37'u8,
+    "X10 press encoding mismatch")
+
+  var rel = ev
+  rel.press = false
+  n = encodeMouseEvent(modes, rel, addr outBuf[0], uint64(outBuf.len))
+  require(n == 6'u64 and outBuf[3] == 35'u8 and outBuf[4] == 42'u8,
+    "X10 release encoding mismatch")
+
+  var motion = ev
+  motion.motion = true
+  motion.press = false
+  require(encodeMouseEvent(modes, motion, addr outBuf[0],
+      uint64(outBuf.len)) == 0'u64, "normal mode reported motion")
+  modes.mouseMode = mmButton
+  require(encodeMouseEvent(modes, motion, addr outBuf[0],
+      uint64(outBuf.len)) == 0'u64,
+    "button mode reported release motion")
+  motion.press = true
+  n = encodeMouseEvent(modes, motion, addr outBuf[0], uint64(outBuf.len))
+  require(n == 6'u64 and outBuf[3] == 64'u8,
+    "button mode drag encoding mismatch")
+  modes.mouseMode = mmAny
+  var noneMotion = MouseEvent(button: 3'u8, col: 1'u32, row: 1'u32,
+    press: true, motion: true)
+  n = encodeMouseEvent(modes, noneMotion, addr outBuf[0], uint64(outBuf.len))
+  require(n == 6'u64 and outBuf[3] == 67'u8 and outBuf[4] == 33'u8 and
+    outBuf[5] == 33'u8, "any-event motion encoding mismatch")
+
+  var mods = ev
+  mods.shift = true
+  mods.ctrl = true
+  modes.mouseMode = mmNormal
+  n = encodeMouseEvent(modes, mods, addr outBuf[0], uint64(outBuf.len))
+  require(n == 6'u64 and outBuf[3] == 52'u8,
+    "X10 modifier encoding mismatch")
+  mods.col = 224'u32
+  require(encodeMouseEvent(modes, mods, addr outBuf[0],
+      uint64(outBuf.len)) == 0'u64, "X10 out-of-range coordinate accepted")
+
+  modes.mouseMode = mmNormal
+  modes.mouseSgr = true
+  var sgr = MouseEvent(button: 0'u8, col: 300'u32, row: 1000'u32,
+    press: true)
+  n = encodeMouseEvent(modes, sgr, addr outBuf[0], uint64(outBuf.len))
+  expectBytes(outBuf, n, "\x1b[<0;300;1000M", "SGR press encoding mismatch")
+  sgr.press = false
+  n = encodeMouseEvent(modes, sgr, addr outBuf[0], uint64(outBuf.len))
+  expectBytes(outBuf, n, "\x1b[<0;300;1000m", "SGR release encoding mismatch")
+  modes.mouseMode = mmAny
+  var sgrMotion = MouseEvent(button: 2'u8, col: 12'u32, row: 7'u32,
+    press: true, motion: true, ctrl: true)
+  n = encodeMouseEvent(modes, sgrMotion, addr outBuf[0],
+    uint64(outBuf.len))
+  expectBytes(outBuf, n, "\x1b[<50;12;7M", "SGR motion/mods mismatch")
+  var wheel = MouseEvent(button: 64'u8, col: 10'u32, row: 5'u32, press: true)
+  n = encodeMouseEvent(modes, wheel, addr outBuf[0], uint64(outBuf.len))
+  expectBytes(outBuf, n, "\x1b[<64;10;5M", "SGR wheel encoding mismatch")
+  wheel.press = false
+  require(encodeMouseEvent(modes, wheel, addr outBuf[0],
+      uint64(outBuf.len)) == 0'u64, "wheel release encoded")
+  var bad = ev
+  bad.button = 7'u8
+  require(encodeMouseEvent(modes, bad, addr outBuf[0],
+      uint64(outBuf.len)) == 0'u64, "invalid mouse button encoded")
+
+  var pasteSrc = [uint8(ord('h')), uint8(ord('i'))]
+  modes.bracketedPaste = false
+  require(encodeBracketedPaste(modes, addr pasteSrc[0], 2'u64,
+      addr outBuf[0], uint64(outBuf.len)) == 0'u64,
+    "paste framed while disabled")
+  modes.bracketedPaste = true
+  n = encodeBracketedPaste(modes, addr pasteSrc[0], 2'u64, addr outBuf[0],
+    uint64(outBuf.len))
+  expectBytes(outBuf, n, "\x1b[200~hi\x1b[201~", "bracketed paste framing")
+  require(encodeBracketedPaste(modes, addr pasteSrc[0], 2'u64,
+      addr outBuf[0], 13'u64) == 0'u64, "small paste buffer accepted")
+  require(encodeBracketedPaste(modes, nil, 1'u64, addr outBuf[0],
+      uint64(outBuf.len)) == 0'u64, "nil paste source accepted")
+
+proc checkQueryAndModes() =
+  require(consoleClearScreen(), "query setup clear failed")
+  setConsoleResponseHook(captureResponse)
+  require(consoleWriteString("\x1b[?25l\x1b[5;7H"),
+    "query cursor setup failed")
+  let before = consoleLayout()
+  responseLen = 0
+  require(consoleWriteString("\x1b[6n"), "CPR query write failed")
+  expectResponse("\x1b[5;7R", "CPR response mismatch")
+  let after = consoleLayout()
+  require(after.col == before.col and after.row == before.row,
+    "CPR query moved cursor")
+  responseLen = 0
+  require(consoleWriteString("\x1b[5n"), "DSR status query failed")
+  expectResponse("\x1b[0n", "DSR status response mismatch")
+  responseLen = 0
+  require(consoleWriteString("\x1b[c"), "DA1 query failed")
+  expectResponse("\x1b[?1;2c", "DA1 response mismatch")
+  responseLen = 0
+  require(consoleWriteString("\x1b[>0c"), "DA2 query failed")
+  expectResponse("\x1b[>1;10;0c", "DA2 response mismatch")
+  responseLen = 0
+  require(consoleWriteString("\x1b[7n"), "unknown query write failed")
+  require(responseLen == 0, "unknown query produced response")
+
+  require(not consoleBracketedPasteEnabled(), "paste mode default on")
+  require(consoleMouseMode() == mmOff and not consoleMouseSgrEnabled(),
+    "mouse mode default on")
+  require(consoleWriteString("\x1b[?2004h"), "paste enable failed")
+  require(consoleBracketedPasteEnabled(), "paste mode did not enable")
+  require(consoleWriteString("\x1b[?2004l"), "paste disable failed")
+  require(not consoleBracketedPasteEnabled(), "paste mode did not disable")
+  require(consoleWriteString("\x1b[?1000h"), "mouse normal enable failed")
+  require(consoleMouseMode() == mmNormal, "mouse normal not stored")
+  require(consoleWriteString("\x1b[?1000l"), "mouse normal disable failed")
+  require(consoleMouseMode() == mmOff, "mouse normal not disabled")
+  require(consoleWriteString("\x1b[?1002h"), "mouse button enable failed")
+  require(consoleMouseMode() == mmButton, "mouse button not stored")
+  require(consoleWriteString("\x1b[?1003h"), "mouse any enable failed")
+  require(consoleMouseMode() == mmAny, "mouse any not stored")
+  require(consoleWriteString("\x1b[?1006h"), "mouse sgr enable failed")
+  require(consoleMouseSgrEnabled(), "mouse sgr not enabled")
+  require(consoleWriteString("\x1b[?1006l"), "mouse sgr disable failed")
+  require(not consoleMouseSgrEnabled(), "mouse sgr not disabled")
+  require(consoleWriteString("\x1bc"), "mode reset failed")
+  require(not consoleBracketedPasteEnabled() and
+    consoleMouseMode() == mmOff and not consoleMouseSgrEnabled(),
+    "ESC c did not reset input modes")
+  require(consoleWriteString("\x1b[?25l"), "query hide cursor failed")
+  setConsoleResponseHook(nil)
+
 proc checkFramebufferConsole() =
   require(framebufferInit() == fbOk, "framebuffer init failed")
   let info = framebufferInfo()
@@ -686,6 +892,7 @@ proc checkFramebufferConsole() =
 
   checkAnsiFramebuffer()
   checkFullscreenFramebuffer()
+  checkQueryAndModes()
 
   discard serial.writeString("CONSOLE: fb ok\n")
 
@@ -707,6 +914,7 @@ proc runConsoleTest*(which: int) =
   of 0:
     checkModel()
     checkAnsiModel()
+    checkInputModeModel()
   of 1:
     checkFramebufferConsole()
   of 2:

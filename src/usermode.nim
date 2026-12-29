@@ -911,7 +911,7 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
         badUserCopyCountValue = badUserCopyCountValue + 1'u64
         frame.rax = SysErrFault
         return
-      ttyConsumeInput(got, 0'u64)
+      ttyConsumeInput(got, event)
       consoleReadCountValue = consoleReadCountValue + 1'u64
       frame.rax = got
       return

@@ -286,6 +286,9 @@ proc consoleInputConsume*(amount: uint64) =
   consumedByteCountValue = consumedByteCountValue + consumed
   irqUnlock(guard)
 
+proc consoleInputWake*() =
+  wakeConsoleReaders()
+
 proc consoleInputWaitBlocked*() {.inline.} =
   consoleWaitBlockCountValue = consoleWaitBlockCountValue + 1'u64
 

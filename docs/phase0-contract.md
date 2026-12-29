@@ -132,8 +132,10 @@ The flags are load-bearing:
   params ignored), save/restore cursor (`ESC 7/8` and CSI `s/u`), show/hide
   cursor (`CSI ?25h/l`), alternate screen (`CSI ?1049h/l`), scroll region
   (`CSI Pt;Pb r`), insert/delete/erase chars (`@/P/X`), insert/delete lines
-  (`L/M`), scroll up/down (`S/T`), and `ESC c` reset; ESC `7/8/c` and
-  CAN/SUB/ESC recovery are handled. Erase/scroll blanks use the current background color with
+  (`L/M`), scroll up/down (`S/T`), DSR/CPR (`5n`/`6n`/`n`), primary/secondary
+  DA (`c`/`0c`/`>c`/`>0c`), input modes (`?2004h/l` bracketed paste,
+  `?1000/1002/1003h/l` mouse modes, `?1006h/l` SGR), and `ESC c` reset; ESC
+  `7/8/c` and CAN/SUB/ESC recovery are handled. Erase/scroll blanks use the current background color with
   default blank attributes; `ED2` preserves cursor position (the shell `clear`
   builtin emits `ESC[2J ESC[H`). DECSC/DECRC saves position + SGR + cursor
   visibility. Unsupported/malformed sequences are ignored without rendering;
@@ -241,8 +243,9 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (20 entries including `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
-  `/bin/jobprobe`, and `/bin/fullprobe`; the validated archive cap is 256 KiB). `src/fs.nim` validates the whole image
+  (21 entries including `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
+  `/bin/jobprobe`, `/bin/fullprobe`, and `/bin/queryprobe`; the validated
+  archive cap is 256 KiB). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
   descriptor table (`MaxFdsPerTask = 8`) whose slots reference shared
@@ -375,6 +378,34 @@ The flags are load-bearing:
   `tools/boot/test-fullscreen.sh` checks the exact raw COM1 stream once and
   PPM framebuffer cells for the final screen. Audit/console model checks live
   in `src/consoletest.nim` parser, layout, and exact-pixel variants.
+- **Terminal query replies and input modes:** `src/console.nim` owns
+  `TerminalInputModes` (bracketed paste, one active mouse mode, SGR mouse),
+  exposes getters, resets modes on `ESC c`, and stores a registered
+  `ConsoleResponseHook`. Query actions do not move the cursor or draw glyph
+  bytes; `sendResponse` formats exact reply bytes from the current 1-based
+  cursor/attributes state: DSR `CSI 5n` -> `CSI 0n`, CPR `CSI 6n`/`CSI n` ->
+  `CSI row;col R`, primary DA `CSI c`/`0c` -> `CSI ?1;2c`, secondary DA
+  `CSI >c`/`>0c` -> `CSI >1;10;0c`. `src/tty.nim:ttyInit` registers
+  `ttyResponseHook`: reply bytes enter a bounded 256-byte reply ring, wake
+  blocked console readers, and are served by `ttyPeekInput`/`ttyConsumeInput`
+  before raw or canonical input with explicit reply source event `2`; replies
+  bypass line editing/echo and preserve fault-safe two-phase peek/consume
+  (`SYS_READ` passes the source event through consumption after `copyToUser`).
+  Private input-mode sequences update console mode state (`?2004h/l`,
+  `?1000/1002/1003h/l`, `?1006h/l`) and unknown/multi-parameter modes remain
+  ignored. `src/terminput.nim` is a pure bounded encoder/model for future input
+  hardware/paste sources: `encodeMouseEvent` encodes X10 (`ESC [ M Cb Cx Cy`,
+  1-based coords capped at 223) and SGR (`ESC [ < b ; x ; y M/m`, button/
+  release/motion/modifier bits, wheel press-only bounds) events according to
+  the active mode, and `encodeBracketedPaste` wraps bytes as
+  `CSI 200~ ... CSI 201~` with capacity checks. `/bin/queryprobe` sets raw
+  mode, toggles all new input modes without leaking glyphs, sends DSR/CPR/DA
+  queries and validates exact replies from stdin (including two queued queries),
+  restores terminal flags, and prints a marker;
+  `tools/boot/test-query.sh` checks the exact raw COM1 stream once, marker,
+  clean screendump blank cells/marker glyph, and shutdown. The parser, response
+  hook, mode state, and mouse/paste encoder model are covered in
+  `src/consoletest.nim`.
 - **Console input, keyboard, I/O APIC, and init:** `src/acpi.nim` captures the
   first MADT I/O APIC address/GSI base and retains up to 16 Interrupt Source
   Override records (bus/source IRQ/GSI/flags, validating polarity/trigger and
@@ -415,9 +446,9 @@ The flags are load-bearing:
   pipelines using `dup`/`dup2`/`pipe`/`fork`/`exec`/`wait`: builtins
   save/restore fd 0/1, and redirected `run` uses fork + dup2 + exec + wait
   while unredirected `run` keeps the `SYS_SPAWN` path. `/bin/fdprobe`,
-  `/bin/pipeprobe`, `/bin/ttyprobe`, `/bin/jobprobe`, and `/bin/fullprobe`
-  exercise descriptors, pipes, terminal control, job control, and full-screen
-  operations directly.
+  `/bin/pipeprobe`, `/bin/ttyprobe`, `/bin/jobprobe`, `/bin/fullprobe`, and
+  `/bin/queryprobe` exercise descriptors, pipes, terminal control, job control,
+  full-screen operations, and terminal query/input modes directly.
 - **QEMU monitor test seam:** `tools/boot/run-qemu.sh` keeps `-monitor none` by
   default and accepts `KATANA_QEMU_MONITOR` to attach a monitor URL (for example
   a Unix socket). `tools/boot/qemu_monitor.py` sends bounded HMP `sendkey` and
@@ -486,12 +517,18 @@ The flags are load-bearing:
   a pixel-correct cursor/backspace/scroll model; the following terminal-control
   milestone adds the bounded CSI state machine, palette/attributes, and cursor
   addressing so parser state does not complicate the hardware integration.
-- **Full VT/ANSI emulation beyond full-screen operations (query responses,
-  mouse/bracketed paste, UTF-8/wide glyphs, 256/true color, custom tab stops,
-  origin/autowrap modes, sixel):** deferred. This slice implements alternate
-  screen, scroll regions, insert/delete/erase chars/lines, and scroll up/down
-  with bounded static grids; query replies and input-mode extensions need their
-  own input-path milestone, and wide/UTF-8 cells need a glyph-width model.
+- **Full VT/ANSI emulation beyond query replies/input-mode state (UTF-8/wide
+  glyphs, 256/true color, custom tab stops, origin/autowrap modes, sixel,
+  extended mouse protocols/focus):** deferred. This slice adds alternate
+  screen, scroll regions, insert/delete/erase chars/lines, scroll up/down,
+  DSR/DA replies, and bracket/mouse mode state plus pure X10/SGR/paste
+  encoders; UTF-8/wide cells need a glyph-width model, and there is no mouse
+  driver or paste source yet.
+- **Adding a PS/2 mouse driver or clipboard/paste injection just to exercise
+  mouse and bracketed-paste encoders:** rejected for this milestone. The
+  protocol state and encoders are pure and bounded (`src/terminput.nim`) and
+  verified by model tests; wiring a hardware input device belongs with device
+  discovery/IRQ work rather than terminal parser changes.
 - **Heap-allocated screen buffers or unlimited screen state:** rejected under
   the fixed-capacity `--mm:none` contract. The main and alternate grids are
   static `MaxConsoleCells` arrays with bounded framing; scroll/insert/delete
@@ -653,6 +690,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-tty` | Build and boot the line-discipline/termios/signal model + `/bin/ttyprobe` fixture, then drive the normal shell over COM1 to verify canonical echo/Backspace/Ctrl-U/Ctrl-D/Ctrl-C recovery, foreground Ctrl-C exit status 130, raw-mode data without echo or signal, flag restoration, and clean probe/audit summaries; asserts `KATANA: TTY OK` on the model variant and exact live transcript. |
 | `just test-jobs` | Build and boot the sessions/process-group/job-control model + `/bin/jobprobe` fixture (groups/sessions/foreground pgrp/stop-continue waits), then drive the normal shell over COM1 to verify `jobs`, `fg`/`bg`, Ctrl-Z stop/continue, Ctrl-C exit status 130, trailing `&` background jobs, and foreground-group isolation (Ctrl-C at the prompt leaves background jobs running); asserts `KATANA: JOB OK` and exact live transcript. |
 | `just test-fullscreen` | Build and boot `/bin/fullprobe` through the normal shell over COM1 with QEMU monitor screendumps; asserts the exact raw escape stream, alternate-screen main/cursor/attribute restoration, scroll-region newline isolation, ICH/DCH/ECH/IL/DL/SU/SD cell results, final marker, and clean shutdown. |
+| `just test-query` | Build and boot `/bin/queryprobe` through the normal shell over COM1 with QEMU monitor screendump; asserts exact raw query/mode stream, ring-3 CPR/DSR/DA replies including queued queries, invisible query/mode sequences (blank framebuffer cells), marker glyph, no failure diagnostics, and clean shutdown. |
 | `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear, raw serial mirror of `clear`/`termprobe` escape streams, and exact palette/attribute cells for `/bin/termprobe`; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |
