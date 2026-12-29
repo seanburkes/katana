@@ -10,6 +10,7 @@ import ./font8x16
 import ./serial
 import ./ansi
 import ./terminput
+import ./utf8
 
 const
   ConsoleForeground* = 0x00FFFFFF'u32
@@ -53,7 +54,8 @@ type
     coScroll
 
   ConsoleCell = object
-    ch: char
+    cp: uint32
+    width: uint8 # 0 = wide continuation, 1 = narrow, 2 = wide lead
     fg: uint8
     bg: uint8
     attrs: uint8
@@ -97,6 +99,27 @@ proc advanceLineLayout(layout: var ConsoleLayout): bool =
     layout.row = layout.row + 1'u64
   false
 
+proc placeWidthLayout(layout: var ConsoleLayout, cellWidth: uint64,
+                      outX, outY: var uint64): ConsoleOp =
+  outX = 0'u64
+  outY = 0'u64
+  if cellWidth == 0'u64:
+    return coNone
+  var width = cellWidth
+  if width > layout.cols:
+    width = 1'u64
+  var needScroll = false
+  if layout.col + width > layout.cols:
+    layout.col = 0'u64
+    needScroll = advanceLineLayout(layout)
+  outX = layout.col
+  outY = layout.row
+  layout.col = layout.col + width
+  if needScroll:
+    coScrollThenDraw
+  else:
+    coDraw
+
 proc consolePutCharLayout*(layout: var ConsoleLayout, ch: char,
                            outX, outY: var uint64): ConsoleOp =
   ## Advance the pure layout state for one printable/control character.
@@ -127,18 +150,23 @@ proc consolePutCharLayout*(layout: var ConsoleLayout, ch: char,
   let code = ord(ch)
   if code < FontFirst or code > FontLast:
     return coNone
+  placeWidthLayout(layout, 1'u64, outX, outY)
 
-  var needScroll = false
-  if layout.col >= layout.cols:
-    layout.col = 0'u64
-    needScroll = advanceLineLayout(layout)
-  outX = layout.col
-  outY = layout.row
-  inc layout.col
-  if needScroll:
-    coScrollThenDraw
-  else:
-    coDraw
+proc consolePutScalarLayout*(layout: var ConsoleLayout, cp: uint32,
+                             outX, outY: var uint64): ConsoleOp =
+  ## Advance the pure layout state for one decoded Unicode scalar. Combining
+  ## scalars (width 0) leave the cursor untouched; wide scalars wrap before
+  ## drawing when fewer than two columns remain.
+  outX = 0'u64
+  outY = 0'u64
+  if cp < 0x80'u32:
+    let ch = char(cp)
+    if cp < 0x20'u32 or cp == 0x7F'u32:
+      return consolePutCharLayout(layout, ch, outX, outY)
+  let width = uint64(utf8CellWidth(cp))
+  if width == 0'u64:
+    return coNone
+  placeWidthLayout(layout, width, outX, outY)
 
 type
   AltReturnState = object
@@ -157,6 +185,7 @@ var
   usingAltScreenValue = false
   altReturn: AltReturnState
   ansiParser: AnsiParser
+  byteDecoder: Utf8Decoder
   currentFg: uint8 = ConsoleDefaultFg
   currentBg: uint8 = ConsoleDefaultBg
   currentAttrs: uint8 = 0'u8
@@ -178,10 +207,12 @@ proc consoleMouseSgrEnabled*(): bool {.inline.} =
   inputModes.mouseSgr
 
 proc defaultCell(): ConsoleCell {.inline.} =
-  ConsoleCell(ch: ' ', fg: ConsoleDefaultFg, bg: ConsoleDefaultBg, attrs: 0'u8)
+  ConsoleCell(cp: 32'u32, width: 1'u8, fg: ConsoleDefaultFg,
+    bg: ConsoleDefaultBg, attrs: 0'u8)
 
 proc blankCell(bg: uint8): ConsoleCell {.inline.} =
-  ConsoleCell(ch: ' ', fg: ConsoleDefaultFg, bg: bg, attrs: 0'u8)
+  ConsoleCell(cp: 32'u32, width: 1'u8, fg: ConsoleDefaultFg, bg: bg,
+    attrs: 0'u8)
 
 proc cellIndex(col, row: uint64): int {.inline.} =
   int(row * consoleLayoutValue.cols + col)
@@ -264,6 +295,28 @@ proc scrollRegionCellsDown(topRow, bottomRow, n: uint64, blank: ConsoleCell) =
       inc col
     inc row
 
+proc normalizeRow(row: uint64): bool =
+  ## Repair wide-cell pairing after an edit: a wide lead with no adjacent
+  ## continuation becomes a narrow fallback cell, and a continuation with no
+  ## preceding wide lead becomes a blank cell. Returns true if any cell changed.
+  if row >= consoleLayoutValue.rows:
+    return false
+  let cols = consoleLayoutValue.cols
+  var col = 0'u64
+  while col < cols:
+    let cell = cellAt(col, row)
+    if cell.width == 2'u8:
+      if col + 1'u64 < cols and cellAt(col + 1'u64, row).width == 0'u8:
+        col = col + 2'u64
+        continue
+      setCell(col, row, ConsoleCell(cp: cell.cp, width: 1'u8,
+        fg: cell.fg, bg: cell.bg, attrs: cell.attrs))
+      result = true
+    elif cell.width == 0'u8:
+      setCell(col, row, blankCell(cell.bg))
+      result = true
+    inc col
+
 proc cellEffectiveColors(cell: ConsoleCell, invert: bool,
                          fgRgb, bgRgb: var uint32) =
   var fg = cell.fg
@@ -299,11 +352,41 @@ proc drawGlyphCellStyled(col, row: uint64, ch: char,
       inc gx
     inc gy
 
+proc drawWideBoxHalf(col, row: uint64, continuation: bool,
+                     fgColor, bgColor: uint32) =
+  ## Draw the left or right 8-pixel half of a 16x16 hollow fallback box for
+  ## wide scalars the ASCII bitmap font cannot represent.
+  var leadCol = col
+  if continuation and col > 0'u64:
+    leadCol = col - 1'u64
+  let baseX = leadCol * uint64(FontWidth)
+  let baseY = row * uint64(FontHeight)
+  let boxWidth = uint64(FontWidth * 2)
+  let firstGx = if continuation: uint64(FontWidth) else: 0'u64
+  let endGx = firstGx + uint64(FontWidth)
+  var gy = 0
+  while gy < FontHeight:
+    var gx = firstGx
+    while gx < endGx:
+      let border = gy == 0 or gy == FontHeight - 1 or
+        gx == 0 or gx == boxWidth - 1'u64
+      discard putPixel(baseX + gx, baseY + uint64(gy),
+        if border: fgColor else: bgColor)
+      inc gx
+    inc gy
+
 proc drawCell(col, row: uint64, cell: ConsoleCell, invert: bool) =
   var fgRgb = 0'u32
   var bgRgb = 0'u32
   cellEffectiveColors(cell, invert, fgRgb, bgRgb)
-  drawGlyphCellStyled(col, row, cell.ch, fgRgb, bgRgb)
+  if cell.width == 0'u8:
+    drawWideBoxHalf(col, row, true, fgRgb, bgRgb)
+  elif cell.width == 2'u8:
+    drawWideBoxHalf(col, row, false, fgRgb, bgRgb)
+  elif cell.cp >= uint32(FontFirst) and cell.cp <= uint32(FontLast):
+    drawGlyphCellStyled(col, row, char(cell.cp), fgRgb, bgRgb)
+  else:
+    drawGlyphCellStyled(col, row, '?', fgRgb, bgRgb)
 
 proc drawCursorAtCurrent() =
   if consoleModeValue != cmFramebuffer or not cursorVisibleValue:
@@ -371,6 +454,7 @@ proc resetTerminalState(): bool =
   ## Reset parser, SGR/attributes, cursor visibility, saved cursor, grid, and
   ## layout to the default black/white terminal state.
   ansiReset(ansiParser)
+  utf8Reset(byteDecoder)
   currentFg = ConsoleDefaultFg
   currentBg = ConsoleDefaultBg
   currentAttrs = 0'u8
@@ -484,11 +568,67 @@ proc eraseCellRect(c0, r0, c1, r1: uint64) =
   discard fillRect(ac0 * uint64(FontWidth), ar0 * uint64(FontHeight),
     (ac1 - ac0) * uint64(FontWidth), (ar1 - ar0) * uint64(FontHeight),
     activeBgRgb())
+  row = ar0
+  while row < ar1:
+    if normalizeRow(row):
+      redrawRow(row)
+    inc row
 
-proc applyPrintOrControl(ch: char, isPrint: bool) =
+proc detachWideAt(col, row: uint64) =
+  let cols = consoleLayoutValue.cols
+  let rows = consoleLayoutValue.rows
+  if col >= cols or row >= rows:
+    return
+  let cell = cellAt(col, row)
+  if cell.width == 0'u8:
+    if col > 0'u64 and cellAt(col - 1'u64, row).width == 2'u8:
+      setCell(col - 1'u64, row, blankCell(currentBg))
+  elif cell.width == 2'u8:
+    if col + 1'u64 < cols and cellAt(col + 1'u64, row).width == 0'u8:
+      setCell(col + 1'u64, row, blankCell(currentBg))
+
+proc writeScalarCell(col, row: uint64, cp: uint32, cellWidth: uint8) =
+  let cols = consoleLayoutValue.cols
+  let width =
+    if cellWidth == 2'u8 and col + 1'u64 < cols: 2'u8
+    else: 1'u8
+  let oldFirst = cellAt(col, row)
+  var oldSecond = defaultCell()
+  if width == 2'u8:
+    oldSecond = cellAt(col + 1'u64, row)
+  let special = width != 1'u8 or oldFirst.width != 1'u8 or
+    (width == 2'u8 and oldSecond.width != 1'u8) or
+    cp < uint32(FontFirst) or cp > uint32(FontLast)
+  detachWideAt(col, row)
+  if width == 2'u8:
+    detachWideAt(col + 1'u64, row)
+  let lead = ConsoleCell(cp: cp, width: width, fg: currentFg, bg: currentBg,
+    attrs: currentAttrs)
+  setCell(col, row, lead)
+  if width == 2'u8:
+    let continuation = ConsoleCell(cp: cp, width: 0'u8, fg: currentFg,
+      bg: currentBg, attrs: currentAttrs)
+    setCell(col + 1'u64, row, continuation)
+  if special:
+    redrawRow(row)
+  else:
+    drawCell(col, row, lead, false)
+
+proc applyControlChar(ch: char) =
   var cellX = 0'u64
   var cellY = 0'u64
   let op = consolePutCharLayout(consoleLayoutValue, ch, cellX, cellY)
+  if op == coScroll:
+    consoleScrollScreen()
+
+proc applyScalarPrint(cp: uint32) =
+  let width = uint64(utf8CellWidth(cp))
+  if width == 0'u64:
+    return
+  var cellX = 0'u64
+  var cellY = 0'u64
+  let op = consolePutScalarLayout(consoleLayoutValue, cp, cellX, cellY)
+  let cellWidth = if width >= 2'u64: 2'u8 else: 1'u8
   case op
   of coNone:
     discard
@@ -496,17 +636,9 @@ proc applyPrintOrControl(ch: char, isPrint: bool) =
     consoleScrollScreen()
   of coScrollThenDraw:
     consoleScrollScreen()
-    if isPrint:
-      let cell = ConsoleCell(ch: ch, fg: currentFg, bg: currentBg,
-        attrs: currentAttrs)
-      setCell(cellX, cellY, cell)
-      drawCell(cellX, cellY, cell, false)
+    writeScalarCell(cellX, cellY, cp, cellWidth)
   of coDraw:
-    if isPrint:
-      let cell = ConsoleCell(ch: ch, fg: currentFg, bg: currentBg,
-        attrs: currentAttrs)
-      setCell(cellX, cellY, cell)
-      drawCell(cellX, cellY, cell, false)
+    writeScalarCell(cellX, cellY, cp, cellWidth)
 
 proc applySgr(input: AnsiAction) =
   template applyOneParam(value: uint32) =
@@ -724,6 +856,7 @@ proc applyAnsiAction(input: AnsiAction) =
           setCell(c, row, cellAt(c - n, row))
         else:
           setCell(c, row, blank)
+      discard normalizeRow(row)
       redrawRow(row)
   of aaDeleteChars:
     let n = uint64(ansiCountParam(input, 0))
@@ -739,6 +872,7 @@ proc applyAnsiAction(input: AnsiAction) =
         else:
           setCell(c, row, blank)
         inc c
+      discard normalizeRow(row)
       redrawRow(row)
   of aaEraseChars:
     let n = uint64(ansiCountParam(input, 0))
@@ -752,6 +886,7 @@ proc applyAnsiAction(input: AnsiAction) =
       while c < limit:
         setCell(c, row, blank)
         inc c
+      discard normalizeRow(row)
       redrawRow(row)
   of aaInsertLines:
     let n = uint64(ansiCountParam(input, 0))
@@ -832,6 +967,20 @@ proc applyAnsiAction(input: AnsiAction) =
   of aaReset:
     discard resetTerminalState()
 
+proc applyAnsiByte(b: uint8): bool =
+  let action = ansiFeed(ansiParser, b)
+  if action.kind == aaNone:
+    return true
+  eraseCursorAtCurrent()
+  if action.kind == aaPrint:
+    applyScalarPrint(uint32(ord(action.ch)))
+  elif action.kind == aaControl:
+    applyControlChar(action.ch)
+  else:
+    applyAnsiAction(action)
+  drawCursorAtCurrent()
+  true
+
 proc consoleWriteChar*(ch: char): bool =
   case consoleModeValue
   of cmUninitialized:
@@ -839,18 +988,28 @@ proc consoleWriteChar*(ch: char): bool =
   of cmSerial:
     return serial.writeByte(uint8(ch))
   of cmFramebuffer:
-    let action = ansiFeed(ansiParser, uint8(ch))
-    if action.kind == aaNone:
-      return true
-    eraseCursorAtCurrent()
-    if action.kind == aaPrint:
-      applyPrintOrControl(action.ch, true)
-    elif action.kind == aaControl:
-      applyPrintOrControl(action.ch, false)
-    else:
-      applyAnsiAction(action)
-    drawCursorAtCurrent()
-    return true
+    let current = uint8(ch)
+    while true:
+      if byteDecoder.remaining > 0'u8 or
+          (ansiParser.state == astGround and current >= 0x80'u8):
+        let step = utf8Feed(byteDecoder, current)
+        if step.status == usNeedMore:
+          return true
+        if step.status == usScalar:
+          if utf8CellWidth(step.codepoint) != 0'u8:
+            eraseCursorAtCurrent()
+            applyScalarPrint(step.codepoint)
+            drawCursorAtCurrent()
+          return true
+        # Invalid or truncated sequence: draw replacement, then replay a
+        # non-continuation byte in ground state when requested.
+        eraseCursorAtCurrent()
+        applyScalarPrint(Utf8Replacement)
+        drawCursorAtCurrent()
+        if not step.reprocess:
+          return true
+      else:
+        return applyAnsiByte(current)
 
 proc consoleWriteString*(s: string): bool =
   case consoleModeValue

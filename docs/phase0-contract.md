@@ -110,8 +110,9 @@ The flags are load-bearing:
   64 GiB arena at `0x0000004000000000`; no fixed per-device VA constants remain.
 - **Console:** ASCII 8x16 bitmap font over the framebuffer with newline/carriage-
   return/tab/backspace (including DEL) handling, bounded clipping, row scrolling,
-  a bounded cell shadow (320x128 cells) storing character + fg/bg palette index +
-  bold/reverse attributes, inverse-video cursor rendering/erase, clear-line/
+  a bounded cell shadow (320x128 cells) storing a Unicode scalar + narrow/wide
+  lead/continuation width + fg/bg palette index + bold/reverse attributes,
+  inverse-video cursor rendering/erase, clear-line/
   clear-screen operations, and serial fallback when the framebuffer is
   unavailable. The fixed 16-color palette is `src/console.nim:ConsolePalette`
   (standard CGA-style 0..7 plus bright 8..15; default fg=15 white, bg=0 black).
@@ -243,8 +244,9 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (21 entries including `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
-  `/bin/jobprobe`, `/bin/fullprobe`, and `/bin/queryprobe`; the validated
+  (22 entries including `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
+  `/bin/jobprobe`, `/bin/fullprobe`, `/bin/queryprobe`, and `/bin/utf8probe`;
+  the validated
   archive cap is 256 KiB). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
@@ -406,6 +408,35 @@ The flags are load-bearing:
   clean screendump blank cells/marker glyph, and shutdown. The parser, response
   hook, mode state, and mouse/paste encoder model are covered in
   `src/consoletest.nim`.
+- **UTF-8 decoding and wide characters:** `src/utf8.nim` is a pure bounded
+  incremental decoder (1–4 byte scalars) returning `usNeedMore`/`usScalar`/
+  `usInvalid`; it rejects overlong forms, UTF-16 surrogates, values above
+  `U+10FFFF`, invalid leads, and lone continuations, and reports `reprocess`
+  when a non-continuation byte interrupted a partial sequence so the caller
+  can emit `U+FFFD` and replay that byte. `utf8CellWidth` classifies scalars
+  as width 0 (combining marks, variation selectors, zero-width format
+  controls, Hangul medial/final Jamo), width 2 (East Asian wide/fullwidth and
+  common emoji/CJK extension ranges), or width 1 otherwise. `src/console.nim`
+  decodes UTF-8 only in ANSI ground state; UTF-8 bytes inside CSI sequences
+  stay ignored, `ESC c` resets partial decoder state, and malformed/truncated
+  sequences emit replacement output while ASCII/ESC/control bytes still run
+  through the parser. Console cells store `cp`/`width`; scalar layout advances
+  1 for narrow, 2 for wide, and 0 for combining scalars, wraps wide output
+  before drawing at the last column (scrolling at the bottom margin), and
+  collapses wide scalars to narrow on a one-column grid. Hit testing and
+  edits keep wide pairs intact: overwrites clear the paired half, rectangular
+  erases normalize split pairs, and ICH/DCH/ECH clip orphan leads to narrow
+  fallback while orphan continuations become blanks. Because the 8x16 bitmap
+  font only covers printable ASCII, narrow ASCII draws its glyph, other
+  narrow scalars draw the `?` replacement glyph, wide scalars draw a
+  deterministic 16x16 hollow box across lead+continuation cells, and
+  combining scalars are dropped without changing cursor or base cell.
+  `/bin/fullprobe` remains the full-screen fixture and `/bin/utf8probe`
+  exercises ASCII, narrow fallback, combining, CJK/emoji/fullwidth wide
+  cells, and malformed/truncated recovery through the normal shell;
+  `tools/boot/test-utf8.sh` checks the exact raw COM1 UTF-8 byte stream once
+  and framebuffer screenshot pixels/cells. Decoder, width, layout, and
+  rendering model tests live in `src/consoletest.nim`.
 - **Console input, keyboard, I/O APIC, and init:** `src/acpi.nim` captures the
   first MADT I/O APIC address/GSI base and retains up to 16 Interrupt Source
   Override records (bus/source IRQ/GSI/flags, validating polarity/trigger and
@@ -446,9 +477,10 @@ The flags are load-bearing:
   pipelines using `dup`/`dup2`/`pipe`/`fork`/`exec`/`wait`: builtins
   save/restore fd 0/1, and redirected `run` uses fork + dup2 + exec + wait
   while unredirected `run` keeps the `SYS_SPAWN` path. `/bin/fdprobe`,
-  `/bin/pipeprobe`, `/bin/ttyprobe`, `/bin/jobprobe`, `/bin/fullprobe`, and
-  `/bin/queryprobe` exercise descriptors, pipes, terminal control, job control,
-  full-screen operations, and terminal query/input modes directly.
+  `/bin/pipeprobe`, `/bin/ttyprobe`, `/bin/jobprobe`, `/bin/fullprobe`,
+  `/bin/queryprobe`, and `/bin/utf8probe` exercise descriptors, pipes,
+  terminal control, job control, full-screen operations, terminal
+  query/input modes, and UTF-8/wide-cell rendering directly.
 - **QEMU monitor test seam:** `tools/boot/run-qemu.sh` keeps `-monitor none` by
   default and accepts `KATANA_QEMU_MONITOR` to attach a monitor URL (for example
   a Unix socket). `tools/boot/qemu_monitor.py` sends bounded HMP `sendkey` and
@@ -691,6 +723,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-jobs` | Build and boot the sessions/process-group/job-control model + `/bin/jobprobe` fixture (groups/sessions/foreground pgrp/stop-continue waits), then drive the normal shell over COM1 to verify `jobs`, `fg`/`bg`, Ctrl-Z stop/continue, Ctrl-C exit status 130, trailing `&` background jobs, and foreground-group isolation (Ctrl-C at the prompt leaves background jobs running); asserts `KATANA: JOB OK` and exact live transcript. |
 | `just test-fullscreen` | Build and boot `/bin/fullprobe` through the normal shell over COM1 with QEMU monitor screendumps; asserts the exact raw escape stream, alternate-screen main/cursor/attribute restoration, scroll-region newline isolation, ICH/DCH/ECH/IL/DL/SU/SD cell results, final marker, and clean shutdown. |
 | `just test-query` | Build and boot `/bin/queryprobe` through the normal shell over COM1 with QEMU monitor screendump; asserts exact raw query/mode stream, ring-3 CPR/DSR/DA replies including queued queries, invisible query/mode sequences (blank framebuffer cells), marker glyph, no failure diagnostics, and clean shutdown. |
+| `just test-utf8` | Build and boot `/bin/utf8probe` through the normal shell over COM1 with QEMU monitor screendump; asserts the exact raw COM1 UTF-8 byte stream once, ASCII/narrow-fallback/wide-box screenshot pixels, combining non-advance, malformed/truncated replacement recovery, marker glyphs, no failure diagnostics, and clean shutdown. |
 | `just test-terminal` | Build and boot the keyboard/terminal self-tests: scan-code/input-ring model, live PS/2 i8042/IRQ/GSI delivery with QEMU monitor `sendkey`, and the normal `/bin/init` framebuffer shell driven by PS/2 keys + COM1 with `screendump` checks for cursor/Backspace/clear, raw serial mirror of `clear`/`termprobe` escape streams, and exact palette/attribute cells for `/bin/termprobe`; asserts `KATANA: KEYBOARD OK` and no failure diagnostics. |
 | `just test-all` | Run every `tools/boot/test-*.sh` self-test suite. |
 | `just run` | Boot the FAT image under QEMU/OVMF with COM1 on stdio. |

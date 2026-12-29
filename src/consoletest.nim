@@ -10,6 +10,7 @@ import ./console
 import ./font8x16
 import ./ansi
 import ./terminput
+import ./utf8
 
 const
   KatanaConsoleTest {.intdefine.} = -1
@@ -374,6 +375,150 @@ proc checkAnsiModel() =
   a = feedAnsi(q, 'W')
   require(a.kind == aaPrint and a.ch == 'W',
     "ANSI param overflow did not recover")
+
+proc checkUtf8Model() =
+  require(utf8CellWidth(uint32(ord('A'))) == 1'u8, "ASCII width wrong")
+  require(utf8CellWidth(0x0301'u32) == 0'u8, "combining acute not zero width")
+  require(utf8CellWidth(0x200B'u32) == 0'u8, "zero-width space not zero")
+  require(utf8CellWidth(0x200D'u32) == 0'u8, "ZWJ not zero width")
+  require(utf8CellWidth(0xFE0F'u32) == 0'u8, "variation selector not zero")
+  require(utf8CellWidth(0x1160'u32) == 0'u8, "Hangul medial not zero")
+  require(utf8CellWidth(0x4E2D'u32) == 2'u8, "CJK ideograph not wide")
+  require(utf8CellWidth(0xAC00'u32) == 2'u8, "Hangul syllable not wide")
+  require(utf8CellWidth(0xFF21'u32) == 2'u8, "fullwidth A not wide")
+  require(utf8CellWidth(0x1F600'u32) == 2'u8, "emoji not wide")
+  require(utf8CellWidth(0x00E9'u32) == 1'u8, "Latin-1 not narrow")
+  require(utf8CellWidth(0x03B1'u32) == 1'u8, "Greek not narrow")
+  require(utf8CellWidth(0x0416'u32) == 1'u8, "Cyrillic not narrow")
+  require(utf8CellWidth(0x2500'u32) == 1'u8, "box drawing not narrow")
+
+  var d: Utf8Decoder
+  utf8Reset(d)
+  var step = utf8Feed(d, 0x41'u8)
+  require(step.status == usScalar and step.codepoint == 0x41'u32,
+    "UTF-8 ASCII decode failed")
+  require(not step.reprocess, "UTF-8 ASCII reprocessed")
+
+  step = utf8Feed(d, 0xC3'u8)
+  require(step.status == usNeedMore and d.remaining == 1'u8,
+    "UTF-8 2-byte lead failed")
+  step = utf8Feed(d, 0xA9'u8)
+  require(step.status == usScalar and step.codepoint == 0xE9'u32,
+    "UTF-8 2-byte scalar failed")
+
+  discard utf8Feed(d, 0xE4'u8)
+  discard utf8Feed(d, 0xB8'u8)
+  step = utf8Feed(d, 0xAD'u8)
+  require(step.status == usScalar and step.codepoint == 0x4E2D'u32,
+    "UTF-8 3-byte scalar failed")
+
+  discard utf8Feed(d, 0xF0'u8)
+  discard utf8Feed(d, 0x9F'u8)
+  discard utf8Feed(d, 0x98'u8)
+  step = utf8Feed(d, 0x80'u8)
+  require(step.status == usScalar and step.codepoint == 0x1F600'u32,
+    "UTF-8 4-byte scalar failed")
+
+  # Boundary scalars: U+0080, U+0800, U+10000, U+10FFFF.
+  step = utf8Feed(d, 0xC2'u8)
+  require(step.status == usNeedMore, "U+0080 lead failed")
+  step = utf8Feed(d, 0x80'u8)
+  require(step.status == usScalar and step.codepoint == 0x80'u32,
+    "U+0080 decode failed")
+  discard utf8Feed(d, 0xE0'u8)
+  discard utf8Feed(d, 0xA0'u8)
+  step = utf8Feed(d, 0x80'u8)
+  require(step.status == usScalar and step.codepoint == 0x800'u32,
+    "U+0800 decode failed")
+  discard utf8Feed(d, 0xF0'u8)
+  discard utf8Feed(d, 0x90'u8)
+  discard utf8Feed(d, 0x80'u8)
+  step = utf8Feed(d, 0x80'u8)
+  require(step.status == usScalar and step.codepoint == 0x10000'u32,
+    "U+10000 decode failed")
+  discard utf8Feed(d, 0xF4'u8)
+  discard utf8Feed(d, 0x8F'u8)
+  discard utf8Feed(d, 0xBF'u8)
+  step = utf8Feed(d, 0xBF'u8)
+  require(step.status == usScalar and step.codepoint == 0x10FFFF'u32,
+    "U+10FFFF decode failed")
+
+  # Invalid leads and lone continuation bytes.
+  for b in [0x80'u8, 0xBF'u8, 0xC0'u8, 0xC1'u8, 0xF5'u8, 0xFF'u8]:
+    utf8Reset(d)
+    step = utf8Feed(d, b)
+    require(step.status == usInvalid and not step.reprocess,
+      "invalid UTF-8 lead accepted")
+
+  # Overlong, surrogate, and out-of-range completions.
+  discard utf8Feed(d, 0xE0'u8)
+  discard utf8Feed(d, 0x80'u8)
+  step = utf8Feed(d, 0x80'u8)
+  require(step.status == usInvalid, "overlong 3-byte accepted")
+  discard utf8Feed(d, 0xED'u8)
+  discard utf8Feed(d, 0xA0'u8)
+  step = utf8Feed(d, 0x80'u8)
+  require(step.status == usInvalid, "UTF-16 surrogate accepted")
+  discard utf8Feed(d, 0xF4'u8)
+  discard utf8Feed(d, 0x90'u8)
+  discard utf8Feed(d, 0x80'u8)
+  step = utf8Feed(d, 0x80'u8)
+  require(step.status == usInvalid, "codepoint above U+10FFFF accepted")
+
+  # Truncated sequence interrupted by ASCII must replay the ASCII byte.
+  discard utf8Feed(d, 0xE2'u8)
+  discard utf8Feed(d, 0x82'u8)
+  step = utf8Feed(d, 0x41'u8)
+  require(step.status == usInvalid and step.reprocess and
+    d.remaining == 0'u8, "truncated UTF-8 did not replay ASCII")
+  step = utf8Feed(d, 0x41'u8)
+  require(step.status == usScalar and step.codepoint == 0x41'u32,
+    "replayed ASCII byte did not decode")
+
+  # Truncated sequence interrupted by a fresh lead replays the lead.
+  discard utf8Feed(d, 0xC3'u8)
+  step = utf8Feed(d, 0xE4'u8)
+  require(step.status == usInvalid and step.reprocess,
+    "truncated UTF-8 did not replay lead")
+  step = utf8Feed(d, 0xE4'u8)
+  require(step.status == usNeedMore and d.remaining == 2'u8,
+    "replayed lead did not start sequence")
+  utf8Reset(d)
+  require(d.remaining == 0'u8 and d.codepoint == 0'u32,
+    "UTF-8 reset left partial state")
+
+  # Pure scalar layout: narrow advances 1, combining 0, wide 2, and bad wide
+  # positions wrap or scroll before drawing.
+  var layout = consoleLayoutInit(5'u64, 2'u64)
+  var x, y: uint64
+  require(consolePutScalarLayout(layout, uint32(ord('A')), x, y) == coDraw and
+    x == 0'u64 and y == 0'u64 and layout.col == 1'u64,
+    "scalar narrow layout wrong")
+  require(consolePutScalarLayout(layout, 0x0301'u32, x, y) == coNone and
+    layout.col == 1'u64 and layout.row == 0'u64,
+    "scalar combining layout advanced")
+  require(consolePutScalarLayout(layout, 0x4E2D'u32, x, y) == coDraw and
+    x == 1'u64 and y == 0'u64 and layout.col == 3'u64,
+    "scalar wide layout wrong")
+  require(consolePutScalarLayout(layout, 0x1F600'u32, x, y) == coDraw and
+    x == 3'u64 and layout.col == 5'u64,
+    "scalar wide layout end wrong")
+  require(consolePutScalarLayout(layout, 0x4E2D'u32, x, y) == coDraw and
+    x == 0'u64 and y == 1'u64 and layout.col == 2'u64,
+    "scalar wide did not wrap at last column")
+  layout.col = 4'u64
+  require(consolePutScalarLayout(layout, 0x4E2D'u32, x, y) ==
+      coScrollThenDraw and x == 0'u64 and y == 1'u64 and
+      layout.col == 2'u64 and layout.scrolls == 1'u64,
+    "scalar wide wrap at bottom did not scroll")
+  var oneCol = consoleLayoutInit(1'u64, 2'u64)
+  require(consolePutScalarLayout(oneCol, 0x4E2D'u32, x, y) == coDraw and
+      x == 0'u64 and oneCol.col == 1'u64,
+    "wide scalar did not collapse on one-column grid")
+  var comb = consoleLayoutInit(4'u64, 2'u64)
+  comb.col = 2'u64
+  require(consolePutScalarLayout(comb, 0x0301'u32, x, y) == coNone and
+      comb.col == 2'u64, "combining scalar moved cursor")
 
 proc checkGlyphCell(col, row: uint64, ch: char) =
   let fg = encodePixel(ConsoleForeground)
@@ -812,6 +957,141 @@ proc checkQueryAndModes() =
   require(consoleWriteString("\x1b[?25l"), "query hide cursor failed")
   setConsoleResponseHook(nil)
 
+proc checkWideBoxCell(col, row: uint64, continuation: bool,
+    fgRgb, bgRgb: uint32) =
+  let fg = encodePixel(fgRgb)
+  let bg = encodePixel(bgRgb)
+  let firstGx = if continuation: 8 else: 0
+  var gy = 0
+  while gy < FontHeight:
+    var gx = 0
+    while gx < FontWidth:
+      var raw = 0'u32
+      let px = col * uint64(FontWidth) + uint64(gx)
+      let py = row * uint64(FontHeight) + uint64(gy)
+      require(readPixel(px, py, raw), "wide box pixel read failed")
+      let boxX = firstGx + gx
+      let border = gy == 0 or gy == FontHeight - 1 or
+        boxX == 0 or boxX == FontWidth * 2 - 1
+      let expected = if border: fg else: bg
+      if raw != expected:
+        consoleTestFail("wide box pixel mismatch")
+      inc gx
+    inc gy
+
+proc checkUtf8Framebuffer() =
+  let fg = ConsolePalette[15]
+  let bg = ConsolePalette[0]
+  require(consoleClearScreen(), "UTF-8 clear setup failed")
+  require(consoleWriteString("\x1b[?25l"), "UTF-8 hide cursor failed")
+
+  require(consoleWriteString("A\xC3\xA9B"), "UTF-8 narrow write failed")
+  var layout = consoleLayout()
+  require(layout.col == 3'u64 and layout.row == 0'u64,
+    "UTF-8 narrow cursor advance wrong")
+  checkCellPixels(0'u64, 0'u64, 'A', fg, bg, false)
+  checkCellPixels(1'u64, 0'u64, '?', fg, bg, false)
+  checkCellPixels(2'u64, 0'u64, 'B', fg, bg, false)
+
+  require(consoleClearScreen(), "UTF-8 combining clear failed")
+  require(consoleWriteString("\x1b[?25l"), "UTF-8 combining hide failed")
+  require(consoleWriteString("e\xCC\x81Z"), "UTF-8 combining write failed")
+  layout = consoleLayout()
+  require(layout.col == 2'u64, "combining mark advanced cursor")
+  checkCellPixels(0'u64, 0'u64, 'e', fg, bg, false)
+  checkCellPixels(1'u64, 0'u64, 'Z', fg, bg, false)
+
+  require(consoleClearScreen(), "UTF-8 wide clear failed")
+  require(consoleWriteString("\x1b[?25l"), "UTF-8 wide hide failed")
+  require(consoleWriteString("\xE4\xB8\xAD" & "B"), "UTF-8 wide write failed")
+  layout = consoleLayout()
+  require(layout.col == 3'u64, "wide scalar did not advance two columns")
+  checkWideBoxCell(0'u64, 0'u64, false, fg, bg)
+  checkWideBoxCell(1'u64, 0'u64, true, fg, bg)
+  checkCellPixels(2'u64, 0'u64, 'B', fg, bg, false)
+  require(consoleWriteString("\xEF\xBC\xA1" & "C"),
+    "UTF-8 fullwidth wide second write failed")
+  checkWideBoxCell(3'u64, 0'u64, false, fg, bg)
+  checkWideBoxCell(4'u64, 0'u64, true, fg, bg)
+  checkCellPixels(5'u64, 0'u64, 'C', fg, bg, false)
+
+  # Reverse video inverts the wide box colors.
+  require(consoleClearScreen(), "UTF-8 reverse clear failed")
+  require(consoleWriteString("\x1b[?25l\x1b[7m\xE4\xB8\xAD"),
+    "UTF-8 reverse wide write failed")
+  checkWideBoxCell(0'u64, 0'u64, false, bg, fg)
+  checkWideBoxCell(1'u64, 0'u64, true, bg, fg)
+  require(consoleWriteString("\x1b[0m"), "UTF-8 SGR reset failed")
+
+  # Overwriting either half of a wide cell clears its partner.
+  require(consoleClearScreen(), "UTF-8 overwrite cont clear failed")
+  require(consoleWriteString("\x1b[?25l\xE4\xB8\xAD\x1b[1;2HX"),
+    "wide continuation overwrite failed")
+  checkCellPixels(0'u64, 0'u64, ' ', fg, bg, false)
+  checkCellPixels(1'u64, 0'u64, 'X', fg, bg, false)
+  checkCellPixels(2'u64, 0'u64, ' ', fg, bg, false)
+
+  require(consoleClearScreen(), "UTF-8 overwrite lead clear failed")
+  require(consoleWriteString("\x1b[?25l\xE4\xB8\xAD\x1b[1;1HY"),
+    "wide lead overwrite failed")
+  checkCellPixels(0'u64, 0'u64, 'Y', fg, bg, false)
+  checkCellPixels(1'u64, 0'u64, ' ', fg, bg, false)
+
+  # A wide scalar at the last column wraps before drawing.
+  require(consoleClearScreen(), "UTF-8 wrap clear failed")
+  require(consoleWriteString("\x1b[?25l\x1b[1;999H\xE4\xB8\xAD"),
+    "wide wrap write failed")
+  layout = consoleLayout()
+  require(layout.col == 2'u64 and layout.row == 1'u64,
+    "wide last-column wrap position wrong")
+  let cols = layout.cols
+  checkCellPixels(cols - 1'u64, 0'u64, ' ', fg, bg, false)
+  checkWideBoxCell(0'u64, 1'u64, false, fg, bg)
+  checkWideBoxCell(1'u64, 1'u64, true, fg, bg)
+
+  # Editing operations never leave orphan wide halves.
+  require(consoleClearScreen(), "UTF-8 edit clear failed")
+  require(consoleWriteString("\x1b[?25lA\xE4\xB8\xADB\x1b[1;2H\x1b[P"),
+    "wide DCH write failed")
+  checkCellPixels(0'u64, 0'u64, 'A', fg, bg, false)
+  checkCellPixels(1'u64, 0'u64, ' ', fg, bg, false)
+  checkCellPixels(2'u64, 0'u64, 'B', fg, bg, false)
+  require(consoleClearScreen(), "UTF-8 ECH clear failed")
+  require(consoleWriteString("\x1b[?25l\xE4\xB8\xAD\x1b[1;1H\x1b[X"),
+    "wide ECH write failed")
+  checkCellPixels(0'u64, 0'u64, ' ', fg, bg, false)
+  checkCellPixels(1'u64, 0'u64, ' ', fg, bg, false)
+
+  # Malformed bytes emit replacement and recover; ESC terminates a partial
+  # sequence and still processes as a control byte.
+  require(consoleClearScreen(), "UTF-8 malformed clear failed")
+  require(consoleWriteString("\x1b[?25l\x80X"), "malformed byte write failed")
+  layout = consoleLayout()
+  require(layout.col == 2'u64, "malformed byte did not advance twice")
+  checkCellPixels(0'u64, 0'u64, '?', fg, bg, false)
+  checkCellPixels(1'u64, 0'u64, 'X', fg, bg, false)
+
+  require(consoleClearScreen(), "UTF-8 ESC interrupt clear failed")
+  require(consoleWriteString("\x1b[?25l\xE2\x82\x1b[2;1HF"),
+    "ESC during UTF-8 write failed")
+  layout = consoleLayout()
+  require(layout.row == 1'u64 and layout.col == 1'u64,
+    "ESC recovery cursor wrong")
+  checkCellPixels(0'u64, 0'u64, '?', fg, bg, false)
+  checkCellPixels(0'u64, 1'u64, 'F', fg, bg, false)
+
+  require(consoleClearScreen(), "UTF-8 reset clear failed")
+  require(consoleWriteString("\x1b[?25l\xE2\x1bcA"),
+    "reset during UTF-8 write failed")
+  checkCellPixels(0'u64, 0'u64, 'A', fg, bg, false)
+
+  # UTF-8 bytes inside a CSI sequence are ignored, not decoded as output.
+  require(consoleClearScreen(), "UTF-8 in CSI clear failed")
+  require(consoleWriteString("\x1b[?25l\x1b[31\xC3\xA9mR"),
+    "UTF-8 inside CSI write failed")
+  checkCellPixels(0'u64, 0'u64, 'R', ConsolePalette[1], bg, false)
+  require(consoleWriteString("\x1b[0m\x1b[H"), "UTF-8 CSI reset failed")
+
 proc checkFramebufferConsole() =
   require(framebufferInit() == fbOk, "framebuffer init failed")
   let info = framebufferInfo()
@@ -893,6 +1173,7 @@ proc checkFramebufferConsole() =
   checkAnsiFramebuffer()
   checkFullscreenFramebuffer()
   checkQueryAndModes()
+  checkUtf8Framebuffer()
 
   discard serial.writeString("CONSOLE: fb ok\n")
 
@@ -915,6 +1196,7 @@ proc runConsoleTest*(which: int) =
     checkModel()
     checkAnsiModel()
     checkInputModeModel()
+    checkUtf8Model()
   of 1:
     checkFramebufferConsole()
   of 2:

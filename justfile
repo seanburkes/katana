@@ -350,6 +350,10 @@ test-fullscreen:
 test-query:
     @tools/boot/test-query.sh
 
+# Build and boot UTF-8 decoding and wide-character rendering tests with /bin/utf8probe.
+test-utf8:
+    @tools/boot/test-utf8.sh
+
 # Run every tools/boot/test-*.sh self-test suite.
 test-all:
     #!/usr/bin/env bash
