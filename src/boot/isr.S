@@ -3,6 +3,10 @@
 
 .section .text
 
+/* Must match FastSyscallMarker in src/fastsyscall.nim and the tag written by
+ * src/boot/fastsyscall.S. */
+.equ FastSyscallMarker, 0x4B4154414E414653
+
 /* --- GDT/TSS/IDT load helpers ------------------------------------------- */
 
 /* void katana_load_gdt(const void *gdtr) ----- */
@@ -449,6 +453,17 @@ katana_isr_common:
     /* The dispatcher returns the frame pointer to resume; it may belong to
      * another task after a scheduler switch at interrupt return. */
     movq %rax, %rsp
+    jmp katana_trap_return
+.size katana_isr_common, .-katana_isr_common
+
+/* Shared return router for both ISR and SYSCALL entries. rsp points at the
+ * normalized ExceptionFrame; its errorCode field tags SYSCALL frames. */
+.global katana_trap_return
+.type katana_trap_return, @function
+katana_trap_return:
+    movabsq $FastSyscallMarker, %rax
+    cmpq %rax, 128(%rsp)
+    je .Lfast_syscall_return
     popq %r15
     popq %r14
     popq %r13
@@ -466,7 +481,33 @@ katana_isr_common:
     popq %rax
     addq $16, %rsp          /* drop normalized vector and error code */
     iretq
-.size katana_isr_common, .-katana_isr_common
+
+.Lfast_syscall_return:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+    /* rsp = frame + 120; tail rsp is at 40(%rsp), rip at 16, rflags at 32.
+     * RCX and R11 are clobbered by the SYSCALL ABI, so use them as the
+     * scratch registers to restore RSP and load the SYSRET operands. */
+    movq 40(%rsp), %rcx
+    xchgq %rcx, %rsp
+    movq 32(%rcx), %r11
+    movq 16(%rcx), %rcx
+    incq katana_sysret_count(%rip)
+    sysretq
+.size katana_trap_return, .-katana_trap_return
 
 /* --- Stub address table and dedicated Double Fault IST stack ------------ */
 

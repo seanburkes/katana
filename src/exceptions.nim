@@ -127,6 +127,8 @@ proc katanaReadRflags(): uint64 {.importc: "katana_read_rflags", cdecl.}
 proc katanaRdtsc(): uint64 {.importc: "katana_rdtsc", cdecl.}
 proc katanaWaitIrq() {.importc: "katana_wait_irq", cdecl.}
 proc katanaIdleForever() {.importc: "katana_idle_forever", noreturn.}
+proc katanaSyscallSetStack(top: uint64)
+  {.importc: "katana_syscall_set_stack", cdecl.}
 
 proc readTsc*(): uint64 {.inline.} =
   katanaRdtsc()
@@ -207,6 +209,9 @@ proc setTssRsp0*(rsp: uint64) =
   let p = cast[ptr UncheckedArray[uint8]](addr katanaTss[0])
   for i in 0 ..< 8:
     p[4 + i] = uint8((rsp shr (i * 8)) and 0xFF'u64)
+  # The SYSCALL entry stub does not get a hardware stack switch; keep its
+  # stack-top slot in lockstep with TSS.rsp0 on every task switch.
+  katanaSyscallSetStack(rsp)
 
 proc tssRsp0*(): uint64 =
   let p = cast[ptr UncheckedArray[uint8]](addr katanaTss[0])

@@ -7,6 +7,7 @@
 import ./serial
 import ./boot/limine
 import ./exceptions
+import ./fastsyscall
 import ./uaccess
 import ./memory
 import ./paging
@@ -32,6 +33,7 @@ import ./usermode
 import ./tty
 import ./usertest
 import ./fputest
+import ./fastsyscalltest
 import ./uaucctest
 import ./elftest
 import ./fstest
@@ -62,6 +64,9 @@ proc kmain() {.exportc, cdecl.} =
     fail("unsupported Limine base revision")
 
   exceptionsInit()
+  let fastSyscallError = fastSyscallInit()
+  if fastSyscallError != fscOk:
+    fail("CPU lacks SYSCALL/SYSRET support")
   uaccessInit()
 
   let memoryError = memoryInit()
@@ -167,6 +172,11 @@ proc kmain() {.exportc, cdecl.} =
   let fpuTest = fpuTestVariant()
   if fpuTest >= 0:
     runFpuTest(fpuTest)
+    katanaHalt()
+
+  let fastSyscallTest = fastSyscallTestVariant()
+  if fastSyscallTest >= 0:
+    runFastSyscallTest(fastSyscallTest)
     katanaHalt()
 
   let uaccessTest = uaccessTestVariant()

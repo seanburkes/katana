@@ -267,7 +267,9 @@ proc initForkUserTaskFrame(id: int, src: ptr ExceptionFrame) =
   let frame = cast[ptr ExceptionFrame](frameAddr)
   frame[] = src[]
   frame.vector = 0'u64
-  frame.errorCode = 0'u64
+  # Keep src.errorCode: a frame forked from a fast SYSCALL entry keeps the
+  # FastSyscallMarker tag so the child also returns through sysretq; legacy
+  # int 0x80 frames keep 0 and return through iretq.
   frame.rax = 0'u64 # child returns 0 from SYS_FORK
   let srcTail = cast[ptr UncheckedArray[uint64]](
     cast[uint64](src) + uint64(sizeof(ExceptionFrame)))

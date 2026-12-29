@@ -1,5 +1,5 @@
-## Ring-3 support: address-space-backed user tasks, the int 0x80 syscall
-## dispatcher, and user fault containment.
+## Ring-3 support: address-space-backed user tasks, the shared int 0x80 /
+## SYSCALL syscall dispatcher, and user fault containment.
 ##
 ## Raw probe layout (one 4 KiB page each inside PML4 index 1):
 ##   0x0000008000000000  code  (user, readable, executable, not writable)
@@ -24,6 +24,7 @@ import ./line
 import ./signals
 import ./tasks
 import ./scheduler
+import ./fastsyscall
 import ./serial
 
 const
@@ -100,6 +101,7 @@ type
 
   UserAudit* = object
     syscalls*: uint64
+    fastSyscalls*: uint64
     writes*: uint64
     yields*: uint64
     exits*: uint64
@@ -198,6 +200,14 @@ var
   katanaUserFpForkEnd {.importc: "katana_user_fp_fork_end".}: uint8
   katanaUserFpExecStart {.importc: "katana_user_fp_exec_start".}: uint8
   katanaUserFpExecEnd {.importc: "katana_user_fp_exec_end".}: uint8
+  katanaFastProbeStart {.importc: "katana_fast_probe_start".}: uint8
+  katanaFastProbeEnd {.importc: "katana_fast_probe_end".}: uint8
+  katanaFastForkStart {.importc: "katana_fast_fork_start".}: uint8
+  katanaFastForkEnd {.importc: "katana_fast_fork_end".}: uint8
+  katanaFastExecStart {.importc: "katana_fast_exec_start".}: uint8
+  katanaFastExecEnd {.importc: "katana_fast_exec_end".}: uint8
+  katanaFastSpinStart {.importc: "katana_fast_spin_start".}: uint8
+  katanaFastSpinEnd {.importc: "katana_fast_spin_end".}: uint8
 
   writeBounce: array[MaxUserWriteBytes, uint8]
   readBounce: array[MaxUserReadBytes, uint8]
@@ -205,6 +215,7 @@ var
 
   userModeReady = false
   syscallCountValue {.volatile.}: uint64 = 0
+  fastSyscallCountValue {.volatile.}: uint64 = 0
   writeCountValue {.volatile.}: uint64 = 0
   yieldCountValue {.volatile.}: uint64 = 0
   exitCountValue {.volatile.}: uint64 = 0
@@ -303,12 +314,25 @@ proc userImageFpFork*(): UserImage =
 proc userImageFpExec*(): UserImage =
   imageFrom(addr katanaUserFpExecStart, addr katanaUserFpExecEnd)
 
+proc userImageFastProbe*(): UserImage =
+  imageFrom(addr katanaFastProbeStart, addr katanaFastProbeEnd)
+
+proc userImageFastFork*(): UserImage =
+  imageFrom(addr katanaFastForkStart, addr katanaFastForkEnd)
+
+proc userImageFastExec*(): UserImage =
+  imageFrom(addr katanaFastExecStart, addr katanaFastExecEnd)
+
+proc userImageFastSpin*(): UserImage =
+  imageFrom(addr katanaFastSpinStart, addr katanaFastSpinEnd)
+
 proc userModeInitialized*(): bool {.inline.} =
   userModeReady
 
 proc userAuditSnapshot*(): UserAudit =
   var guard = irqLock()
   result.syscalls = syscallCountValue
+  result.fastSyscalls = fastSyscallCountValue
   result.writes = writeCountValue
   result.yields = yieldCountValue
   result.exits = exitCountValue
@@ -667,6 +691,8 @@ proc broadcastTerminalSignal(sig: uint64) =
 
 proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
   syscallCountValue = syscallCountValue + 1'u64
+  if frame.errorCode == FastSyscallMarker:
+    fastSyscallCountValue = fastSyscallCountValue + 1'u64
   if taskApplyPendingSignalInTrap(frame, true):
     return
   let number = frame.rax

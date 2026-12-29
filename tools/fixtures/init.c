@@ -1,6 +1,7 @@
 /* Freestanding user-space init/shell for Katana.
  *
- * Syscall ABI (src/usermode.nim): rax number, rdi/rsi/rdx args, int $0x80.
+ * Syscall ABI (src/usermode.nim): rax number, rdi/rsi/rdx args, syscall
+ * instruction (rcx/r11 clobbered).
  * Keeps its own tiny string/input helpers because no libc is linked.
  */
 
@@ -99,7 +100,7 @@ typedef struct {
 
 static i64 syscall3(u64 number, u64 a, u64 b, u64 c) {
     i64 ret;
-    __asm__ volatile ("int $0x80"
+    __asm__ volatile ("syscall"
         : "=a"(ret)
         : "a"(number), "D"(a), "S"(b), "d"(c)
         : "rcx", "r11", "memory");

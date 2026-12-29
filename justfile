@@ -298,6 +298,10 @@ test-user:
 test-fpu:
     @tools/boot/test-fpu.sh
 
+# Build and boot fast SYSCALL/SYSRET path self-test.
+test-fastsyscall:
+    @tools/boot/test-fastsyscall.sh
+
 # Build and boot fault-safe user-copy self-test and kernel-#PF negative variant.
 test-uaccess:
     @tools/boot/test-uaccess.sh

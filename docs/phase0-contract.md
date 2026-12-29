@@ -152,9 +152,25 @@ The flags are load-bearing:
   and root. Physical frames carry a per-frame reference count: `allocFrame()`
   starts at 1, `retainFrame()`/`releaseFrame()` manage shared leaves, the last
   release frees the frame, and `freeFrame()` refuses shared or DMA-leased
-  frames. Ring 3 enters through a DPL-3 `int 0x80` gate; the CPU uses TSS `rsp0`
-  to switch to the task's static kernel stack, and ring-3 faults terminate only
-  the offending task. `src/fpu.nim` checks CPUID leaf-1 FXSR/SSE/SSE2 and enables
+  frames. Ring 3 can enter through either the legacy DPL-3 `int 0x80` gate or
+  the fast `SYSCALL` instruction; the CPU uses TSS `rsp0` (and the synchronized
+  `katana_syscall_stack_top` slot for `SYSCALL`) to reach the task's static
+  kernel stack, and ring-3 faults terminate only the offending task.
+  `src/fastsyscall.nim` checks CPUID extended leaf `0x80000001` EDX bit 11 and
+  programs `IA32_EFER.SCE`, `IA32_STAR` (`kernel CS = 0x08`, user base
+  `0x20`), `IA32_LSTAR` (`katana_syscall_entry`), and `IA32_FMASK`
+  (`0x47700`: TF/IF/DF/IOPL/NT/AC), with readback validation at boot and after
+  the self-test; missing support fails boot with a named diagnostic.
+  `src/boot/fastsyscall.S` saves the user `rsp` in a single-CPU scratch slot,
+  switches to the current task's kernel stack top, builds the same 176-byte
+  `ExceptionFrame` with `errorCode = FastSyscallMarker`, and calls
+  `katanaExceptionDispatch`. The shared `katana_trap_return` router in
+  `src/boot/isr.S` checks that tag and returns marked frames through `sysretq`
+  (loading user `rip`/`rflags`/`rsp` from the frame and restoring the user
+  `cs`/`ss` via `STAR`), while `int 0x80`, interrupts, and faults return
+  through `iretq`. `src/usermode.nim` counts all dispatches in `syscalls` and
+  fast entries separately in `fastSyscalls`; `katana_sysret_count` counts
+  `sysretq` returns. `src/fpu.nim` checks CPUID leaf-1 FXSR/SSE/SSE2 and enables
   FXSAVE/FXRSTOR support by setting `CR4.OSFXSR`/`CR4.OSXMMEXCPT`, setting
   `CR0.MP`, and clearing `CR0.EM`/`CR0.TS`; missing features fail boot with a
   named diagnostic. Every task slot owns a 16-byte-aligned 512-byte image in
@@ -203,7 +219,8 @@ The flags are load-bearing:
   switches CR3 to the new root, updates the task's stored space, and destroys
   the now-inactive old root; the syscall handler rewrites the live trap frame
   (`rip`/`rsp` from the loader, GPRs cleared, user `rsp`/`ss` in the 16-byte
-  `iretq` tail) and returns through the existing `iretq` path. The task keeps
+  return tail) and returns through the shared trap-return router (`iretq` for
+  `int 0x80` frames, `sysretq` for marked fast-syscall frames). The task keeps
   its id, parent, scheduler state/weight, cwd, and fd table (including offsets
   and unlinked-open lifetimes; there is no `O_CLOEXEC`), and resets its
   per-task x87/SSE image and live CPU state to the default FXSAVE template
@@ -212,9 +229,10 @@ The flags are load-bearing:
   successful `execs` and failed `execFaults`.
 - **Fork and copy-on-write `SYS_FORK` (18):** `SYS_FORK()` takes no arguments
   and is callable only from a ring-3 task in syscall trap context. The parent
-  receives the child `TaskId`; the child receives 0 and resumes after
-  `int 0x80` with copied GPRs and user `rip`/`rflags`/`rsp`/`ss` on its own
-  static kernel stack; task-slot, frame, or fs-resource exhaustion returns
+  receives the child `TaskId`; the child receives 0 and resumes after the
+  syscall instruction with copied GPRs, the preserved return-method tag, and
+  user `rip`/`rflags`/`rsp`/`ss` on its own static kernel stack; task-slot,
+  frame, or fs-resource exhaustion returns
   `-ENOMEM` (invalid context `-EINVAL`) with no partial task. The child inherits
   the parent's cwd, scheduler weight, and a snapshot of the parent's live
   FXSAVE image (`fpuSave`s the parent first, then copies the 512-byte image);
@@ -731,8 +749,15 @@ The flags are load-bearing:
 - **Blocking `SYS_WAIT` by returning from the syscall stack:** the trap return
   path switches tasks by replacing the saved frame, not by resuming a C call
   stack. On a not-yet-done child the handler marks the task blocked and rewinds
-  `rip` two bytes to the `int 0x80` instruction; the retried syscall completes
-  normally after the parent is woken.
+  `rip` two bytes to the syscall instruction (`int $0x80` or `syscall` are both
+  two bytes); the retried syscall completes normally after the parent is woken.
+- **Replacing `int 0x80` outright with `SYSCALL`/`SYSRET`:** rejected for this
+  milestone. Both entry paths share the normalized `ExceptionFrame`,
+  dispatcher, blocking retry, fork/exec, and signal paths; keeping the DPL-3
+  gate gives explicit legacy coverage while C fixtures migrate to `syscall`
+  and embedded assembly payloads stay on `int 0x80`. Fast-frame return is
+  tagged in `errorCode` so the existing `iretq` router remains the fault and
+  interrupt return path without adding a second saved-context format.
 - **POSIX tar/cpio initramfs format:** rejected for this milestone because a
   custom fixed-record `KATFS1` archive is trivial to validate in freestanding
   Nim without heap, string, or size-alignment assumptions; the archive builder
@@ -826,6 +851,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-console` | Build and boot the VA-allocator/PAT/console model (including bounded ANSI parser state/actions), live write-combining framebuffer console (including cursor, Backspace, clear-line, scroll, ANSI palette/attributes/cursor movement/erase/save-restore/reset pixels), and serial-fallback variants, asserting `KATANA: CONSOLE OK` once per variant. |
 | `just test-user` | Build and boot the ring-3 syscall/fault/preemption address-space self-test and the negative stack-canary variant, asserting FPU FXSAVE/SSE policy, four contained faults (no `#NM`), `KATANA: USER OK` or `KATANA: TASK FAIL: stack canary corrupt` once. |
 | `just test-fpu` | Build and boot the per-task FXSAVE/FXRSTOR state self-test, asserting CPUID/CR policy, ring-3 x87/SSE/MXCSR isolation across yields and timer preemption, fork snapshot inheritance/isolation, `SYS_EXEC` reset to the default state checked by `/bin/child`, audit deltas, reaping/frame accounting, stack canaries, TSS reset, and `KATANA: FPU OK` once. |
+| `just test-fastsyscall` | Build and boot the fast `SYSCALL`/`SYSRET` path self-test, asserting MSR policy/readback (`EFER.SCE`, `STAR`, `LSTAR`, `FMASK`), direct ring-3 syscall dispatch with GPR/RFLAGS preservation and exact fast-entry/sysret counters, legacy `int 0x80` non-regression, blocking `SYS_WAIT` retry, fork child return, `SYS_EXEC` transition, timer preemption, audit/reap/frame accounting, stack canaries, TSS reset, and `KATANA: FASTSYSCALL OK` once. |
 | `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
 | `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |
