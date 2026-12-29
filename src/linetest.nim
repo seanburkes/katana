@@ -55,9 +55,11 @@ proc expectEchoBytes(res: LineFeedResult, want: static string,
     if res.echo[int(i)] != uint8(ord(want[i])):
       fail(label)
 
-proc expectRedrawEcho(res: LineFeedResult, initialBs: uint32,
-    text: static string, blanks, trailingBs: uint32, label: string) =
-  let total = int(initialBs) + text.len + int(blanks) + int(trailingBs)
+proc expectRedrawEchoSuffix(res: LineFeedResult, initialBs: uint32,
+    text: static string, blanks, trailingBs: uint32,
+    suffix: static string, label: string) =
+  let total = int(initialBs) + text.len + int(blanks) + int(trailingBs) +
+    suffix.len
   if res.echoLen != uint32(total):
     fail(label)
   var pos = 0
@@ -77,6 +79,14 @@ proc expectRedrawEcho(res: LineFeedResult, initialBs: uint32,
     if res.echo[pos] != 8'u8:
       fail(label)
     inc pos
+  for i in 0 ..< suffix.len:
+    if res.echo[pos] != uint8(ord(suffix[i])):
+      fail(label)
+    inc pos
+
+proc expectRedrawEcho(res: LineFeedResult, initialBs: uint32,
+    text: static string, blanks, trailingBs: uint32, label: string) =
+  expectRedrawEchoSuffix(res, initialBs, text, blanks, trailingBs, "", label)
 
 proc expectPeekString(ld: var LineDiscipline, want: static string,
     label: string) =
@@ -824,6 +834,150 @@ proc testYankPopOverflow(): LineAudit =
   lineConsume(ld, got)
   result = ld.audit
 
+proc testReverseSearchDisplayAndCancel(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "alpha one\n")
+  expectPeekString(ld, "alpha one\n", "reverse search history one")
+  discard feedSeq(ld, "beta two\n")
+  expectPeekString(ld, "beta two\n", "reverse search history two")
+  discard feedSeq(ld, "gamma three\n")
+  expectPeekString(ld, "gamma three\n", "reverse search history three")
+  discard feedSeq(ld, "draft")
+
+  var res = feedSeq(ld, "\x12")
+  expectRedrawEcho(res, 5'u32, "(reverse-i-search) '': gamma three",
+    0'u32, 0'u32, "reverse search empty newest")
+  require(ld.audit.reverseSearches == 1'u64 and
+      ld.audit.searchCancels == 0'u64, "reverse search enter audit")
+  res = feedSeq(ld, "\x12")
+  expectRedrawEcho(res, 34'u32, "(reverse-i-search) '': beta two",
+    3'u32, 3'u32, "reverse search repeat older")
+  require(ld.audit.reverseSearches == 2'u64, "reverse search repeat audit")
+  res = feedSeq(ld, "\x12")
+  expectRedrawEcho(res, 31'u32, "(reverse-i-search) '': alpha one",
+    0'u32, 0'u32, "reverse search repeat oldest")
+  require(ld.audit.reverseSearches == 3'u64, "reverse search oldest audit")
+  res = feedSeq(ld, "\x12")
+  require(res.echoLen == 0'u32 and ld.audit.reverseSearches == 3'u64,
+    "reverse search past oldest was not a no-op")
+  res = feed(ld, 7'u8)
+  expectRedrawEcho(res, 32'u32, "draft", 27'u32, 27'u32,
+    "reverse search cancel restores draft")
+  require(ld.audit.searchCancels == 1'u64, "reverse search cancel audit")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "draft\n", "reverse search draft intact after cancel")
+  result = ld.audit
+
+proc testReverseSearchQueryAndFailure(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "echo one\n")
+  expectPeekString(ld, "echo one\n", "reverse query history one")
+  discard feedSeq(ld, "echo two\n")
+  expectPeekString(ld, "echo two\n", "reverse query history two")
+  discard feedSeq(ld, "alpha beta\n")
+  expectPeekString(ld, "alpha beta\n", "reverse query history three")
+  discard feedSeq(ld, "hi")
+
+  var res = feedSeq(ld, "\x12")
+  expectRedrawEcho(res, 2'u32, "(reverse-i-search) '': alpha beta",
+    0'u32, 0'u32, "reverse query enter newest")
+  res = feedSeq(ld, "ec")
+  expectRedrawEcho(res, 34'u32, "(reverse-i-search) 'ec': echo two",
+    1'u32, 1'u32, "reverse query narrows to older match")
+  res = feedSeq(ld, "ho")
+  expectRedrawEcho(res, 34'u32, "(reverse-i-search) 'echo': echo two",
+    0'u32, 0'u32, "reverse query echo two")
+  res = feedSeq(ld, "\x12")
+  expectRedrawEcho(res, 35'u32, "(reverse-i-search) 'echo': echo one",
+    0'u32, 0'u32, "reverse query repeat older echo")
+  require(ld.audit.reverseSearches == 2'u64, "reverse query repeat audit")
+  res = feedSeq(ld, "\x12")
+  require(res.echoLen == 0'u32 and ld.audit.reverseSearches == 2'u64,
+    "reverse query exhausted repeat was not a no-op")
+  res = feed(ld, uint8(ord('z')))
+  expectRedrawEcho(res, 35'u32, "(failed reverse-i-search) 'echoz': ",
+    0'u32, 0'u32, "reverse query failed display")
+  res = feedSeq(ld, "\n")
+  expectRedrawEchoSuffix(res, 35'u32, "hi", 33'u32, 33'u32, "\n",
+    "reverse query failed enter submits draft")
+  expectPeekString(ld, "hi\n", "reverse query failed line result")
+  result = ld.audit
+
+proc testReverseSearchUtf8Accept(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "alpha\n")
+  expectPeekString(ld, "alpha\n", "reverse UTF-8 history one")
+  discard feedSeq(ld, "caf\xc3\xa9\n")
+  expectPeekString(ld, "caf\xc3\xa9\n", "reverse UTF-8 history two")
+  discard feedSeq(ld, "x")
+
+  var res = feedSeq(ld, "\x12")
+  expectRedrawEcho(res, 1'u32, "(reverse-i-search) '': caf\xc3\xa9",
+    0'u32, 0'u32, "reverse UTF-8 empty match")
+  res = feed(ld, 0xC3'u8)
+  require(res.echoLen == 0'u32, "reverse UTF-8 lead echoed early")
+  res = feed(ld, 0xA9'u8)
+  expectRedrawEcho(res, 27'u32,
+    "(reverse-i-search) '\xc3\xa9': caf\xc3\xa9", 0'u32, 0'u32,
+    "reverse UTF-8 scalar query")
+  res = feed(ld, 127'u8)
+  expectRedrawEcho(res, 28'u32, "(reverse-i-search) '': caf\xc3\xa9",
+    1'u32, 1'u32, "reverse UTF-8 backspace whole scalar")
+  res = feedSeq(ld, "\n")
+  expectRedrawEchoSuffix(res, 27'u32, "caf\xc3\xa9", 23'u32, 23'u32, "\n",
+    "reverse UTF-8 accept redraw")
+  expectPeekString(ld, "caf\xc3\xa9\n", "reverse UTF-8 accepted line")
+  result = ld.audit
+
+proc testReverseSearchBoundsAndSignals(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  var res = feedSeq(ld, "\x12")
+  expectRedrawEcho(res, 0'u32, "(failed reverse-i-search) '': ",
+    0'u32, 0'u32, "reverse search empty history display")
+  require(ld.audit.reverseSearches == 1'u64,
+    "reverse search empty history audit")
+  res = feed(ld, 7'u8)
+  expectRedrawEcho(res, 30'u32, "", 30'u32, 30'u32,
+    "reverse search empty history cancel")
+  require(ld.audit.searchCancels == 1'u64,
+    "reverse search empty history cancel audit")
+
+  discard feedSeq(ld, "one\n")
+  expectPeekString(ld, "one\n", "reverse bound history")
+  discard feedSeq(ld, "x")
+  discard feedSeq(ld, "\x12")
+  for i in 0 ..< LineHistorySize:
+    discard feed(ld, uint8(ord('a')))
+  let overBefore = ld.audit.overflows
+  res = feed(ld, uint8(ord('a')))
+  require(res.echoLen == 0'u32 and ld.audit.overflows == overBefore + 1'u64,
+    "reverse query overflow not rejected/counted")
+  res = feed(ld, 3'u8)
+  expectRedrawEchoSuffix(res, 286'u32, "x", 285'u32, 285'u32, "^C\n",
+    "reverse search Ctrl-C cancel and signal")
+  require(res.event == leSigInt, "reverse search Ctrl-C did not signal")
+  var buf: array[8, uint8]
+  var got = 0'u64
+  var event = 0'u64
+  require(linePeek(ld, addr buf[0], 8'u64, got, event) and
+      got == 0'u64 and event == 1'u64, "reverse search Ctrl-C event mismatch")
+  lineConsumeEvent(ld)
+
+  discard feed(ld, uint8(ord('y')))
+  discard feedSeq(ld, "\x12")
+  require(lineSetFlags(ld, 0'u64), "reverse search raw flag set failed")
+  require(lineSetFlags(ld, TtyDefaultFlags),
+    "reverse search canonical flag set failed")
+  res = feed(ld, uint8(ord('z')))
+  expectEchoChar(res, 'z', "reverse search raw roundtrip did not clear mode")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "yz\n", "reverse search raw roundtrip line")
+  result = ld.audit
+
 proc testUtf8Editing(): LineAudit =
   var ld: LineDiscipline
   lineInit(ld)
@@ -1004,6 +1158,8 @@ proc addAudit(sum: var LineAudit, part: LineAudit) =
   sum.wordKills = sum.wordKills + part.wordKills
   sum.killCoalesces = sum.killCoalesces + part.killCoalesces
   sum.yankPops = sum.yankPops + part.yankPops
+  sum.reverseSearches = sum.reverseSearches + part.reverseSearches
+  sum.searchCancels = sum.searchCancels + part.searchCancels
 
 proc testModel(): LineAudit =
   addAudit(result, testCanonicalBasics())
@@ -1021,6 +1177,10 @@ proc testModel(): LineAudit =
   addAudit(result, testKillRingAndYankPop())
   addAudit(result, testKillRingBound())
   addAudit(result, testYankPopOverflow())
+  addAudit(result, testReverseSearchDisplayAndCancel())
+  addAudit(result, testReverseSearchQueryAndFailure())
+  addAudit(result, testReverseSearchUtf8Accept())
+  addAudit(result, testReverseSearchBoundsAndSignals())
   discard serial.writeString("TTY: model ok\n")
 
 proc waitAndReap(id: TaskId): uint64 =
@@ -1106,6 +1266,10 @@ proc runPositive() =
     "model kill coalesce audit did not advance")
   require(modelAudit.yankPops >= 8'u64,
     "model yank pop audit did not advance")
+  require(modelAudit.reverseSearches >= 5'u64,
+    "model reverse search audit did not advance")
+  require(modelAudit.searchCancels >= 2'u64,
+    "model search cancel audit did not advance")
   require(taskCount() == 1, "tty test left tasks behind")
   require(fsOpenHandleCount() == 0 and fsOpenDescriptionCount() == 0,
     "tty test leaked descriptors")
@@ -1147,6 +1311,10 @@ proc runPositive() =
   writeU64(modelAudit.killCoalesces)
   discard serial.writeString(" yankPops=")
   writeU64(modelAudit.yankPops)
+  discard serial.writeString(" reverseSearches=")
+  writeU64(modelAudit.reverseSearches)
+  discard serial.writeString(" searchCancels=")
+  writeU64(modelAudit.searchCancels)
   discard serial.writeString("\n")
   discard serial.writeString("KATANA: TTY OK\n")
   katanaHalt()

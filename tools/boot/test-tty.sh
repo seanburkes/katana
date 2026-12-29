@@ -72,7 +72,7 @@ else
             "$(grep -aoF 'TTY: kill ok' "$out" | wc -l | tr -d ' ')" != "1" ]]; then
         bad "model: missing ttyprobe marker"
         tail -n 100 "$out" >&2 || true
-    elif ! grep -aqE '^TTY: summary lines=[0-9]+ erases=[0-9]+ interrupts=[0-9]+ eofs=[0-9]+ termios=[1-9][0-9]* signals=[1-9][0-9]* kills=[1-9][0-9]* utf8Invalid=[1-9][0-9]* cursorMoves=[1-9][0-9]* historyRecalls=[1-9][0-9]* escapesIgnored=[1-9][0-9]* wordErases=[1-9][0-9]* tailKills=[1-9][0-9]* yanks=[1-9][0-9]* wordMoves=[1-9][0-9]* wordKills=[1-9][0-9]* killCoalesces=[1-9][0-9]* yankPops=[1-9][0-9]*$' "$out"; then
+    elif ! grep -aqE '^TTY: summary lines=[0-9]+ erases=[0-9]+ interrupts=[0-9]+ eofs=[0-9]+ termios=[1-9][0-9]* signals=[1-9][0-9]* kills=[1-9][0-9]* utf8Invalid=[1-9][0-9]* cursorMoves=[1-9][0-9]* historyRecalls=[1-9][0-9]* escapesIgnored=[1-9][0-9]* wordErases=[1-9][0-9]* tailKills=[1-9][0-9]* yanks=[1-9][0-9]* wordMoves=[1-9][0-9]* wordKills=[1-9][0-9]* killCoalesces=[1-9][0-9]* yankPops=[1-9][0-9]* reverseSearches=[1-9][0-9]* searchCancels=[1-9][0-9]*$' "$out"; then
         bad "model: summary mismatch"
         grep -aoE 'TTY: summary .*' "$out" >&2 || true
     else
@@ -248,6 +248,26 @@ expect_exact("kill ring yank-pop",
              b"echo beta" +
              b"\x08" * 9 + b"echo gamma" +
              b"\ngamma\nkatana:/> ")
+
+expect_exact("search seed one", b"echo qq\n",
+             b"echo qq\nqq\nkatana:/> ")
+expect_exact("search seed two", b"echo zz\n",
+             b"echo zz\nzz\nkatana:/> ")
+expect_exact("reverse search accept",
+             b"\x12q\n",
+             b"(reverse-i-search) '': echo zz" +
+             b"\x08" * 30 +
+             b"(reverse-i-search) 'q': echo qq" +
+             b"\x08" * 31 + b"echo qq" + b" " * 24 + b"\x08" * 24 +
+             b"\nqq\nkatana:/> ")
+expect_exact("reverse search cancel",
+             b"echo keep\x12zz\x07\n",
+             b"echo keep" +
+             b"\x08" * 9 + b"(reverse-i-search) '': echo qq" +
+             b"\x08" * 30 + b"(reverse-i-search) 'z': echo zz" +
+             b"\x08" * 31 + b"(reverse-i-search) 'zz': echo zz" +
+             b"\x08" * 32 + b"echo keep" + b" " * 23 + b"\x08" * 23 +
+             b"\nkeep\nkatana:/> ")
 
 expect_exact("waitint ready", b"run /bin/ttyprobe waitint\n",
              b"run /bin/ttyprobe waitint\nTTY: waitint ready\n", 15.0)

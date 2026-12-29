@@ -22,6 +22,9 @@ const
   LineHistoryEntries* = 8
   LineHistorySize* = LineEditSize
   LineKillRingEntries* = 8
+  SearchPrefixCells = 20'u32
+  SearchFailedPrefixCells = 27'u32
+  SearchSuffixCells = 3'u32
 
 type
   LineEvent* = enum
@@ -61,6 +64,8 @@ type
     wordKills*: uint64
     killCoalesces*: uint64
     yankPops*: uint64
+    reverseSearches*: uint64
+    searchCancels*: uint64
 
   EditScalar = object
     start: uint16
@@ -97,6 +102,11 @@ type
     historyDraft: array[LineHistorySize, uint8]
     historyDraftLen: uint32
     historyDraftCursor: uint32
+    searchActive: bool
+    searchQuery: array[LineHistorySize, uint8]
+    searchQueryLen: uint32
+    searchMatchPos: uint32
+    searchScreenCells: uint32
     killRing: array[LineKillRingEntries, array[LineHistorySize, uint8]]
     killRingLen: array[LineKillRingEntries, uint16]
     killRingCount: uint32
@@ -123,6 +133,12 @@ proc lineInit*(ld: var LineDiscipline,
 proc lineIsCanonical*(ld: LineDiscipline): bool {.inline.} =
   (ld.flags and TtyIcanon) != 0'u64
 
+proc resetSearch(ld: var LineDiscipline) =
+  ld.searchActive = false
+  ld.searchQueryLen = 0'u32
+  ld.searchMatchPos = 0'u32
+  ld.searchScreenCells = 0'u32
+
 proc resetEscape(ld: var LineDiscipline) =
   ld.escState = esGround
   ld.escParam = 0'u32
@@ -140,6 +156,7 @@ proc lineSetFlags*(ld: var LineDiscipline, flags: uint64): bool =
   if wasCanonical and not lineIsCanonical(ld):
     utf8Reset(ld.decoder)
     resetEscape(ld)
+    resetSearch(ld)
   true
 
 proc lineHasInput*(ld: LineDiscipline): bool {.inline.} =
@@ -180,6 +197,7 @@ proc resetEdit(ld: var LineDiscipline) =
   ld.editCursor = 0'u32
   ld.yankActive = false
   ld.killChainDir = kdNone
+  resetSearch(ld)
 
 proc cursorCells(ld: LineDiscipline): uint32 =
   var i = 0'u32
@@ -742,6 +760,212 @@ proc flushEditLine(ld: var LineDiscipline, appendNewline: bool) =
   ld.historyPos = 0'u32
   ld.audit.lines = ld.audit.lines + 1'u64
 
+proc echoText(res: var LineFeedResult, s: static string) =
+  for i in 0 ..< s.len:
+    echoByte(res, uint8(ord(s[i])))
+
+proc textDisplayCells(src: openArray[uint8], length: int): uint32 =
+  var dec: Utf8Decoder
+  utf8Reset(dec)
+  result = 0'u32
+  var i = 0
+  while i < length:
+    let step = utf8Feed(dec, src[i])
+    inc i
+    if step.status == usScalar and
+        not (step.codepoint >= 0x80'u32 and step.codepoint <= 0x9F'u32):
+      result = result + uint32(utf8CellWidth(step.codepoint))
+
+proc historyAgeIndex(ld: LineDiscipline, age: uint32): int =
+  int((ld.historyNext + uint32(LineHistoryEntries) - age) mod
+    uint32(LineHistoryEntries))
+
+proc historyEntryContains(ld: LineDiscipline, idx: int,
+    query: openArray[uint8], queryLen: int): bool =
+  let n = int(ld.historyLen[idx])
+  if queryLen == 0:
+    return true
+  if queryLen > n:
+    return false
+  var start = 0
+  while start + queryLen <= n:
+    var j = 0
+    while j < queryLen and
+        ld.history[idx][start + j] == query[j]:
+      inc j
+    if j == queryLen:
+      return true
+    inc start
+  false
+
+proc findHistoryMatch(ld: LineDiscipline, startAge: uint32): uint32 =
+  var age = if startAge < 1'u32: 1'u32 else: startAge
+  while age <= ld.historyCount:
+    let idx = historyAgeIndex(ld, age)
+    if historyEntryContains(ld, idx, ld.searchQuery,
+        int(ld.searchQueryLen)):
+      return age
+    age = age + 1'u32
+  0'u32
+
+proc searchStatusCells(ld: LineDiscipline): uint32 =
+  let prefixCells =
+    if ld.searchMatchPos != 0'u32: SearchPrefixCells
+    else: SearchFailedPrefixCells
+  result = prefixCells +
+    textDisplayCells(ld.searchQuery, int(ld.searchQueryLen)) +
+    SearchSuffixCells
+  if ld.searchMatchPos != 0'u32:
+    let idx = historyAgeIndex(ld, ld.searchMatchPos)
+    result = result + textDisplayCells(ld.history[idx],
+      int(ld.historyLen[idx]))
+
+proc emitSearchStatus(ld: LineDiscipline, res: var LineFeedResult) =
+  if ld.searchMatchPos != 0'u32:
+    echoText(res, "(reverse-i-search) '")
+  else:
+    echoText(res, "(failed reverse-i-search) '")
+  var i = 0'u32
+  while i < ld.searchQueryLen:
+    echoByte(res, ld.searchQuery[int(i)])
+    i = i + 1'u32
+  echoText(res, "': ")
+  if ld.searchMatchPos != 0'u32:
+    let idx = historyAgeIndex(ld, ld.searchMatchPos)
+    let n = uint32(ld.historyLen[idx])
+    var j = 0'u32
+    while j < n:
+      echoByte(res, ld.history[idx][int(j)])
+      j = j + 1'u32
+
+proc redrawSearchStatus(ld: var LineDiscipline, res: var LineFeedResult,
+    oldCursorCells, oldCells: uint32, echoOn: bool) =
+  let newCells = searchStatusCells(ld)
+  if echoOn:
+    if oldCursorCells > 0'u32:
+      echoRepeat(res, 8'u8, oldCursorCells)
+    emitSearchStatus(ld, res)
+    let maxCells = if oldCells > newCells: oldCells else: newCells
+    if maxCells > newCells:
+      echoRepeat(res, 32'u8, maxCells - newCells)
+      echoRepeat(res, 8'u8, maxCells - newCells)
+  ld.searchScreenCells = newCells
+
+proc reverseSearch(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  breakKillChain(ld)
+  if not ld.searchActive:
+    ld.searchActive = true
+    ld.searchQueryLen = 0'u32
+    ld.searchMatchPos = findHistoryMatch(ld, 1'u32)
+    let oldCursorCells = cursorCells(ld)
+    let oldCells = ld.editCells
+    redrawSearchStatus(ld, res, oldCursorCells, oldCells, echoOn)
+    ld.audit.reverseSearches = ld.audit.reverseSearches + 1'u64
+    return
+  if ld.searchMatchPos == 0'u32:
+    return
+  let nextPos = findHistoryMatch(ld, ld.searchMatchPos + 1'u32)
+  if nextPos == 0'u32:
+    return
+  ld.searchMatchPos = nextPos
+  let oldScreenCells = ld.searchScreenCells
+  redrawSearchStatus(ld, res, oldScreenCells, oldScreenCells, echoOn)
+  ld.audit.reverseSearches = ld.audit.reverseSearches + 1'u64
+
+proc searchQueryChanged(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  let oldScreenCells = ld.searchScreenCells
+  ld.searchMatchPos = findHistoryMatch(ld, 1'u32)
+  redrawSearchStatus(ld, res, oldScreenCells, oldScreenCells, echoOn)
+
+proc appendSearchQuery(ld: var LineDiscipline, src: openArray[uint8],
+    length: int, res: var LineFeedResult, echoOn: bool) =
+  if length <= 0:
+    return
+  if ld.searchQueryLen + uint32(length) > uint32(LineHistorySize):
+    ld.audit.overflows = ld.audit.overflows + 1'u64
+    return
+  var i = 0
+  while i < length:
+    ld.searchQuery[int(ld.searchQueryLen) + i] = src[i]
+    inc i
+  ld.searchQueryLen = ld.searchQueryLen + uint32(length)
+  searchQueryChanged(ld, res, echoOn)
+
+proc removeSearchQueryScalar(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  if ld.searchQueryLen == 0'u32:
+    return
+  var n = ld.searchQueryLen - 1'u32
+  while n > 0'u32 and (ld.searchQuery[int(n)] and 0xC0'u8) == 0x80'u8:
+    n = n - 1'u32
+  ld.searchQueryLen = n
+  searchQueryChanged(ld, res, echoOn)
+
+proc acceptSearch(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  if not ld.searchActive:
+    return
+  let oldScreenCells = ld.searchScreenCells
+  let matchPos = ld.searchMatchPos
+  ld.searchActive = false
+  ld.searchQueryLen = 0'u32
+  ld.searchMatchPos = 0'u32
+  ld.searchScreenCells = 0'u32
+  if matchPos != 0'u32:
+    let idx = historyAgeIndex(ld, matchPos)
+    let n = int(ld.historyLen[idx])
+    loadEditBytes(ld, ld.history[idx], n, uint32(n))
+  ld.historyPos = 0'u32
+  redrawLine(ld, res, oldScreenCells, oldScreenCells, echoOn)
+
+proc cancelSearch(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  if not ld.searchActive:
+    return
+  let oldScreenCells = ld.searchScreenCells
+  ld.searchActive = false
+  ld.searchQueryLen = 0'u32
+  ld.searchMatchPos = 0'u32
+  ld.searchScreenCells = 0'u32
+  redrawLine(ld, res, oldScreenCells, oldScreenCells, echoOn)
+
+proc submitEditLine(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  if echoOn:
+    echoChar(res, uint8(ord('\n')))
+  if ld.editLen + 1'u32 >= uint32(LineEditSize):
+    ld.audit.overflows = ld.audit.overflows + 1'u64
+  resetEscape(ld)
+  flushEditLine(ld, true)
+  ld.audit.bytesIn = ld.audit.bytesIn + 1'u64
+
+proc handleSearchAsciiByte(ld: var LineDiscipline, ch: uint8,
+    res: var LineFeedResult, echoOn: bool): bool =
+  if ch == 3'u8 or ch == 26'u8:
+    cancelSearch(ld, res, echoOn)
+    return false
+  if ch == 18'u8: # Ctrl-R: start or advance reverse history search
+    reverseSearch(ld, res, echoOn)
+    return true
+  if ch == 7'u8: # Ctrl-G: cancel search and restore the draft
+    cancelSearch(ld, res, echoOn)
+    ld.audit.searchCancels = ld.audit.searchCancels + 1'u64
+    return true
+  if ch == 8'u8 or ch == 127'u8:
+    removeSearchQueryScalar(ld, res, echoOn)
+    return true
+  if ch == uint8(ord('\r')) or ch == uint8(ord('\n')):
+    acceptSearch(ld, res, echoOn)
+    submitEditLine(ld, res, echoOn)
+    return true
+  if ch >= 32'u8 and ch < 127'u8:
+    var bytes: array[1, uint8]
+    bytes[0] = ch
+    appendSearchQuery(ld, bytes, 1, res, echoOn)
+  true
+
 proc appendAsciiPrintable(ld: var LineDiscipline, ch: uint8,
     res: var LineFeedResult, echoOn: bool) =
   var bytes: array[4, uint8]
@@ -754,14 +978,11 @@ proc processAsciiByte(ld: var LineDiscipline, ch: uint8, res: var LineFeedResult
     resetEscape(ld)
     ld.escState = esEsc
     return
+  if ld.searchActive:
+    if handleSearchAsciiByte(ld, ch, res, echoOn):
+      return
   if ch == uint8(ord('\r')) or ch == uint8(ord('\n')):
-    if echoOn:
-      echoChar(res, uint8(ord('\n')))
-    if ld.editLen + 1'u32 >= uint32(LineEditSize):
-      ld.audit.overflows = ld.audit.overflows + 1'u64
-    resetEscape(ld)
-    flushEditLine(ld, true)
-    ld.audit.bytesIn = ld.audit.bytesIn + 1'u64
+    submitEditLine(ld, res, echoOn)
   elif ch == 8'u8 or ch == 127'u8:
     popScalarBeforeCursor(ld, res, echoOn)
   elif ch == 1'u8: # Ctrl-A: start of line
@@ -780,6 +1001,8 @@ proc processAsciiByte(ld: var LineDiscipline, ch: uint8, res: var LineFeedResult
     eraseWordBeforeCursor(ld, res, echoOn)
   elif ch == 25'u8: # Ctrl-Y: yank the most recently killed text
     yank(ld, res, echoOn)
+  elif ch == 18'u8: # Ctrl-R: incremental reverse history search
+    reverseSearch(ld, res, echoOn)
   elif ch == 3'u8: # Ctrl-C
     if (ld.flags and TtyIsig) != 0'u64:
       resetEdit(ld)
@@ -831,10 +1054,42 @@ proc processScalar(ld: var LineDiscipline, cp: uint32,
   if encodedLen == 0'u8:
     ld.audit.utf8Invalid = ld.audit.utf8Invalid + 1'u64
     return
+  if ld.searchActive:
+    appendSearchQuery(ld, encoded, int(encodedLen), res, echoOn)
+    return
   appendScalar(ld, width, encoded, encodedLen, cp, res, echoOn)
 
 proc handleEscapeByte(ld: var LineDiscipline, b: uint8,
     res: var LineFeedResult, echoOn: bool): bool =
+  if ld.searchActive:
+    case ld.escState
+    of esGround:
+      return false
+    of esEsc:
+      if b == uint8(ord('[')):
+        resetEscape(ld)
+        ld.escState = esCsi
+        return true
+      resetEscape(ld)
+      ld.audit.escapesIgnored = ld.audit.escapesIgnored + 1'u64
+      if b < 0x20'u8 or b >= 0x7F'u8:
+        return false
+      return true
+    of esCsi:
+      if b >= 0x40'u8 and b <= 0x7E'u8:
+        resetEscape(ld)
+        ld.audit.escapesIgnored = ld.audit.escapesIgnored + 1'u64
+        return true
+      if b == 0x1B'u8:
+        resetEscape(ld)
+        ld.escState = esEsc
+        ld.audit.escapesIgnored = ld.audit.escapesIgnored + 1'u64
+        return true
+      if b < 0x20'u8 or b >= 0x7F'u8:
+        resetEscape(ld)
+        ld.audit.escapesIgnored = ld.audit.escapesIgnored + 1'u64
+        return false
+      return true
   case ld.escState
   of esGround:
     return false
@@ -959,7 +1214,8 @@ proc lineFeed*(ld: var LineDiscipline, ch: uint8,
   ## Feed one raw input byte through the canonical line discipline. UTF-8
   ## scalars are echoed as their original bytes; cursor keys and Alt-B/F move
   ## by scalar/word with bounded redraw; kills fill a bounded kill ring and
-  ## Ctrl-Y/Alt-Y yank/rotate it; Up/Down browse command history.
+  ## Ctrl-Y/Alt-Y yank/rotate it; Up/Down browse command history; Ctrl-R runs
+  ## an incremental reverse history search over that bounded ring.
   res = LineFeedResult()
   if not lineIsCanonical(ld):
     return
