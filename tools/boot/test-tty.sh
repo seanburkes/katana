@@ -72,7 +72,7 @@ else
             "$(grep -aoF 'TTY: kill ok' "$out" | wc -l | tr -d ' ')" != "1" ]]; then
         bad "model: missing ttyprobe marker"
         tail -n 100 "$out" >&2 || true
-    elif ! grep -aqE '^TTY: summary lines=[0-9]+ erases=[0-9]+ interrupts=[0-9]+ eofs=[0-9]+ termios=[1-9][0-9]* signals=[1-9][0-9]* kills=[1-9][0-9]* utf8Invalid=[1-9][0-9]* cursorMoves=[1-9][0-9]* historyRecalls=[1-9][0-9]* escapesIgnored=[1-9][0-9]* wordErases=[1-9][0-9]* tailKills=[1-9][0-9]* yanks=[1-9][0-9]*$' "$out"; then
+    elif ! grep -aqE '^TTY: summary lines=[0-9]+ erases=[0-9]+ interrupts=[0-9]+ eofs=[0-9]+ termios=[1-9][0-9]* signals=[1-9][0-9]* kills=[1-9][0-9]* utf8Invalid=[1-9][0-9]* cursorMoves=[1-9][0-9]* historyRecalls=[1-9][0-9]* escapesIgnored=[1-9][0-9]* wordErases=[1-9][0-9]* tailKills=[1-9][0-9]* yanks=[1-9][0-9]* wordMoves=[1-9][0-9]* wordKills=[1-9][0-9]* killCoalesces=[1-9][0-9]* yankPops=[1-9][0-9]*$' "$out"; then
         bad "model: summary mismatch"
         grep -aoE 'TTY: summary .*' "$out" >&2 || true
     else
@@ -235,6 +235,19 @@ expect_exact("kill and yank",
              b"echo oops\x15\x19\n",
              b"echo oops" + b"\x08 \x08" * 9 +
              b"echo oops\noops\nkatana:/> ")
+expect_exact("word motion and kill",
+             b"echo one two\x1b[1;5D\x1bdthree\n",
+             b"echo one two" +
+             b"\x08" * 12 + b"echo one two" + b"\x08" * 3 +
+             b"\x08" * 9 + b"echo one " + b" " * 3 + b"\x08" * 3 +
+             b"three\none three\nkatana:/> ")
+expect_exact("kill ring yank-pop",
+             b"echo gamma\x15echo beta\x15\x19\x1by\n",
+             b"echo gamma" + b"\x08 \x08" * 10 +
+             b"echo beta" + b"\x08 \x08" * 9 +
+             b"echo beta" +
+             b"\x08" * 9 + b"echo gamma" +
+             b"\ngamma\nkatana:/> ")
 
 expect_exact("waitint ready", b"run /bin/ttyprobe waitint\n",
              b"run /bin/ttyprobe waitint\nTTY: waitint ready\n", 15.0)

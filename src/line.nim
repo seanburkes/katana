@@ -21,12 +21,18 @@ const
   LineEchoMax* = 1024
   LineHistoryEntries* = 8
   LineHistorySize* = LineEditSize
+  LineKillRingEntries* = 8
 
 type
   LineEvent* = enum
     leNone,
     leSigInt,
     leSigTstp
+
+  KillDirection = enum
+    kdNone,
+    kdBackward,
+    kdForward
 
   LineFeedResult* = object
     echoLen*: uint32
@@ -51,6 +57,10 @@ type
     wordErases*: uint64
     tailKills*: uint64
     yanks*: uint64
+    wordMoves*: uint64
+    wordKills*: uint64
+    killCoalesces*: uint64
+    yankPops*: uint64
 
   EditScalar = object
     start: uint16
@@ -75,6 +85,9 @@ type
     escState: EscState
     escParam: uint32
     escHasParam: bool
+    escParam2: uint32
+    escHasParam2: bool
+    escInParam2: bool
     escParamOverflow: bool
     history: array[LineHistoryEntries, array[LineHistorySize, uint8]]
     historyLen: array[LineHistoryEntries, uint16]
@@ -84,8 +97,15 @@ type
     historyDraft: array[LineHistorySize, uint8]
     historyDraftLen: uint32
     historyDraftCursor: uint32
-    killBuf: array[LineHistorySize, uint8]
-    killBufLen: uint32
+    killRing: array[LineKillRingEntries, array[LineHistorySize, uint8]]
+    killRingLen: array[LineKillRingEntries, uint16]
+    killRingCount: uint32
+    killRingNewest: uint32
+    killChainDir: KillDirection
+    yankActive: bool
+    yankStart: uint32
+    yankEnd: uint32
+    yankIndex: uint32
     cooked: array[LineCookedSize, uint8]
     cookedHead: uint32
     cookedTail: uint32
@@ -107,6 +127,9 @@ proc resetEscape(ld: var LineDiscipline) =
   ld.escState = esGround
   ld.escParam = 0'u32
   ld.escHasParam = false
+  ld.escParam2 = 0'u32
+  ld.escHasParam2 = false
+  ld.escInParam2 = false
   ld.escParamOverflow = false
 
 proc lineSetFlags*(ld: var LineDiscipline, flags: uint64): bool =
@@ -146,11 +169,17 @@ proc appendCooked(ld: var LineDiscipline, value: uint8): bool =
   ld.cookedCount = ld.cookedCount + 1'u32
   true
 
+proc breakKillChain(ld: var LineDiscipline) {.inline.} =
+  ld.killChainDir = kdNone
+  ld.yankActive = false
+
 proc resetEdit(ld: var LineDiscipline) =
   ld.editLen = 0'u32
   ld.editCount = 0'u32
   ld.editCells = 0'u32
   ld.editCursor = 0'u32
+  ld.yankActive = false
+  ld.killChainDir = kdNone
 
 proc cursorCells(ld: LineDiscipline): uint32 =
   var i = 0'u32
@@ -247,8 +276,29 @@ proc isSpaceScalar(cp: uint32): bool {.inline.} =
   cp == 0x20'u32 or (cp >= 0x09'u32 and cp <= 0x0D'u32) or
     cp == 0x00A0'u32 or cp == 0x3000'u32
 
-proc captureKillRange(ld: var LineDiscipline, startIdx, endIdx: uint32) =
-  ld.killBufLen = 0'u32
+proc wordStartBefore(ld: LineDiscipline, pos: uint32): uint32 =
+  var start = pos
+  while start > 0'u32 and
+      isSpaceScalar(ld.editScalars[int(start - 1'u32)].codepoint):
+    start = start - 1'u32
+  while start > 0'u32 and
+      not isSpaceScalar(ld.editScalars[int(start - 1'u32)].codepoint):
+    start = start - 1'u32
+  start
+
+proc wordEndAfter(ld: LineDiscipline, pos: uint32): uint32 =
+  var stop = pos
+  while stop < ld.editCount and
+      isSpaceScalar(ld.editScalars[int(stop)].codepoint):
+    stop = stop + 1'u32
+  while stop < ld.editCount and
+      not isSpaceScalar(ld.editScalars[int(stop)].codepoint):
+    stop = stop + 1'u32
+  stop
+
+proc captureKillRange(ld: LineDiscipline, startIdx, endIdx: uint32,
+    dst: var array[LineHistorySize, uint8]): uint32 =
+  result = 0'u32
   var idx = startIdx
   while idx < endIdx:
     let rec = ld.editScalars[int(idx)]
@@ -256,11 +306,51 @@ proc captureKillRange(ld: var LineDiscipline, startIdx, endIdx: uint32) =
     let length = int(rec.length)
     var j = 0
     while j < length:
-      if ld.killBufLen < uint32(LineHistorySize):
-        ld.killBuf[int(ld.killBufLen)] = ld.edit[start + j]
-        ld.killBufLen = ld.killBufLen + 1'u32
+      if result < uint32(LineHistorySize):
+        dst[int(result)] = ld.edit[start + j]
+        result = result + 1'u32
       inc j
     inc idx
+
+proc recordKill(ld: var LineDiscipline, src: openArray[uint8],
+    length: uint32, direction: KillDirection) =
+  if length == 0'u32:
+    return
+  if ld.killRingCount > 0'u32 and ld.killChainDir == direction:
+    let idx = int(ld.killRingNewest)
+    let oldLen = uint32(ld.killRingLen[idx])
+    if oldLen + length <= uint32(LineHistorySize):
+      if direction == kdForward:
+        var i = 0'u32
+        while i < length:
+          ld.killRing[idx][int(oldLen + i)] = src[int(i)]
+          inc i
+      else:
+        var i = oldLen
+        while i > 0'u32:
+          i = i - 1'u32
+          ld.killRing[idx][int(i + length)] = ld.killRing[idx][int(i)]
+        i = 0'u32
+        while i < length:
+          ld.killRing[idx][int(i)] = src[int(i)]
+          inc i
+      ld.killRingLen[idx] = uint16(oldLen + length)
+      ld.audit.killCoalesces = ld.audit.killCoalesces + 1'u64
+      return
+  if ld.killRingCount == 0'u32:
+    ld.killRingNewest = 0'u32
+    ld.killRingCount = 1'u32
+  else:
+    ld.killRingNewest = (ld.killRingNewest + 1'u32) mod
+      uint32(LineKillRingEntries)
+    if ld.killRingCount < uint32(LineKillRingEntries):
+      ld.killRingCount = ld.killRingCount + 1'u32
+  let idx = int(ld.killRingNewest)
+  var i = 0'u32
+  while i < length:
+    ld.killRing[idx][int(i)] = src[int(i)]
+    inc i
+  ld.killRingLen[idx] = uint16(length)
 
 proc removeRange(ld: var LineDiscipline, startIdx, endIdx: uint32): uint32 =
   var remaining = endIdx - startIdx
@@ -273,16 +363,21 @@ proc removeRange(ld: var LineDiscipline, startIdx, endIdx: uint32): uint32 =
     remaining = remaining - 1'u32
 
 proc applyKill(ld: var LineDiscipline, startIdx, endIdx: uint32,
-    res: var LineFeedResult, echoOn, compactAtEnd: bool): bool =
+    res: var LineFeedResult, echoOn, compactAtEnd: bool,
+    direction: KillDirection): bool =
   if startIdx >= endIdx or endIdx > ld.editCount or
       ld.editCursor > ld.editCount:
     return false
   let oldCursorCells = cursorCells(ld)
   let oldCells = ld.editCells
   let atEnd = ld.editCursor == ld.editCount and endIdx == ld.editCount
+  var captured: array[LineHistorySize, uint8]
+  let capturedLen = captureKillRange(ld, startIdx, endIdx, captured)
   leaveHistory(ld)
-  captureKillRange(ld, startIdx, endIdx)
+  ld.yankActive = false
   let killedCells = removeRange(ld, startIdx, endIdx)
+  recordKill(ld, captured, capturedLen, direction)
+  ld.killChainDir = direction
   if echoOn:
     if compactAtEnd and atEnd:
       res.eraseBackspaces = killedCells
@@ -294,57 +389,53 @@ proc eraseWordBeforeCursor(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
   if ld.editCursor == 0'u32:
     return
-  var start = ld.editCursor
-  while start > 0'u32 and
-      isSpaceScalar(ld.editScalars[int(start - 1'u32)].codepoint):
-    start = start - 1'u32
-  while start > 0'u32 and
-      not isSpaceScalar(ld.editScalars[int(start - 1'u32)].codepoint):
-    start = start - 1'u32
+  let start = wordStartBefore(ld, ld.editCursor)
   if start == ld.editCursor:
     return
-  if applyKill(ld, start, ld.editCursor, res, echoOn, true):
+  if applyKill(ld, start, ld.editCursor, res, echoOn, true, kdBackward):
     ld.audit.wordErases = ld.audit.wordErases + 1'u64
+
+proc killWordAfterCursor(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  if ld.editCursor >= ld.editCount:
+    return
+  let stop = wordEndAfter(ld, ld.editCursor)
+  if stop == ld.editCursor:
+    return
+  if applyKill(ld, ld.editCursor, stop, res, echoOn, false, kdForward):
+    ld.audit.wordKills = ld.audit.wordKills + 1'u64
 
 proc killToStart(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
   if ld.editCursor == 0'u32 or ld.editLen == 0'u32:
     return
-  if applyKill(ld, 0'u32, ld.editCursor, res, echoOn, true):
+  if applyKill(ld, 0'u32, ld.editCursor, res, echoOn, true, kdBackward):
     ld.audit.lineKills = ld.audit.lineKills + 1'u64
 
 proc killToEnd(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
   if ld.editCursor >= ld.editCount:
     return
-  if applyKill(ld, ld.editCursor, ld.editCount, res, echoOn, false):
+  if applyKill(ld, ld.editCursor, ld.editCount, res, echoOn, false, kdForward):
     ld.audit.tailKills = ld.audit.tailKills + 1'u64
 
-proc insertTextAtCursor(ld: var LineDiscipline, src: openArray[uint8],
-    length: int, res: var LineFeedResult, echoOn: bool): bool =
-  if length <= 0:
-    return false
+proc countTextScalars(src: openArray[uint8], length: int): uint32 =
   var dec: Utf8Decoder
   utf8Reset(dec)
-  var scalarCount = 0'u32
+  result = 0'u32
   var i = 0
   while i < length:
     let step = utf8Feed(dec, src[i])
     inc i
     if step.status == usScalar and
         not (step.codepoint >= 0x80'u32 and step.codepoint <= 0x9F'u32):
-      scalarCount = scalarCount + 1'u32
-  if scalarCount == 0'u32:
-    return false
-  if ld.editLen + uint32(length) + 1'u32 > uint32(LineEditSize) or
-      ld.editCount + scalarCount > uint32(LineEditSize):
-    ld.audit.overflows = ld.audit.overflows + 1'u64
-    return false
-  let oldCursorCells = cursorCells(ld)
-  let oldCells = ld.editCells
-  leaveHistory(ld)
+      result = result + 1'u32
+
+proc insertDecodedAtCursor(ld: var LineDiscipline, src: openArray[uint8],
+    length: int) =
+  var dec: Utf8Decoder
   utf8Reset(dec)
-  i = 0
+  var i = 0
   while i < length:
     let step = utf8Feed(dec, src[i])
     inc i
@@ -355,20 +446,83 @@ proc insertTextAtCursor(ld: var LineDiscipline, src: openArray[uint8],
       if encodedLen > 0'u8:
         discard insertScalarAt(ld, utf8CellWidth(step.codepoint), encoded,
           encodedLen, step.codepoint)
+
+proc insertTextAtCursor(ld: var LineDiscipline, src: openArray[uint8],
+    length: int, res: var LineFeedResult, echoOn: bool): bool =
+  if length <= 0:
+    return false
+  let scalarCount = countTextScalars(src, length)
+  if scalarCount == 0'u32:
+    return false
+  if ld.editLen + uint32(length) + 1'u32 > uint32(LineEditSize) or
+      ld.editCount + scalarCount > uint32(LineEditSize):
+    ld.audit.overflows = ld.audit.overflows + 1'u64
+    return false
+  let oldCursorCells = cursorCells(ld)
+  let oldCells = ld.editCells
+  leaveHistory(ld)
+  insertDecodedAtCursor(ld, src, length)
   redrawLine(ld, res, oldCursorCells, oldCells, echoOn)
   true
 
 proc yank(ld: var LineDiscipline, res: var LineFeedResult, echoOn: bool) =
-  if ld.killBufLen == 0'u32:
+  breakKillChain(ld)
+  if ld.killRingCount == 0'u32:
     return
-  let n = int(ld.killBufLen)
+  let idx = int(ld.killRingNewest)
+  let n = int(ld.killRingLen[idx])
   var copy: array[LineHistorySize, uint8]
   var i = 0
   while i < n:
-    copy[i] = ld.killBuf[i]
+    copy[i] = ld.killRing[idx][i]
     inc i
+  let startCursor = ld.editCursor
   if insertTextAtCursor(ld, copy, n, res, echoOn):
     ld.audit.yanks = ld.audit.yanks + 1'u64
+    ld.yankActive = true
+    ld.yankStart = startCursor
+    ld.yankEnd = ld.editCursor
+    ld.yankIndex = 0'u32
+
+proc yankPop(ld: var LineDiscipline, res: var LineFeedResult, echoOn: bool) =
+  ld.killChainDir = kdNone
+  if not ld.yankActive or ld.killRingCount <= 1'u32:
+    return
+  if ld.yankEnd < ld.yankStart or ld.yankEnd > ld.editCount:
+    return
+  let nextIndex = (ld.yankIndex + 1'u32) mod ld.killRingCount
+  let idx = int((ld.killRingNewest + uint32(LineKillRingEntries) -
+    nextIndex) mod uint32(LineKillRingEntries))
+  let n = int(ld.killRingLen[idx])
+  if n <= 0:
+    return
+  var copy: array[LineHistorySize, uint8]
+  var i = 0
+  while i < n:
+    copy[i] = ld.killRing[idx][i]
+    inc i
+  let newScalars = countTextScalars(copy, n)
+  if newScalars == 0'u32:
+    return
+  var oldBytes = 0'u32
+  var k = ld.yankStart
+  while k < ld.yankEnd:
+    oldBytes = oldBytes + uint32(ld.editScalars[int(k)].length)
+    inc k
+  let oldScalars = ld.yankEnd - ld.yankStart
+  if ld.editLen - oldBytes + uint32(n) + 1'u32 > uint32(LineEditSize) or
+      ld.editCount - oldScalars + newScalars > uint32(LineEditSize):
+    ld.audit.overflows = ld.audit.overflows + 1'u64
+    return
+  let oldCursorCells = cursorCells(ld)
+  let oldCells = ld.editCells
+  leaveHistory(ld)
+  discard removeRange(ld, ld.yankStart, ld.yankEnd)
+  insertDecodedAtCursor(ld, copy, n)
+  ld.yankEnd = ld.editCursor
+  redrawLine(ld, res, oldCursorCells, oldCells, echoOn)
+  ld.yankIndex = nextIndex
+  ld.audit.yankPops = ld.audit.yankPops + 1'u64
 
 proc appendScalar(ld: var LineDiscipline, width: uint8,
     encoded: array[4, uint8], encodedLen: uint8, codepoint: uint32,
@@ -379,6 +533,7 @@ proc appendScalar(ld: var LineDiscipline, width: uint8,
   let oldCursorCells = cursorCells(ld)
   let oldCells = ld.editCells
   let atEnd = ld.editCursor == ld.editCount
+  breakKillChain(ld)
   leaveHistory(ld)
   if not insertScalarAt(ld, width, encoded, encodedLen, codepoint):
     ld.audit.overflows = ld.audit.overflows + 1'u64
@@ -395,6 +550,7 @@ proc appendScalar(ld: var LineDiscipline, width: uint8,
 
 proc popScalarBeforeCursor(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
+  breakKillChain(ld)
   if ld.editCursor == 0'u32:
     return
   let oldCursorCells = cursorCells(ld)
@@ -413,6 +569,7 @@ proc popScalarBeforeCursor(ld: var LineDiscipline, res: var LineFeedResult,
 
 proc deleteAtCursor(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
+  breakKillChain(ld)
   if ld.editCursor >= ld.editCount:
     return
   let oldCursorCells = cursorCells(ld)
@@ -426,6 +583,7 @@ proc deleteAtCursor(ld: var LineDiscipline, res: var LineFeedResult,
 
 proc moveCursorTo(ld: var LineDiscipline, newCursor: uint32,
     res: var LineFeedResult, echoOn: bool) =
+  breakKillChain(ld)
   if newCursor > ld.editCount or newCursor == ld.editCursor:
     return
   let oldCursorCells = cursorCells(ld)
@@ -451,6 +609,28 @@ proc cursorHome(ld: var LineDiscipline, res: var LineFeedResult,
 proc cursorEnd(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
   moveCursorTo(ld, ld.editCount, res, echoOn)
+
+proc wordLeft(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  breakKillChain(ld)
+  if ld.editCursor == 0'u32:
+    return
+  let target = wordStartBefore(ld, ld.editCursor)
+  if target == ld.editCursor:
+    return
+  moveCursorTo(ld, target, res, echoOn)
+  ld.audit.wordMoves = ld.audit.wordMoves + 1'u64
+
+proc wordRight(ld: var LineDiscipline, res: var LineFeedResult,
+    echoOn: bool) =
+  breakKillChain(ld)
+  if ld.editCursor >= ld.editCount:
+    return
+  let target = wordEndAfter(ld, ld.editCursor)
+  if target == ld.editCursor:
+    return
+  moveCursorTo(ld, target, res, echoOn)
+  ld.audit.wordMoves = ld.audit.wordMoves + 1'u64
 
 proc loadEditBytes(ld: var LineDiscipline, src: openArray[uint8], length: int,
     cursor: uint32) =
@@ -501,6 +681,7 @@ proc loadHistoryEntry(ld: var LineDiscipline, pos: uint32): bool =
 
 proc historyPrevious(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
+  breakKillChain(ld)
   if ld.historyCount == 0'u32:
     return
   let oldCursorCells = cursorCells(ld)
@@ -527,6 +708,7 @@ proc historyPrevious(ld: var LineDiscipline, res: var LineFeedResult,
 
 proc historyNext(ld: var LineDiscipline, res: var LineFeedResult,
     echoOn: bool) =
+  breakKillChain(ld)
   if ld.historyPos == 0'u32:
     return
   let oldCursorCells = cursorCells(ld)
@@ -569,10 +751,8 @@ proc appendAsciiPrintable(ld: var LineDiscipline, ch: uint8,
 proc processAsciiByte(ld: var LineDiscipline, ch: uint8, res: var LineFeedResult,
     echoOn: bool) =
   if ch == 27'u8: # ESC starts a bounded input escape sequence
+    resetEscape(ld)
     ld.escState = esEsc
-    ld.escParam = 0'u32
-    ld.escHasParam = false
-    ld.escParamOverflow = false
     return
   if ch == uint8(ord('\r')) or ch == uint8(ord('\n')):
     if echoOn:
@@ -660,13 +840,27 @@ proc handleEscapeByte(ld: var LineDiscipline, b: uint8,
     return false
   of esEsc:
     if b == uint8(ord('[')):
+      resetEscape(ld)
       ld.escState = esCsi
-      ld.escParam = 0'u32
-      ld.escHasParam = false
-      ld.escParamOverflow = false
       return true
     if b == 0x1B'u8:
       ld.audit.escapesIgnored = ld.audit.escapesIgnored + 1'u64
+      return true
+    if b == uint8(ord('b')) or b == uint8(ord('f')) or
+        b == uint8(ord('d')) or b == uint8(ord('y')):
+      let alt = b
+      resetEscape(ld)
+      case alt
+      of uint8(ord('b')):
+        wordLeft(ld, res, echoOn)
+      of uint8(ord('f')):
+        wordRight(ld, res, echoOn)
+      of uint8(ord('d')):
+        killWordAfterCursor(ld, res, echoOn)
+      of uint8(ord('y')):
+        yankPop(ld, res, echoOn)
+      else:
+        discard
       return true
     ld.audit.escapesIgnored = ld.audit.escapesIgnored + 1'u64
     resetEscape(ld)
@@ -676,37 +870,48 @@ proc handleEscapeByte(ld: var LineDiscipline, b: uint8,
       let final = b
       let hasParam = ld.escHasParam
       let param = ld.escParam
+      let hasParam2 = ld.escHasParam2
+      let param2 = ld.escParam2
       let overflow = ld.escParamOverflow
       resetEscape(ld)
       var recognized = true
-      case final
-      of uint8(ord('A')):
-        historyPrevious(ld, res, echoOn)
-      of uint8(ord('B')):
-        historyNext(ld, res, echoOn)
-      of uint8(ord('C')):
-        cursorRight(ld, res, echoOn)
-      of uint8(ord('D')):
-        cursorLeft(ld, res, echoOn)
-      of uint8(ord('H')):
-        cursorHome(ld, res, echoOn)
-      of uint8(ord('F')):
-        cursorEnd(ld, res, echoOn)
-      of uint8(ord('~')):
-        if hasParam and not overflow:
-          case param
-          of 1'u32, 7'u32:
-            cursorHome(ld, res, echoOn)
-          of 4'u32, 8'u32:
-            cursorEnd(ld, res, echoOn)
-          of 3'u32:
-            deleteAtCursor(ld, res, echoOn)
+      if overflow:
+        recognized = false
+      else:
+        case final
+        of uint8(ord('A')):
+          historyPrevious(ld, res, echoOn)
+        of uint8(ord('B')):
+          historyNext(ld, res, echoOn)
+        of uint8(ord('C')):
+          if hasParam2 and (param2 == 5'u32 or param2 == 3'u32):
+            wordRight(ld, res, echoOn)
+          else:
+            cursorRight(ld, res, echoOn)
+        of uint8(ord('D')):
+          if hasParam2 and (param2 == 5'u32 or param2 == 3'u32):
+            wordLeft(ld, res, echoOn)
+          else:
+            cursorLeft(ld, res, echoOn)
+        of uint8(ord('H')):
+          cursorHome(ld, res, echoOn)
+        of uint8(ord('F')):
+          cursorEnd(ld, res, echoOn)
+        of uint8(ord('~')):
+          if hasParam and not hasParam2:
+            case param
+            of 1'u32, 7'u32:
+              cursorHome(ld, res, echoOn)
+            of 4'u32, 8'u32:
+              cursorEnd(ld, res, echoOn)
+            of 3'u32:
+              deleteAtCursor(ld, res, echoOn)
+            else:
+              recognized = false
           else:
             recognized = false
         else:
           recognized = false
-      else:
-        recognized = false
       if not recognized:
         ld.audit.escapesIgnored = ld.audit.escapesIgnored + 1'u64
       return true
@@ -719,17 +924,32 @@ proc handleEscapeByte(ld: var LineDiscipline, b: uint8,
       ld.audit.escapesIgnored = ld.audit.escapesIgnored + 1'u64
       resetEscape(ld)
       return false
-    # Parameter/intermediate bytes (0x20..0x3F): accumulate digits only.
+    # Parameter/intermediate bytes (0x20..0x3F): up to two numeric params.
+    if b == uint8(ord(';')):
+      if ld.escInParam2 or ld.escParamOverflow:
+        ld.escParamOverflow = true
+      else:
+        ld.escInParam2 = true
+      return true
     if b >= uint8(ord('0')) and b <= uint8(ord('9')):
       let digit = uint32(b - uint8(ord('0')))
-      ld.escHasParam = true
       if not ld.escParamOverflow:
-        if ld.escParam > 999'u32:
-          ld.escParamOverflow = true
-        else:
-          ld.escParam = ld.escParam * 10'u32 + digit
-          if ld.escParam > 9999'u32:
+        if ld.escInParam2:
+          ld.escHasParam2 = true
+          if ld.escParam2 > 999'u32:
             ld.escParamOverflow = true
+          else:
+            ld.escParam2 = ld.escParam2 * 10'u32 + digit
+            if ld.escParam2 > 9999'u32:
+              ld.escParamOverflow = true
+        else:
+          ld.escHasParam = true
+          if ld.escParam > 999'u32:
+            ld.escParamOverflow = true
+          else:
+            ld.escParam = ld.escParam * 10'u32 + digit
+            if ld.escParam > 9999'u32:
+              ld.escParamOverflow = true
     else:
       ld.escParamOverflow = true
     return true
@@ -737,8 +957,9 @@ proc handleEscapeByte(ld: var LineDiscipline, b: uint8,
 proc lineFeed*(ld: var LineDiscipline, ch: uint8,
     res: var LineFeedResult) =
   ## Feed one raw input byte through the canonical line discipline. UTF-8
-  ## scalars are echoed as their original bytes; cursor keys edit the current
-  ## line with bounded redraw output; Up/Down browse command history.
+  ## scalars are echoed as their original bytes; cursor keys and Alt-B/F move
+  ## by scalar/word with bounded redraw; kills fill a bounded kill ring and
+  ## Ctrl-Y/Alt-Y yank/rotate it; Up/Down browse command history.
   res = LineFeedResult()
   if not lineIsCanonical(ld):
     return

@@ -301,17 +301,27 @@ The flags are load-bearing:
 - **Line discipline, termios, and terminal signals:** `src/line.nim` is a pure
   fixed-capacity canonical line discipline (`LineEditSize = 256`,
   `LineCookedSize = 256`, `LineEchoMax = 1024`, `LineHistoryEntries = 8`,
-  `LineHistorySize = 256`) with flags `TTY_ICANON = 1`, `TTY_ECHO = 2`,
+  `LineHistorySize = 256`, `LineKillRingEntries = 8`) with flags
+  `TTY_ICANON = 1`, `TTY_ECHO = 2`,
   `TTY_ISIG = 4` (mask 7, default canonical+echo+isig). Canonical input buffers
   until CR/LF, normalizes CR to NL, supports Backspace/DEL erase, Delete,
   Left/Right/Home/End cursor movement via `ESC [ A/B/C/D/H/F` and
-  `ESC [ 1/3/4/7/8 ~` plus Ctrl-A/B/E/F aliases, Ctrl-W whitespace-delimited
-  word erase before the cursor, Ctrl-U prefix kill from start to cursor,
-  Ctrl-K suffix kill from cursor to end, Ctrl-Y yank of the single bounded
-  last-kill buffer (`LineHistorySize` bytes; each kill replaces it and it
-  survives submission until `lineInit`), Ctrl-C discard + `^C\n` + SIGINT
-  event, Ctrl-Z discard + `^Z\n` + SIGTSTP event, and Ctrl-D EOF (empty line
-  yields a zero-length read; a non-empty line flushes without newline).
+  `ESC [ 1/3/4/7/8 ~` plus Ctrl-A/B/E/F aliases, whitespace-delimited word
+  motion via Alt-B/F (`ESC b/f`) and Ctrl-Left/Right (`CSI 1;5D/C`, also Alt
+  modifier `1;3`), Ctrl-W word erase before the cursor, Alt-D forward word kill
+  at the cursor, Ctrl-U prefix kill from start to cursor, Ctrl-K suffix kill
+  from cursor to end, and a bounded 8-entry kill ring (`LineHistorySize` bytes
+  per entry, surviving submission until `lineInit`). Every kill pushes a new
+  ring entry or coalesces into the newest entry when it follows a kill in the
+  same direction (backward kills prepend, forward kills append within the entry
+  bound); motion, editing, history, submission, and yank commands break the
+  chain. Ctrl-Y yanks the newest entry and records the inserted scalar range;
+  Alt-Y (`ESC y`) rotates through older ring entries by replacing only that
+  just-yanked range, wrapping to newest, and rejects an oversized replacement
+  all-or-nothing with an overflow count and no line change. Ctrl-C discard +
+  `^C\n` + SIGINT event, Ctrl-Z discard + `^Z\n` + SIGTSTP event, and Ctrl-D
+  EOF (empty line yields a zero-length read; a non-empty line flushes without
+  newline).
   Canonical input decodes UTF-8 incrementally through `Utf8Decoder`: each
   completed scalar is stored as canonical bytes with a per-scalar byte length,
   display width, and Unicode codepoint, and an `editCursor` scalar index
@@ -323,12 +333,14 @@ The flags are load-bearing:
   mid-line edits, mid-line/prefix kills, history recall, and yank emit a
   bounded full-line redraw that moves left with `\b`, reprints the new UTF-8
   bytes, blanks removed tail cells with spaces, and returns to the new cursor
-  column (`LineFeedResult.echo` holds up to 1024 bytes). Ctrl-Y rebuilds
-  scalar/width records from the kill buffer, inserts all-or-nothing at the
-  cursor (capacity overflow rejects the whole yank), and leaves history
-  browsing. A bounded canonical escape parser consumes supported CSI edit keys,
-  ignores unsupported/malformed sequences into `escapesIgnored` without
-  inserting payload bytes, replays a lone ESC's following key, and cancels on
+  column (`LineFeedResult.echo` holds up to 1024 bytes). Ctrl-Y and Alt-Y
+  rebuild scalar/width records from a kill-ring entry, insert or replace
+  all-or-nothing at the cursor/just-yanked range (capacity overflow rejects the
+  whole operation), and leave history browsing. A bounded canonical escape
+  parser consumes supported CSI edit keys with up to two numeric parameters
+  (`CSI 1;5D/C` word motion), recognizes Alt-B/F/D/Y without inserting their
+  payload, ignores unsupported/malformed/overflowed sequences into
+  `escapesIgnored`, replays an unknown lone ESC's following key, and cancels on
   control bytes so Enter/Ctrl-C are never swallowed; `ESC [ 3 ~` deletes the
   scalar at the cursor. A fixed 8-entry byte ring records each non-empty
   submitted line; Up/Down browse newest-first, save/restore the current draft
@@ -340,7 +352,8 @@ The flags are load-bearing:
   splitting it, and leaving canonical mode resets partial UTF-8 decoder and
   escape parser state. Audit counters track lines/bytesIn/bytesOut/erases/
   lineKills/interrupts/suspends/eofs/overflows/utf8Invalid/cursorMoves/
-  historyRecalls/escapesIgnored/wordErases/tailKills/yanks.
+  historyRecalls/escapesIgnored/wordErases/tailKills/yanks/wordMoves/
+  wordKills/killCoalesces/yankPops.
   `src/consoleinput.nim` exposes a byte hook:
   `src/tty.nim`'s `ttyInputByteHook` feeds canonical bytes to `lineFeed`
   directly in the input IRQ top half, queues echo bytes in a bounded 4096-byte

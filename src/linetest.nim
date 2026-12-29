@@ -55,6 +55,29 @@ proc expectEchoBytes(res: LineFeedResult, want: static string,
     if res.echo[int(i)] != uint8(ord(want[i])):
       fail(label)
 
+proc expectRedrawEcho(res: LineFeedResult, initialBs: uint32,
+    text: static string, blanks, trailingBs: uint32, label: string) =
+  let total = int(initialBs) + text.len + int(blanks) + int(trailingBs)
+  if res.echoLen != uint32(total):
+    fail(label)
+  var pos = 0
+  for i in 0 ..< int(initialBs):
+    if res.echo[pos] != 8'u8:
+      fail(label)
+    inc pos
+  for i in 0 ..< text.len:
+    if res.echo[pos] != uint8(ord(text[i])):
+      fail(label)
+    inc pos
+  for i in 0 ..< int(blanks):
+    if res.echo[pos] != 32'u8:
+      fail(label)
+    inc pos
+  for i in 0 ..< int(trailingBs):
+    if res.echo[pos] != 8'u8:
+      fail(label)
+    inc pos
+
 proc expectPeekString(ld: var LineDiscipline, want: static string,
     label: string) =
   var buf: array[LineCookedSize, uint8]
@@ -306,8 +329,8 @@ proc testCursorEditing(): LineAudit =
   # their payload; the following key/control still works.
   discard feed(ld, uint8(ord('a')))
   discard feed(ld, 27'u8)
-  res = feed(ld, uint8(ord('b')))
-  expectEchoChar(res, 'b', "lone ESC did not replay printable")
+  res = feed(ld, uint8(ord('q')))
+  expectEchoChar(res, 'q', "lone ESC did not replay printable")
   require(ld.audit.escapesIgnored == 1'u64, "lone ESC ignored audit mismatch")
   res = feedSeq(ld, "\x1b[2J")
   require(res.echoLen == 0'u32 and ld.audit.escapesIgnored == 2'u64,
@@ -321,7 +344,7 @@ proc testCursorEditing(): LineAudit =
   expectEchoBytes(res, "\n", "truncated CSI newline echo")
   require(ld.audit.escapesIgnored == 4'u64,
     "truncated CSI newline ignored audit mismatch")
-  expectPeekString(ld, "ab\n", "escape recovery line result")
+  expectPeekString(ld, "aq\n", "escape recovery line result")
 
   discard feed(ld, uint8(ord('x')))
   discard feed(ld, 27'u8)
@@ -400,43 +423,39 @@ proc testHistory(): LineAudit =
   discard feed(ld, uint8(ord('\n')))
   expectPeekString(ld, "tw\n", "history edited draft line result")
 
-  # History recall rebuilds UTF-8 scalar/width records so cursor editing works
-  # on the recalled line.
-  var utf8Ld: LineDiscipline
-  lineInit(utf8Ld)
-  discard feedSeq(utf8Ld, "A\xc3\xa9\n")
-  expectPeekString(utf8Ld, "A\xc3\xa9\n", "history UTF-8 submit")
-  res = feedSeq(utf8Ld, "\x1b[A")
-  expectEchoBytes(res, "A\xc3\xa9", "history UTF-8 Recall echo")
-  res = feedSeq(utf8Ld, "\x1b[D")
-  expectEchoBytes(res, "\x08\x08A\xc3\xa9\x08", "history UTF-8 Left echo")
-  res = feed(utf8Ld, uint8(ord('x')))
-  expectEchoBytes(res, "\x08Ax\xc3\xa9\x08", "history UTF-8 insert echo")
-  discard feed(utf8Ld, uint8(ord('\n')))
-  expectPeekString(utf8Ld, "Ax\xc3\xa9\n", "history UTF-8 edit line result")
+  result = ld.audit
 
-  # The bounded ring retains the newest 8 submitted lines.
-  var ringLd: LineDiscipline
-  lineInit(ringLd)
+proc testHistoryUtf8(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "A\xc3\xa9\n")
+  expectPeekString(ld, "A\xc3\xa9\n", "history UTF-8 submit")
+  var res = feedSeq(ld, "\x1b[A")
+  expectEchoBytes(res, "A\xc3\xa9", "history UTF-8 Recall echo")
+  res = feedSeq(ld, "\x1b[D")
+  expectEchoBytes(res, "\x08\x08A\xc3\xa9\x08", "history UTF-8 Left echo")
+  res = feed(ld, uint8(ord('x')))
+  expectEchoBytes(res, "\x08Ax\xc3\xa9\x08", "history UTF-8 insert echo")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "Ax\xc3\xa9\n", "history UTF-8 edit line result")
+  result = ld.audit
+
+proc testHistoryRing(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
   for i in 0 ..< 10:
-    discard feed(ringLd, uint8(ord('0') + uint8(i)))
-    discard feed(ringLd, uint8(ord('\n')))
-  res = feedSeq(ringLd, "\x1b[A")
+    discard feed(ld, uint8(ord('0') + uint8(i)))
+    discard feed(ld, uint8(ord('\n')))
+  var res = feedSeq(ld, "\x1b[A")
   expectEchoChar(res, '9', "history ring newest mismatch")
   for d in countdown(8, 2):
-    res = feedSeq(ringLd, "\x1b[A")
+    res = feedSeq(ld, "\x1b[A")
     require(res.echoLen == 2'u32 and res.echo[0] == 8'u8 and
         res.echo[1] == uint8(ord('0') + uint8(d)),
       "history ring older mismatch")
-  res = feedSeq(ringLd, "\x1b[A")
+  res = feedSeq(ld, "\x1b[A")
   require(res.echoLen == 0'u32, "history ring retained more than 8 entries")
   result = ld.audit
-  result.cursorMoves = result.cursorMoves + utf8Ld.audit.cursorMoves +
-    ringLd.audit.cursorMoves
-  result.historyRecalls = result.historyRecalls +
-    utf8Ld.audit.historyRecalls + ringLd.audit.historyRecalls
-  result.escapesIgnored = result.escapesIgnored +
-    utf8Ld.audit.escapesIgnored + ringLd.audit.escapesIgnored
 
 proc testKillAndYank(): LineAudit =
   var ld: LineDiscipline
@@ -539,40 +558,271 @@ proc testKillAndYank(): LineAudit =
   require(res.echoLen == 0'u32, "Down after browse kill was not silent")
   discard feed(ld, uint8(ord('\n')))
 
-  # Empty kill buffer is a no-op; an overflowed yank inserts nothing and does
+  result = ld.audit
+
+proc testKillYankEdges(): LineAudit =
+  # Empty kill ring is a no-op; an overflowed yank inserts nothing and does
   # not count as a yank.
-  var edge: LineDiscipline
-  lineInit(edge)
-  discard feed(edge, uint8(ord('x')))
-  res = feed(edge, 25'u8)
-  require(res.echoLen == 0'u32 and edge.audit.yanks == 0'u64 and
-      edge.audit.overflows == 0'u64, "empty kill buffer yank changed state")
-  discard feed(edge, uint8(ord('\n')))
-  expectPeekString(edge, "x\n", "empty yank line result")
-  discard feedSeq(edge, "hello")
-  res = feed(edge, 21'u8)
-  require(res.eraseBackspaces == 5'u32, "kill buffer setup Ctrl-U mismatch")
+  var ld: LineDiscipline
+  lineInit(ld)
+  var res = feedSeq(ld, "\x1by")
+  require(res.echoLen == 0'u32 and ld.audit.yankPops == 0'u64,
+    "Alt-Y without yank changed state")
+  discard feed(ld, uint8(ord('x')))
+  res = feed(ld, 25'u8)
+  require(res.echoLen == 0'u32 and ld.audit.yanks == 0'u64 and
+      ld.audit.overflows == 0'u64, "empty kill ring yank changed state")
+  discard feed(ld, uint8(ord('\n')))
+  expectPeekString(ld, "x\n", "empty yank line result")
+  discard feedSeq(ld, "hello")
+  res = feed(ld, 21'u8)
+  require(res.eraseBackspaces == 5'u32, "kill ring setup Ctrl-U mismatch")
   for i in 0 ..< 252:
-    discard feed(edge, uint8(ord('a')))
-  let overBefore = edge.audit.overflows
-  res = feed(edge, 25'u8)
+    discard feed(ld, uint8(ord('a')))
+  let overBefore = ld.audit.overflows
+  res = feed(ld, 25'u8)
   require(res.echoLen == 0'u32 and res.eraseBackspaces == 0'u32 and
-      edge.audit.overflows == overBefore + 1'u64 and edge.audit.yanks == 0'u64,
+      ld.audit.overflows == overBefore + 1'u64 and ld.audit.yanks == 0'u64,
     "overflowed yank not rejected whole")
-  discard feed(edge, uint8(ord('\n')))
+  discard feed(ld, uint8(ord('\n')))
   var bigBuf: array[LineCookedSize, uint8]
   var got = 0'u64
   var event = 0'u64
-  require(linePeek(edge, addr bigBuf[0], uint64(sizeof(bigBuf)), got, event) and
+  require(linePeek(ld, addr bigBuf[0], uint64(sizeof(bigBuf)), got, event) and
       got == 253'u64, "overflowed yank line was not preserved")
   for i in 0 ..< 252:
     require(bigBuf[i] == uint8(ord('a')), "overflowed yank corrupted line")
   require(bigBuf[252] == uint8(ord('\n')), "overflowed yank newline missing")
-  lineConsume(edge, got)
+  lineConsume(ld, got)
   result = ld.audit
-  result.wordErases = result.wordErases + edge.audit.wordErases
-  result.tailKills = result.tailKills + edge.audit.tailKills
-  result.yanks = result.yanks + edge.audit.yanks
+
+proc testWordMotion(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "one two three")
+
+  var res = feedSeq(ld, "\x1bb")
+  expectRedrawEcho(res, 13'u32, "one two three", 0'u32, 5'u32,
+    "Alt-B three redraw echo")
+  require(ld.audit.cursorMoves == 1'u64 and ld.audit.wordMoves == 1'u64,
+    "Alt-B first move audit mismatch")
+  res = feedSeq(ld, "\x1bb")
+  expectRedrawEcho(res, 8'u32, "one two three", 0'u32, 9'u32,
+    "Alt-B two redraw echo")
+  require(ld.audit.cursorMoves == 2'u64 and ld.audit.wordMoves == 2'u64,
+    "Alt-B second move audit mismatch")
+  res = feedSeq(ld, "\x1bf")
+  expectRedrawEcho(res, 4'u32, "one two three", 0'u32, 6'u32,
+    "Alt-F two redraw echo")
+  res = feedSeq(ld, "\x1bf")
+  expectRedrawEcho(res, 7'u32, "one two three", 0'u32, 0'u32,
+    "Alt-F three redraw echo")
+  res = feedSeq(ld, "\x1bf")
+  require(res.echoLen == 0'u32 and ld.audit.cursorMoves == 4'u64 and
+      ld.audit.wordMoves == 4'u64, "Alt-F at end was not a no-op")
+  res = feedSeq(ld, "\x1b[1;5D")
+  expectRedrawEcho(res, 13'u32, "one two three", 0'u32, 5'u32,
+    "Ctrl-Left redraw echo")
+  res = feedSeq(ld, "\x1b[1;5C")
+  expectRedrawEcho(res, 8'u32, "one two three", 0'u32, 0'u32,
+    "Ctrl-Right redraw echo")
+  require(ld.audit.cursorMoves == 6'u64 and ld.audit.wordMoves == 6'u64,
+    "Ctrl-Left/Right move audit mismatch")
+
+  discard feedSeq(ld, "\x1b[H")
+  res = feedSeq(ld, "\x1b[1;5D")
+  require(res.echoLen == 0'u32 and ld.audit.wordMoves == 6'u64,
+    "Ctrl-Left at start was not a no-op")
+  res = feedSeq(ld, "\x1b[1;5C")
+  expectRedrawEcho(res, 0'u32, "one two three", 0'u32, 10'u32,
+    "Ctrl-Right from start redraw echo")
+  require(ld.audit.wordMoves == 7'u64, "Ctrl-Right word move audit mismatch")
+  res = feedSeq(ld, "\x1bb")
+  expectRedrawEcho(res, 3'u32, "one two three", 0'u32, 13'u32,
+    "Alt-B to start redraw echo")
+  require(ld.audit.wordMoves == 8'u64, "Alt-B to start audit mismatch")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "one two three\n", "word motion line result")
+
+  # Wide scalars use display cells for redraw while word boundaries stay scalar
+  # runs.
+  discard feedSeq(ld, "A\xe4\xb8\xadB")
+  res = feedSeq(ld, "\x1bb")
+  expectRedrawEcho(res, 4'u32, "A\xe4\xb8\xadB", 0'u32, 4'u32,
+    "wide Alt-B redraw echo")
+  require(ld.audit.wordMoves == 9'u64, "wide Alt-B audit mismatch")
+  res = feedSeq(ld, "\x1bf")
+  expectRedrawEcho(res, 0'u32, "A\xe4\xb8\xadB", 0'u32, 0'u32,
+    "wide Alt-F redraw echo")
+  require(ld.audit.wordMoves == 10'u64, "wide Alt-F audit mismatch")
+  res = feed(ld, 21'u8)
+  require(res.eraseBackspaces == 4'u32, "wide word line cleanup Ctrl-U mismatch")
+  result = ld.audit
+
+proc testWordKillAndCoalescing(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "one two three")
+  discard feedSeq(ld, "\x1b[H")
+
+  var res = feedSeq(ld, "\x1bd")
+  expectRedrawEcho(res, 0'u32, " two three", 3'u32, 13'u32,
+    "Alt-D one redraw echo")
+  require(ld.audit.wordKills == 1'u64, "first Alt-D audit mismatch")
+  res = feedSeq(ld, "\x1bd")
+  expectRedrawEcho(res, 0'u32, " three", 4'u32, 10'u32,
+    "Alt-D two redraw echo")
+  require(ld.audit.wordKills == 2'u64 and ld.audit.killCoalesces == 1'u64,
+    "second Alt-D coalesce audit mismatch")
+  res = feed(ld, 25'u8)
+  expectRedrawEcho(res, 0'u32, "one two three", 0'u32, 6'u32,
+    "coalesced forward Ctrl-Y redraw echo")
+  require(ld.audit.yanks == 1'u64, "coalesced forward Ctrl-Y audit mismatch")
+  res = feedSeq(ld, "\x1by")
+  require(res.echoLen == 0'u32 and ld.audit.yankPops == 0'u64,
+    "one-entry Alt-Y was not a no-op")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "one two three\n", "forward coalesce line result")
+
+  # Backward kills prepend into the newest entry; yanking at the cursor
+  # restores the phrase in order.
+  discard feedSeq(ld, "one two three")
+  res = feed(ld, 23'u8)
+  require(res.eraseBackspaces == 5'u32 and res.echoLen == 0'u32,
+    "backward coalesce first Ctrl-W echo mismatch")
+  res = feed(ld, 23'u8)
+  require(res.eraseBackspaces == 4'u32 and res.echoLen == 0'u32,
+    "backward coalesce second Ctrl-W echo mismatch")
+  require(ld.audit.wordErases == 2'u64 and ld.audit.killCoalesces == 2'u64,
+    "backward coalesce audit mismatch")
+  res = feed(ld, 25'u8)
+  expectRedrawEcho(res, 4'u32, "one two three", 0'u32, 0'u32,
+    "coalesced backward Ctrl-Y redraw echo")
+  require(ld.audit.yanks == 2'u64, "coalesced backward Ctrl-Y audit mismatch")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "one two three\n", "backward coalesce line result")
+  result = ld.audit
+
+proc testKillRingAndYankPop(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  discard feedSeq(ld, "gamma")
+  discard feed(ld, 21'u8)
+  discard feedSeq(ld, "beta")
+  discard feed(ld, 21'u8)
+  discard feedSeq(ld, "alpha")
+  discard feed(ld, 21'u8)
+
+  # The ring holds gamma, beta (older), alpha (newest). Ctrl-Y inserts the
+  # newest and Alt-Y replaces only that inserted range with older entries,
+  # wrapping back to newest.
+  discard feedSeq(ld, "x")
+  var res = feed(ld, 25'u8)
+  expectRedrawEcho(res, 1'u32, "xalpha", 0'u32, 0'u32,
+    "kill ring Ctrl-Y redraw echo")
+  require(ld.audit.yanks == 1'u64, "kill ring Ctrl-Y audit mismatch")
+  res = feedSeq(ld, "\x1by")
+  expectRedrawEcho(res, 6'u32, "xbeta", 1'u32, 1'u32,
+    "Alt-Y beta redraw echo")
+  res = feedSeq(ld, "\x1by")
+  expectRedrawEcho(res, 5'u32, "xgamma", 0'u32, 0'u32,
+    "Alt-Y gamma redraw echo")
+  res = feedSeq(ld, "\x1by")
+  expectRedrawEcho(res, 6'u32, "xalpha", 0'u32, 0'u32,
+    "Alt-Y wrap alpha redraw echo")
+  require(ld.audit.yankPops == 3'u64, "Alt-Y pop audit mismatch")
+
+  # Typing breaks the yank sequence, so Alt-Y no longer replaces anything.
+  discard feedSeq(ld, "z")
+  res = feedSeq(ld, "\x1by")
+  require(res.echoLen == 0'u32 and ld.audit.yankPops == 3'u64,
+    "Alt-Y after typing was not a no-op")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "xalphaz\n", "kill ring active line result")
+
+  # Yanking mid-line leaves the suffix intact while Alt-Y replaces only the
+  # yanked prefix.
+  discard feedSeq(ld, "cd")
+  discard feedSeq(ld, "\x1b[H")
+  res = feed(ld, 25'u8)
+  expectRedrawEcho(res, 0'u32, "alphacd", 0'u32, 2'u32,
+    "mid-line Ctrl-Y redraw echo")
+  res = feedSeq(ld, "\x1by")
+  expectRedrawEcho(res, 5'u32, "betacd", 1'u32, 3'u32,
+    "mid-line Alt-Y redraw echo")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "betacd\n", "mid-line yank-pop line result")
+
+  # A cursor move breaks kill coalescing, so each kill becomes its own entry.
+  discard feedSeq(ld, "a b")
+  discard feed(ld, 23'u8)
+  discard feed(ld, 2'u8)
+  discard feed(ld, 23'u8)
+  res = feed(ld, 25'u8)
+  require(res.echoLen > 0'u32, "motion-separated Ctrl-Y did not echo")
+  discard feedSeq(ld, "\n")
+  expectPeekString(ld, "a \n", "motion break coalescing line result")
+  result = ld.audit
+
+proc testKillRingBound(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  for i in 0 ..< 9:
+    let ch = uint8(ord('1') + uint8(i))
+    discard feed(ld, ch)
+    discard feed(ld, 21'u8)
+
+  # Entry '1' is the oldest and was dropped; the ring keeps '9'..'2'.
+  discard feedSeq(ld, "x")
+  var res = feed(ld, 25'u8)
+  expectRedrawEcho(res, 1'u32, "x9", 0'u32, 0'u32,
+    "bounded ring newest Ctrl-Y echo")
+  for d in countdown(8, 2):
+    res = feedSeq(ld, "\x1by")
+    var want: array[2, uint8]
+    want[0] = uint8(ord('x'))
+    want[1] = uint8(ord('0') + uint8(d))
+    if res.echoLen != 4'u32 or res.echo[0] != 8'u8 or
+        res.echo[1] != 8'u8 or res.echo[2] != want[0] or
+        res.echo[3] != want[1]:
+      fail("bounded ring Alt-Y echo")
+  res = feedSeq(ld, "\x1by")
+  expectRedrawEcho(res, 2'u32, "x9", 0'u32, 0'u32,
+    "bounded ring wrap Ctrl-Y echo")
+  require(ld.audit.yankPops == 8'u64, "bounded ring yank-pop audit mismatch")
+  result = ld.audit
+
+proc testYankPopOverflow(): LineAudit =
+  var ld: LineDiscipline
+  lineInit(ld)
+  for i in 0 ..< 250:
+    discard feed(ld, uint8(ord('a')))
+  discard feed(ld, 21'u8)
+  discard feedSeq(ld, "hi")
+  discard feed(ld, 21'u8)
+  for i in 0 ..< 252:
+    discard feed(ld, uint8(ord('x')))
+  var res = feed(ld, 25'u8)
+  require(res.echoLen > 0'u32 and ld.audit.yanks == 1'u64,
+    "yank-pop overflow setup Ctrl-Y mismatch")
+  let overBefore = ld.audit.overflows
+  res = feedSeq(ld, "\x1by")
+  require(res.echoLen == 0'u32 and res.eraseBackspaces == 0'u32 and
+      ld.audit.overflows == overBefore + 1'u64 and ld.audit.yankPops == 0'u64,
+    "overflowed yank-pop not rejected whole")
+  discard feed(ld, uint8(ord('\n')))
+  var bigBuf: array[LineCookedSize, uint8]
+  var got = 0'u64
+  var event = 0'u64
+  require(linePeek(ld, addr bigBuf[0], uint64(sizeof(bigBuf)), got, event) and
+      got == 255'u64, "overflowed yank-pop line length mismatch")
+  for i in 0 ..< 252:
+    require(bigBuf[i] == uint8(ord('x')), "overflowed yank-pop corrupted line")
+  require(bigBuf[252] == uint8(ord('h')) and bigBuf[253] == uint8(ord('i')) and
+      bigBuf[254] == uint8(ord('\n')),
+    "overflowed yank-pop did not preserve old yank")
+  lineConsume(ld, got)
+  result = ld.audit
 
 proc testUtf8Editing(): LineAudit =
   var ld: LineDiscipline
@@ -750,6 +1000,10 @@ proc addAudit(sum: var LineAudit, part: LineAudit) =
   sum.wordErases = sum.wordErases + part.wordErases
   sum.tailKills = sum.tailKills + part.tailKills
   sum.yanks = sum.yanks + part.yanks
+  sum.wordMoves = sum.wordMoves + part.wordMoves
+  sum.wordKills = sum.wordKills + part.wordKills
+  sum.killCoalesces = sum.killCoalesces + part.killCoalesces
+  sum.yankPops = sum.yankPops + part.yankPops
 
 proc testModel(): LineAudit =
   addAudit(result, testCanonicalBasics())
@@ -758,7 +1012,15 @@ proc testModel(): LineAudit =
   addAudit(result, testUtf8Editing())
   addAudit(result, testCursorEditing())
   addAudit(result, testHistory())
+  addAudit(result, testHistoryUtf8())
+  addAudit(result, testHistoryRing())
   addAudit(result, testKillAndYank())
+  addAudit(result, testKillYankEdges())
+  addAudit(result, testWordMotion())
+  addAudit(result, testWordKillAndCoalescing())
+  addAudit(result, testKillRingAndYankPop())
+  addAudit(result, testKillRingBound())
+  addAudit(result, testYankPopOverflow())
   discard serial.writeString("TTY: model ok\n")
 
 proc waitAndReap(id: TaskId): uint64 =
@@ -834,8 +1096,16 @@ proc runPositive() =
     "model word erase audit did not advance")
   require(modelAudit.tailKills >= 1'u64,
     "model tail kill audit did not advance")
-  require(modelAudit.yanks >= 3'u64,
+  require(modelAudit.yanks >= 5'u64,
     "model yank audit did not advance")
+  require(modelAudit.wordMoves >= 10'u64,
+    "model word move audit did not advance")
+  require(modelAudit.wordKills >= 2'u64,
+    "model word kill audit did not advance")
+  require(modelAudit.killCoalesces >= 2'u64,
+    "model kill coalesce audit did not advance")
+  require(modelAudit.yankPops >= 8'u64,
+    "model yank pop audit did not advance")
   require(taskCount() == 1, "tty test left tasks behind")
   require(fsOpenHandleCount() == 0 and fsOpenDescriptionCount() == 0,
     "tty test leaked descriptors")
@@ -869,6 +1139,14 @@ proc runPositive() =
   writeU64(modelAudit.tailKills)
   discard serial.writeString(" yanks=")
   writeU64(modelAudit.yanks)
+  discard serial.writeString(" wordMoves=")
+  writeU64(modelAudit.wordMoves)
+  discard serial.writeString(" wordKills=")
+  writeU64(modelAudit.wordKills)
+  discard serial.writeString(" killCoalesces=")
+  writeU64(modelAudit.killCoalesces)
+  discard serial.writeString(" yankPops=")
+  writeU64(modelAudit.yankPops)
   discard serial.writeString("\n")
   discard serial.writeString("KATANA: TTY OK\n")
   katanaHalt()
