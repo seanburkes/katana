@@ -330,6 +330,10 @@ test-fs2:
 test-journal:
     @tools/boot/test-journal.sh
 
+# Build and boot KATFS2 block-cache model + VFS self-test.
+test-cache:
+    @tools/boot/test-cache.sh
+
 # Build and boot rename/rmdir namespace self-test (two boots, same disk).
 test-namespace:
     @tools/boot/test-namespace.sh

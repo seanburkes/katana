@@ -41,6 +41,7 @@ import ./fstest
 import ./shelltest
 import ./fs2test
 import ./journaltest
+import ./cachetest
 import ./nametest
 import ./linktest
 import ./hardlinktest
@@ -220,6 +221,11 @@ proc kmain() {.exportc, cdecl.} =
   let journalTest = journalTestVariant()
   if journalTest >= 0:
     runJournalTest()
+    katanaHalt()
+
+  let cacheTest = cacheTestVariant()
+  if cacheTest >= 0:
+    runCacheTest()
     katanaHalt()
 
   let nameTest = nameTestVariant()

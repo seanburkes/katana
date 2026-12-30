@@ -5,6 +5,7 @@
 ## writes so a crash can be recovered idempotently on the next mount.
 
 import ./blockdev
+import ./blockcache
 import ./virtioblk
 import ./timer
 
@@ -136,6 +137,11 @@ type
     journalReplays*: uint64
     journalRecoveredSectors*: uint64
     journalErrors*: uint64
+    cacheHits*: uint64
+    cacheMisses*: uint64
+    cacheWritebacks*: uint64
+    cacheEvictions*: uint64
+    cacheFlushes*: uint64
     ioErrors*: uint64
     usedBlocks*: uint64
     freeBlocks*: uint64
@@ -149,6 +155,7 @@ type
 
 var
   dataDev: VirtioBlkDevice
+  sectorCache: BlockCache
   mountedValue = false
   superBuf: array[Fs2SectorSize, uint8]
   entryBuf: array[Fs2MaxEntries * Fs2EntrySize, uint8]
@@ -190,6 +197,32 @@ var
   journalErrorCountValue {.volatile.}: uint64 = 0
   ioErrorCountValue {.volatile.}: uint64 = 0
   usedBlocksValue {.volatile.}: uint64 = 0
+
+proc cacheReadBackend(ctx: pointer, sector: uint64,
+    dst: ptr uint8): bool {.nimcall.} =
+  discard ctx
+  blockdevReadSector(dataDev, sector, dst) == bdOk
+
+proc cacheWriteBackend(ctx: pointer, sector: uint64,
+    src: ptr uint8): bool {.nimcall.} =
+  discard ctx
+  blockdevWriteSector(dataDev, sector, src) == bdOk
+
+proc cacheReadSector(dev: var VirtioBlkDevice, sector: uint64,
+    buf: pointer): BlockDevError =
+  discard dev
+  if cacheRead(sectorCache, sector, cast[ptr uint8](buf)):
+    bdOk
+  else:
+    bdIoFailed
+
+proc cacheWriteSector(dev: var VirtioBlkDevice, sector: uint64,
+    buf: pointer): BlockDevError =
+  discard dev
+  if cacheWrite(sectorCache, sector, cast[ptr uint8](buf)):
+    bdOk
+  else:
+    bdIoFailed
 
 proc byteAt(buf: ptr uint8, off: int): uint8 {.inline.} =
   cast[ptr UncheckedArray[uint8]](buf)[off]
@@ -631,6 +664,9 @@ const JournalMagicBytes = [uint8(ord('K')), uint8(ord('A')),
   uint8(ord('L')), uint8(ord('1'))]
 
 proc flushDevice(): Fs2Error =
+  if not cacheFlush(sectorCache):
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2IoError
   if blockdevFlush(dataDev) != bdOk:
     ioErrorCountValue = ioErrorCountValue + 1'u64
     return f2FlushFailed
@@ -640,7 +676,7 @@ proc flushDevice(): Fs2Error =
 proc clearJournalHeaderSector(): Fs2Error =
   for i in 0 ..< Fs2SectorSize:
     ioBuf[i] = 0'u8
-  if blockdevWriteSector(dataDev, JournalHeaderSector, addr ioBuf[0]) != bdOk:
+  if cacheWriteSector(dataDev, JournalHeaderSector, addr ioBuf[0]) != bdOk:
     ioErrorCountValue = ioErrorCountValue + 1'u64
     return f2IoError
   f2Ok
@@ -653,7 +689,7 @@ proc writeJournalHeader(count: int, checksum: uint64): Fs2Error =
   wr32(addr ioBuf[0], JournalHeaderVersionOffset, JournalVersion)
   wr32(addr ioBuf[0], JournalHeaderCountOffset, uint32(count))
   wr64(addr ioBuf[0], JournalHeaderChecksumOffset, checksum)
-  if blockdevWriteSector(dataDev, JournalHeaderSector, addr ioBuf[0]) != bdOk:
+  if cacheWriteSector(dataDev, JournalHeaderSector, addr ioBuf[0]) != bdOk:
     ioErrorCountValue = ioErrorCountValue + 1'u64
     return f2IoError
   f2Ok
@@ -696,7 +732,7 @@ proc txnWriteSector(target: uint64, src: ptr uint8): Fs2Error =
     slot = txnEntryCount
     txnTargets[slot] = target
     inc txnEntryCount
-  if blockdevWriteSector(dataDev, JournalPayloadStartSector + uint64(slot),
+  if cacheWriteSector(dataDev, JournalPayloadStartSector + uint64(slot),
       src) != bdOk:
     ioErrorCountValue = ioErrorCountValue + 1'u64
     abortJournalTxn()
@@ -707,12 +743,12 @@ proc txnReadSector(target: uint64, dst: ptr uint8): Fs2Error =
   if txnActive:
     for i in 0 ..< txnEntryCount:
       if txnTargets[i] == target:
-        if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+        if cacheReadSector(dataDev, JournalPayloadStartSector + uint64(i),
             dst) != bdOk:
           ioErrorCountValue = ioErrorCountValue + 1'u64
           return f2IoError
         return f2Ok
-  if blockdevReadSector(dataDev, target, dst) != bdOk:
+  if cacheReadSector(dataDev, target, dst) != bdOk:
     ioErrorCountValue = ioErrorCountValue + 1'u64
     return f2IoError
   f2Ok
@@ -723,7 +759,7 @@ proc journalChecksum(count: int, outChecksum: var uint64): Fs2Error =
     let target = txnTargets[i]
     for b in 0 ..< 8:
       h = checksumByte(h, uint8((target shr (b * 8)) and 0xFF'u64))
-    if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+    if cacheReadSector(dataDev, JournalPayloadStartSector + uint64(i),
         addr ioBuf[0]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       return f2IoError
@@ -742,7 +778,7 @@ proc commitJournalTxn(): Fs2Error =
   for i in 0 ..< count:
     wr64(addr journalDescBuf[0], uint64(i * 8), txnTargets[i])
   for s in 0'u64 ..< JournalDescriptorSectors:
-    if blockdevWriteSector(dataDev, JournalDescriptorStartSector + s,
+    if cacheWriteSector(dataDev, JournalDescriptorStartSector + s,
         addr journalDescBuf[int(s) * Fs2SectorSize]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       abortJournalTxn()
@@ -775,13 +811,13 @@ proc commitJournalTxn(): Fs2Error =
     mountedValue = false
     return f2IoError
   for i in 0 ..< count:
-    if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+    if cacheReadSector(dataDev, JournalPayloadStartSector + uint64(i),
         addr ioBuf[0]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       abortJournalTxn()
       mountedValue = false
       return f2IoError
-    if blockdevWriteSector(dataDev, txnTargets[i], addr ioBuf[0]) != bdOk:
+    if cacheWriteSector(dataDev, txnTargets[i], addr ioBuf[0]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       abortJournalTxn()
       mountedValue = false
@@ -830,7 +866,7 @@ proc fs2SetCrashInjection*(point: Fs2CrashPoint, countdown: int = 1) =
   crashCountdownValue = if countdown < 1: 1 else: countdown
 
 proc recoverJournal(): Fs2Error =
-  if blockdevReadSector(dataDev, JournalHeaderSector,
+  if cacheReadSector(dataDev, JournalHeaderSector,
       addr journalHeaderBuf[0]) != bdOk:
     ioErrorCountValue = ioErrorCountValue + 1'u64
     return f2IoError
@@ -855,7 +891,7 @@ proc recoverJournal(): Fs2Error =
       journalErrorCountValue = journalErrorCountValue + 1'u64
       return f2BadJournal
   for s in 0'u64 ..< JournalDescriptorSectors:
-    if blockdevReadSector(dataDev, JournalDescriptorStartSector + s,
+    if cacheReadSector(dataDev, JournalDescriptorStartSector + s,
         addr journalDescBuf[int(s) * Fs2SectorSize]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       return f2IoError
@@ -874,7 +910,7 @@ proc recoverJournal(): Fs2Error =
     let target = txnTargets[i]
     for b in 0 ..< 8:
       h = checksumByte(h, uint8((target shr (b * 8)) and 0xFF'u64))
-    if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+    if cacheReadSector(dataDev, JournalPayloadStartSector + uint64(i),
         addr ioBuf[0]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       return f2IoError
@@ -884,11 +920,11 @@ proc recoverJournal(): Fs2Error =
     journalErrorCountValue = journalErrorCountValue + 1'u64
     return f2BadJournal
   for i in 0 ..< count:
-    if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+    if cacheReadSector(dataDev, JournalPayloadStartSector + uint64(i),
         addr ioBuf[0]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       return f2IoError
-    if blockdevWriteSector(dataDev, txnTargets[i], addr ioBuf[0]) != bdOk:
+    if cacheWriteSector(dataDev, txnTargets[i], addr ioBuf[0]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       return f2IoError
   let ferr = flushDevice()
@@ -907,7 +943,7 @@ proc recoverJournal(): Fs2Error =
   f2Ok
 
 proc fs2JournalCleanForTest*(): bool =
-  if blockdevReadSector(dataDev, JournalHeaderSector,
+  if cacheReadSector(dataDev, JournalHeaderSector,
       addr journalHeaderBuf[0]) != bdOk:
     return false
   journalHeaderIsZero(addr journalHeaderBuf[0])
@@ -917,7 +953,7 @@ proc loadSectors(start: uint64, count: uint64, dst: pointer): Fs2Error =
   for s in 0'u64 ..< count:
     for k in 0 ..< Fs2SectorSize:
       ioBuf[k] = 0'u8
-    if blockdevReadSector(dataDev, start + s, addr ioBuf[0]) != bdOk:
+    if cacheReadSector(dataDev, start + s, addr ioBuf[0]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       return f2IoError
     for k in 0 ..< Fs2SectorSize:
@@ -932,6 +968,7 @@ proc fs2Mount*(): Fs2Error =
     return f2NoDevice
   if derr != bdOk:
     return f2InitFailed
+  cacheInit(sectorCache, nil, cacheReadBackend, cacheWriteBackend)
   var err = loadSectors(0'u64, 1'u64, addr superBuf[0])
   if err != f2Ok:
     return err
@@ -1359,7 +1396,7 @@ proc fs2ReadEntry*(index: int, offset: uint64, dst: ptr uint8,
     let inSec = int(fileOff mod uint64(Fs2SectorSize))
     let chunk = min(n - copied, uint64(Fs2SectorSize - inSec))
     let sec = entryExtentStartRaw(idx) + sectorOff
-    if blockdevReadSector(dataDev, sec, addr ioBuf[0]) != bdOk:
+    if cacheReadSector(dataDev, sec, addr ioBuf[0]) != bdOk:
       ioErrorCountValue = ioErrorCountValue + 1'u64
       return f2IoError
     for b in 0 ..< int(chunk):
@@ -1727,7 +1764,7 @@ proc fs2ReadSymlink*(index: int, dst: ptr uint8, maxLen: uint64,
   if dst.isNil:
     return f2BadHandle
   let start = entryExtentStartRaw(index)
-  if blockdevReadSector(dataDev, start, addr ioBuf[0]) != bdOk:
+  if cacheReadSector(dataDev, start, addr ioBuf[0]) != bdOk:
     ioErrorCountValue = ioErrorCountValue + 1'u64
     return f2IoError
   var n = maxLen
@@ -1834,6 +1871,12 @@ proc fs2Audit*(): Fs2Audit =
   result.journalReplays = journalReplayCountValue
   result.journalRecoveredSectors = journalRecoveredSectorCountValue
   result.journalErrors = journalErrorCountValue
+  let cache = cacheStats(sectorCache)
+  result.cacheHits = cache.hits
+  result.cacheMisses = cache.misses
+  result.cacheWritebacks = cache.writebacks
+  result.cacheEvictions = cache.evictions
+  result.cacheFlushes = cache.flushes
   result.ioErrors = ioErrorCountValue
   result.usedBlocks = usedBlocksValue
   result.freeBlocks = DataSectors - usedBlocksValue
