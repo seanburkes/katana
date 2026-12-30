@@ -28,6 +28,34 @@ _start:
     fnstsw %ax
     testw %ax, %ax
     jne .Lchild_bad
+    /* If CPUID advertises XSAVE+OSXSAVE+AVX, the fresh image must also have
+     * zero YMM upper halves (exec reset must clear the wider AVX state). */
+    pushq %rbx
+    movl $1, %eax
+    xorl %ecx, %ecx
+    cpuid
+    movl %ecx, %eax
+    popq %rbx
+    andl $0x1C000000, %eax
+    cmpl $0x1C000000, %eax
+    jne .Lchild_avx_skip
+    subq $64, %rsp
+    vmovdqu %ymm0, 0(%rsp)
+    movq 0(%rsp), %rax
+    orq 8(%rsp), %rax
+    orq 16(%rsp), %rax
+    orq 24(%rsp), %rax
+    testq %rax, %rax
+    jne .Lchild_bad_avx_restore
+    vmovdqu %ymm1, 0(%rsp)
+    movq 0(%rsp), %rax
+    orq 8(%rsp), %rax
+    orq 16(%rsp), %rax
+    orq 24(%rsp), %rax
+    testq %rax, %rax
+    jne .Lchild_bad_avx_restore
+    addq $64, %rsp
+.Lchild_avx_skip:
     cmpq $0, child_bss(%rip)
     jne .Lchild_bad
     cmpq $0, child_bss+8(%rip)
@@ -52,6 +80,9 @@ _start:
     movl $SYS_EXIT, %eax
     movl $42, %edi
     int $0x80
+.Lchild_bad_avx_restore:
+    addq $64, %rsp
+    jmp .Lchild_bad
 .Lchild_bad_restore:
     addq $16, %rsp
 .Lchild_bad:

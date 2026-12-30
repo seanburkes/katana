@@ -180,7 +180,7 @@ proc runPositive() =
   if not fpuInitialized():
     fpuFail("FPU state support was not initialized")
   if not fpuPolicyOk():
-    fpuFail("FPU FXSAVE/SSE policy is not enabled")
+    fpuFail("FPU state policy is not enabled")
   if not taskAllStackCanariesIntact():
     fpuFail("stack canary corrupt before FPU test")
   if currentAddressSpaceRoot() != pagingRootPhys():
@@ -197,7 +197,12 @@ proc runPositive() =
     fpuFail("stack canary corrupt after FPU test")
   if tssRsp0() != 0'u64:
     fpuFail("TSS rsp0 not cleared after FPU test")
-  discard serial.writeString("FPU: summary mode=fxsave preemptSwitches=")
+  discard serial.writeString("FPU: summary mode=")
+  if fpuMode() == fmXsave:
+    discard serial.writeString("xsave")
+  else:
+    discard serial.writeString("fxsave")
+  discard serial.writeString(" preemptSwitches=")
   writeU64(observedPreemptSwitches)
   discard serial.writeString("\n")
   discard serial.writeString("KATANA: FPU OK\n")

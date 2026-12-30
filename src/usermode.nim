@@ -245,6 +245,12 @@ var
   katanaUserFpForkEnd {.importc: "katana_user_fp_fork_end".}: uint8
   katanaUserFpExecStart {.importc: "katana_user_fp_exec_start".}: uint8
   katanaUserFpExecEnd {.importc: "katana_user_fp_exec_end".}: uint8
+  katanaUserAvxStateStart {.importc: "katana_user_avx_state_start".}: uint8
+  katanaUserAvxStateEnd {.importc: "katana_user_avx_state_end".}: uint8
+  katanaUserAvxForkStart {.importc: "katana_user_avx_fork_start".}: uint8
+  katanaUserAvxForkEnd {.importc: "katana_user_avx_fork_end".}: uint8
+  katanaUserAvxExecStart {.importc: "katana_user_avx_exec_start".}: uint8
+  katanaUserAvxExecEnd {.importc: "katana_user_avx_exec_end".}: uint8
   katanaFastProbeStart {.importc: "katana_fast_probe_start".}: uint8
   katanaFastProbeEnd {.importc: "katana_fast_probe_end".}: uint8
   katanaFastForkStart {.importc: "katana_fast_fork_start".}: uint8
@@ -378,6 +384,15 @@ proc userImageFpFork*(): UserImage =
 
 proc userImageFpExec*(): UserImage =
   imageFrom(addr katanaUserFpExecStart, addr katanaUserFpExecEnd)
+
+proc userImageAvxState*(): UserImage =
+  imageFrom(addr katanaUserAvxStateStart, addr katanaUserAvxStateEnd)
+
+proc userImageAvxFork*(): UserImage =
+  imageFrom(addr katanaUserAvxForkStart, addr katanaUserAvxForkEnd)
+
+proc userImageAvxExec*(): UserImage =
+  imageFrom(addr katanaUserAvxExecStart, addr katanaUserAvxExecEnd)
 
 proc userImageFastProbe*(): UserImage =
   imageFrom(addr katanaFastProbeStart, addr katanaFastProbeEnd)

@@ -2,9 +2,9 @@
 ## unified interrupt-return context switch.
 ##
 ## Policy: kernel code is built with -mgeneral-regs-only and `check-elf`
-## rejects FP/SIMD register operands. User tasks still own x87/SSE register
-## state, so every task carries a 16-byte-aligned 512-byte FXSAVE image that is
-## saved/restored on real switches, copied on fork, and reset on exec. Stacks
+## rejects FP/SIMD register operands. User tasks still own x87/SSE/AVX register
+## state, so every task carries a 64-byte-aligned XSAVE-capable state image that
+## is saved/restored on real switches, copied on fork, and reset on exec. Stacks
 ## are static 16 KiB BSS slots owned by a task until it exits.
 
 import ./exceptions
@@ -101,7 +101,7 @@ type
 var
   tasks: array[MaxTasks, Task]
   taskStacks {.align: 16.}: array[MaxTasks, array[TaskStackSize, uint8]]
-  fpuStates {.align: 16.}: array[MaxTasks, array[FpuStateSize, uint8]]
+  fpuStates {.align: 64.}: array[MaxTasks, array[FpuStateSize, uint8]]
   currentTaskIdValue {.volatile.}: TaskId = 0'u32
   schedulerReady = false
   preemptEnabled {.volatile.}: bool = false

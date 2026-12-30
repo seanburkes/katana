@@ -33,6 +33,7 @@ import ./usermode
 import ./tty
 import ./usertest
 import ./fputest
+import ./xsavetest
 import ./fastsyscalltest
 import ./uaucctest
 import ./elftest
@@ -112,6 +113,7 @@ proc kmain() {.exportc, cdecl.} =
     of fpuNoFxsr: fail("CPU lacks FXSR support")
     of fpuNoSse: fail("CPU lacks SSE support")
     of fpuNoSse2: fail("CPU lacks SSE2 support")
+    of fpuBadXsave: fail("CPU XSAVE/AVX state setup failed")
     of fpuOk: discard
   tasksInit()
   userModeInit()
@@ -177,6 +179,11 @@ proc kmain() {.exportc, cdecl.} =
   let fpuTest = fpuTestVariant()
   if fpuTest >= 0:
     runFpuTest(fpuTest)
+    katanaHalt()
+
+  let xsaveTest = xsaveTestVariant()
+  if xsaveTest >= 0:
+    runXsaveTest()
     katanaHalt()
 
   let fastSyscallTest = fastSyscallTestVariant()

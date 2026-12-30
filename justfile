@@ -298,6 +298,10 @@ test-user:
 test-fpu:
     @tools/boot/test-fpu.sh
 
+# Build and boot XSAVE/AVX per-task state self-test under QEMU max CPU.
+test-xsave:
+    @tools/boot/test-xsave.sh
+
 # Build and boot fast SYSCALL/SYSRET path self-test.
 test-fastsyscall:
     @tools/boot/test-fastsyscall.sh
