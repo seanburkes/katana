@@ -57,6 +57,10 @@ typedef unsigned char u8;
 #define SYS_GETGID    44
 #define SYS_SETUID    45
 #define SYS_SETGID    46
+#define SYS_GETENV    47
+#define SYS_SETENV    48
+#define SYS_UNSETENV  49
+#define SYS_ENV_ENTRY 50
 
 #define SIGINT   2
 #define SIGQUIT  3
@@ -97,6 +101,7 @@ typedef unsigned char u8;
 #define EFBIG 27
 #define ENOSPC 28
 #define EROFS 30
+#define ERANGE 34
 
 #define MAX_LINE 120
 #define MAX_ARGS 8
@@ -249,6 +254,75 @@ static int read_line(char *line, int max_len) {
     }
     line[len] = '\0';
     return len;
+}
+
+static int is_env_name_start(char ch) {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
+}
+
+static int is_env_name_char(char ch) {
+    return is_env_name_start(ch) || (ch >= '0' && ch <= '9');
+}
+
+static int expand_vars(const char *in, char *out, int cap) {
+    int o = 0;
+    for (int i = 0; in[i] != '\0'; i++) {
+        if (in[i] != '$') {
+            if (o >= cap - 1) return -1;
+            out[o++] = in[i];
+            continue;
+        }
+        char name[25];
+        int nl = 0;
+        int j = i + 1;
+        if (in[j] == '{') {
+            j++;
+            while (in[j] != '\0' && in[j] != '}') {
+                if (nl >= 24 ||
+                    (nl == 0 ? !is_env_name_start(in[j])
+                             : !is_env_name_char(in[j]))) {
+                    nl = -1;
+                    break;
+                }
+                name[nl++] = in[j++];
+            }
+            if (nl <= 0 || in[j] != '}') {
+                if (o >= cap - 1) return -1;
+                out[o++] = '$';
+                continue;
+            }
+            i = j;
+        } else {
+            if (!is_env_name_start(in[j])) {
+                if (o >= cap - 1) return -1;
+                out[o++] = '$';
+                continue;
+            }
+            while (is_env_name_char(in[j])) {
+                if (nl >= 24) {
+                    nl = -1;
+                    break;
+                }
+                name[nl++] = in[j++];
+            }
+            if (nl <= 0) {
+                if (o >= cap - 1) return -1;
+                out[o++] = '$';
+                continue;
+            }
+            i = j - 1;
+        }
+        name[nl] = '\0';
+        char val[65];
+        i64 n = syscall3(SYS_GETENV, (u64)name, (u64)val, sizeof(val));
+        if (n > 0) {
+            if (o + (int)n >= cap) return -1;
+            for (i64 k = 0; k < n; k++) out[o++] = val[k];
+        }
+    }
+    if (o >= cap) return -1;
+    out[o] = '\0';
+    return o;
 }
 
 static int tokenize(char *line, char **argv, int max_args) {
@@ -912,6 +986,63 @@ static void cmd_cat(int argc, char **argv) {
     if (argc >= 2) syscall3(SYS_CLOSE, (u64)fd, 0, 0);
 }
 
+static void cmd_export(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("export: usage: export NAME=value...\n");
+        return;
+    }
+    for (int a = 1; a < argc; a++) {
+        const char *spec = argv[a];
+        int eq = -1;
+        for (int i = 0; spec[i] != '\0'; i++) {
+            if (spec[i] == '=') {
+                eq = i;
+                break;
+            }
+        }
+        if (eq <= 0 || eq > 24) {
+            write_str("export: invalid assignment: ");
+            write_str(spec);
+            write_str("\n");
+            continue;
+        }
+        char name[25];
+        for (int i = 0; i < eq; i++) name[i] = spec[i];
+        name[eq] = '\0';
+        i64 err = syscall3(SYS_SETENV, (u64)name, (u64)(spec + eq + 1), 1);
+        if (err < 0) print_error("export", spec, err);
+    }
+}
+
+static void cmd_unset(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("unset: usage: unset NAME...\n");
+        return;
+    }
+    for (int a = 1; a < argc; a++) {
+        i64 err = syscall3(SYS_UNSETENV, (u64)argv[a], 0, 0);
+        if (err < 0) print_error("unset", argv[a], err);
+    }
+}
+
+static void cmd_env(void) {
+    u8 buf[128];
+    for (u64 idx = 0;; idx++) {
+        i64 n = syscall3(SYS_ENV_ENTRY, idx, (u64)buf, sizeof(buf));
+        if (n == -ENOENT) break;
+        if (n < 0) {
+            print_error("env", 0, n);
+            break;
+        }
+        i64 w = write_all_stdout(buf, (u64)n);
+        if (w < 0) {
+            print_error("env", 0, w);
+            break;
+        }
+        write_char('\n');
+    }
+}
+
 static void cmd_clear(void) {
     static const char seq[] = "\x1b[2J\x1b[H";
     sys_write(seq, sizeof(seq) - 1);
@@ -922,10 +1053,10 @@ static void cmd_help(void) {
               "rm <path> mv <src> <dst> rmdir <dir> ln [-s] <target> <link> "
               "readlink <path> chmod <mode> <path> chown <uid> <gid> <path> "
               "touch <path>... id cat [path] run <path> [args...] "
-              "exec <path> [args...] echo ... clear help exit "
-              "jobs fg [id] bg [id]; "
+              "exec <path> [args...] export NAME=value unset NAME env "
+              "echo ... clear help exit jobs fg [id] bg [id]; "
               "< <path> input redirect, > <path> output redirect, "
-              "| pipeline, & background\n");
+              "| pipeline, & background; $NAME/${NAME} expands environment\n");
 }
 
 static void run_builtin(int argc, char **argv) {
@@ -957,6 +1088,12 @@ static void run_builtin(int argc, char **argv) {
         cmd_touch(argc, argv);
     } else if (str_eq(argv[0], "id")) {
         cmd_id(argc, argv);
+    } else if (str_eq(argv[0], "export")) {
+        cmd_export(argc, argv);
+    } else if (str_eq(argv[0], "unset")) {
+        cmd_unset(argc, argv);
+    } else if (str_eq(argv[0], "env")) {
+        cmd_env();
     } else if (str_eq(argv[0], "cat")) {
         cmd_cat(argc, argv);
     } else if (str_eq(argv[0], "echo")) {
@@ -1313,6 +1450,7 @@ static void run_single(Stage *stage, const char *label) {
 
 static void shell_main(void) {
     char line[MAX_LINE];
+    char expanded[MAX_LINE * 2];
     char *tokens[MAX_TOKENS];
     Stage stages[MAX_STAGES];
     char label[JOB_LABEL];
@@ -1321,7 +1459,11 @@ static void shell_main(void) {
         print_prompt();
         int len = read_line(line, (int)sizeof(line));
         if (len == 0) continue;
-        int ntokens = tokenize(line, tokens, MAX_TOKENS);
+        if (expand_vars(line, expanded, (int)sizeof(expanded)) < 0) {
+            write_str("sh: line too long\n");
+            continue;
+        }
+        int ntokens = tokenize(expanded, tokens, MAX_TOKENS);
         if (ntokens == 0) continue;
         int background = 0;
         if (str_eq(tokens[ntokens - 1], "&")) {

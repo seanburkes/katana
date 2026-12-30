@@ -28,6 +28,7 @@ cp build/elf-fixtures/jobprobe.elf "$stage/bin/jobprobe"
 cp build/elf-fixtures/fullprobe.elf "$stage/bin/fullprobe"
 cp build/elf-fixtures/queryprobe.elf "$stage/bin/queryprobe"
 cp build/elf-fixtures/utf8probe.elf "$stage/bin/utf8probe"
+cp build/elf-fixtures/envprobe.elf "$stage/bin/envprobe"
 printf 'KATANA initramfs\n' > "$stage/data/hello.txt"
 : > "$stage/data/empty"
 printf 'deep\n' > "$stage/data/nested/deep.txt"
@@ -35,7 +36,7 @@ printf 'deep\n' > "$stage/data/nested/deep.txt"
 python3 tools/boot/mkinitramfs.py "$stage" "$out"
 
 size="$(stat -c %s "$out")"
-if (( size > 262144 )); then
-    echo "build-initramfs: archive exceeds 256 KiB ($size bytes)" >&2
+if (( size > 524288 )); then
+    echo "build-initramfs: archive exceeds 512 KiB ($size bytes)" >&2
     exit 1
 fi

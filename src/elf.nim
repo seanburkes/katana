@@ -4,7 +4,7 @@
 ## pointer or user virtual address via fault-safe copies), validates every
 ## header and PT_LOAD segment before allocating, maps fresh owned frames into a
 ## new AddressSpace with W^X permissions, and builds a System V-style initial
-## stack containing argc/argv and a terminating NULL.
+## stack containing argc/argv, a terminating NULL, envp, and a terminating NULL.
 
 import ./address
 import ./memory
@@ -16,6 +16,8 @@ const
   MaxElfProgramHeaders = 32
   MaxElfArgc* = 8
   MaxElfArgLen* = 64
+  MaxElfEnvp* = 8
+  MaxElfEnvLen* = 89
 
   UserElfStackPages* = 4'u64
   UserElfStackTop* = UserAddressSpaceBase + 0x100000'u64
@@ -59,6 +61,8 @@ type
     elfReadError,
     elfTooManyArguments,
     elfArgumentTooLong,
+    elfTooManyEnv,
+    elfEnvTooLong,
     elfStackBuildFailed
 
   ElfArg* = object
@@ -185,7 +189,8 @@ proc mapOwned(aspace: var AddressSpace, va: uint64, perms: PagePerms,
   true
 
 proc loadElfWithReader(reader: ImageReader, ctx: pointer, imageLen: uint64,
-    args: ptr UncheckedArray[ElfArg], argc: int): ElfLoadResult =
+    args: ptr UncheckedArray[ElfArg], argc: int,
+    envs: ptr UncheckedArray[ElfArg] = nil, envc: int = 0): ElfLoadResult =
   result = ElfLoadResult(error: elfInvalidArgument)
   if reader.isNil:
     return
@@ -204,6 +209,16 @@ proc loadElfWithReader(reader: ImageReader, ctx: pointer, imageLen: uint64,
   for i in 0 ..< argc:
     if args[i].length > MaxElfArgLen:
       result.error = elfArgumentTooLong
+      return
+  if envc < 0 or envc > MaxElfEnvp:
+    result.error = elfTooManyEnv
+    return
+  if envc > 0 and envs.isNil:
+    result.error = elfInvalidArgument
+    return
+  for i in 0 ..< envc:
+    if envs[i].length > MaxElfEnvLen:
+      result.error = elfEnvTooLong
       return
 
   var hdr: array[64, uint8]
@@ -378,6 +393,7 @@ proc loadElfWithReader(reader: ImageReader, ctx: pointer, imageLen: uint64,
     stackPage = stackPage + PageSize
 
   var stringVas: array[MaxElfArgc, uint64]
+  var envVas: array[MaxElfEnvp, uint64]
   var cursor = UserElfStackTop
   for i in 0 ..< argc:
     let argLen = args[i].length
@@ -399,8 +415,28 @@ proc loadElfWithReader(reader: ImageReader, ctx: pointer, imageLen: uint64,
       freeAsFrames(aspace)
       result.error = elfStackBuildFailed
       return
+  for i in 0 ..< envc:
+    let envLen = envs[i].length
+    let need = envLen + 1'u64
+    if cursor < UserElfStackBottom or cursor - UserElfStackBottom < need:
+      freeAsFrames(aspace)
+      result.error = elfStackBuildFailed
+      return
+    cursor = cursor - need
+    envVas[i] = cursor
+    if envLen > 0'u64:
+      if not writeAspaceBytes(aspace, cursor,
+          cast[ptr uint8](addr envs[i].bytes[0]), envLen):
+        freeAsFrames(aspace)
+        result.error = elfStackBuildFailed
+        return
+    var zero = 0'u8
+    if not writeAspaceBytes(aspace, cursor + envLen, addr zero, 1'u64):
+      freeAsFrames(aspace)
+      result.error = elfStackBuildFailed
+      return
 
-  let headerWords = 1'u64 + uint64(argc) + 1'u64
+  let headerWords = 1'u64 + uint64(argc) + 1'u64 + uint64(envc) + 1'u64
   let headerSize = headerWords * 8'u64
   if cursor < UserElfStackBottom or cursor - UserElfStackBottom < headerSize:
     freeAsFrames(aspace)
@@ -412,7 +448,7 @@ proc loadElfWithReader(reader: ImageReader, ctx: pointer, imageLen: uint64,
     result.error = elfStackBuildFailed
     return
 
-  var headerBytes: array[8 + MaxElfArgc * 8 + 8, uint8]
+  var headerBytes: array[8 + MaxElfArgc * 8 + 8 + MaxElfEnvp * 8 + 8, uint8]
   for i in 0 ..< headerBytes.len:
     headerBytes[i] = 0'u8
   let base = initialRsp
@@ -422,7 +458,12 @@ proc loadElfWithReader(reader: ImageReader, ctx: pointer, imageLen: uint64,
   put64(0, uint64(argc))
   for i in 0 ..< argc:
     put64(8 + i * 8, stringVas[i])
-  put64(8 + argc * 8, 0'u64)
+  let argvNullOff = 8 + argc * 8
+  put64(argvNullOff, 0'u64)
+  let envpStartOff = argvNullOff + 8
+  for i in 0 ..< envc:
+    put64(envpStartOff + i * 8, envVas[i])
+  put64(envpStartOff + envc * 8, 0'u64)
   if not writeAspaceBytes(aspace, base, addr headerBytes[0], headerSize):
     freeAsFrames(aspace)
     result.error = elfStackBuildFailed
@@ -434,19 +475,22 @@ proc loadElfWithReader(reader: ImageReader, ctx: pointer, imageLen: uint64,
   result.initialRsp = initialRsp
 
 proc loadElf64Kernel*(image: ptr uint8, imageLen: uint64,
-    args: ptr UncheckedArray[ElfArg], argc: int): ElfLoadResult =
+    args: ptr UncheckedArray[ElfArg], argc: int,
+    envs: ptr UncheckedArray[ElfArg] = nil, envc: int = 0): ElfLoadResult =
   if image.isNil:
     return ElfLoadResult(error: elfInvalidArgument)
   var ctx = KernelImageCtx(image: image, length: imageLen)
-  loadElfWithReader(kernelReader, addr ctx, imageLen, args, argc)
+  loadElfWithReader(kernelReader, addr ctx, imageLen, args, argc, envs, envc)
 
 proc loadElf64User*(imageVa, imageLen: uint64,
-    args: ptr UncheckedArray[ElfArg], argc: int): ElfLoadResult =
+    args: ptr UncheckedArray[ElfArg], argc: int,
+    envs: ptr UncheckedArray[ElfArg] = nil, envc: int = 0): ElfLoadResult =
   var ctx = UserImageCtx(imageVa: imageVa, length: imageLen)
-  loadElfWithReader(userReader, addr ctx, imageLen, args, argc)
+  loadElfWithReader(userReader, addr ctx, imageLen, args, argc, envs, envc)
 
 proc loadElf64Reader*(reader: ImageReader, ctx: pointer, imageLen: uint64,
-    args: ptr UncheckedArray[ElfArg], argc: int): ElfLoadResult =
+    args: ptr UncheckedArray[ElfArg], argc: int,
+    envs: ptr UncheckedArray[ElfArg] = nil, envc: int = 0): ElfLoadResult =
   ## Load an ELF whose bytes are supplied by a bounded reader callback. The
   ## caller interprets reader failures through its own context.
-  loadElfWithReader(reader, ctx, imageLen, args, argc)
+  loadElfWithReader(reader, ctx, imageLen, args, argc, envs, envc)

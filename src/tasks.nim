@@ -25,6 +25,11 @@ const
   StackCanaryA = 0x4B4154414E415354'u64
   StackCanaryB = 0xA55AA55A5AA55AA5'u64
 
+  TaskEnvMaxVars* = 8
+  TaskEnvNameMax* = 24
+  TaskEnvValueMax* = 64
+  TaskEnvEntryMax* = TaskEnvNameMax + 1 + TaskEnvValueMax
+
 type
   TaskProc* = proc(arg: pointer) {.nimcall.}
   TaskState* = enum
@@ -34,6 +39,14 @@ type
     tsBlocked,
     tsStopped,
     tsDone
+
+  TaskEnvError* = enum
+    teOk,
+    teInvalidName,
+    teInvalidValue,
+    teNoEnt,
+    teNoSpace,
+    teTooBig
 
   TaskAudit* = object
     spawns*: uint64
@@ -76,6 +89,9 @@ type
     sid: TaskId
     uid: uint32
     gid: uint32
+    envCount: uint8
+    envLens: array[TaskEnvMaxVars, uint16]
+    envData: array[TaskEnvMaxVars, array[TaskEnvEntryMax, uint8]]
     exitStatus: uint64
     stopSignal: uint64
     stopReported: bool
@@ -372,6 +388,164 @@ proc taskSetCredentialsForTest*(id: TaskId, uid, gid: uint32) =
     tasks[int(id)].uid = uid
     tasks[int(id)].gid = gid
 
+proc envNameValid(name: ptr uint8, nameLen: int): bool =
+  if name.isNil or nameLen <= 0 or nameLen > TaskEnvNameMax:
+    return false
+  let p = cast[ptr UncheckedArray[uint8]](name)
+  for i in 0 ..< nameLen:
+    let c = p[i]
+    let upper = c >= uint8(ord('A')) and c <= uint8(ord('Z'))
+    let lower = c >= uint8(ord('a')) and c <= uint8(ord('z'))
+    let digit = c >= uint8(ord('0')) and c <= uint8(ord('9'))
+    if i == 0:
+      if not (upper or lower or c == uint8(ord('_'))):
+        return false
+    elif not (upper or lower or digit or c == uint8(ord('_'))):
+      return false
+  true
+
+proc findTaskEnvUnlocked(id: int, name: ptr uint8, nameLen: int): int =
+  let p = cast[ptr UncheckedArray[uint8]](name)
+  let count = int(tasks[id].envCount)
+  for slot in 0 ..< count:
+    let entryLen = int(tasks[id].envLens[slot])
+    if entryLen < nameLen + 1:
+      continue
+    if tasks[id].envData[slot][nameLen] != uint8(ord('=')):
+      continue
+    var same = true
+    for b in 0 ..< nameLen:
+      if tasks[id].envData[slot][b] != p[b]:
+        same = false
+        break
+    if same:
+      return slot
+  -1
+
+proc copyTaskEnvUnlocked(dst, src: int) =
+  tasks[dst].envCount = tasks[src].envCount
+  let count = int(tasks[src].envCount)
+  for slot in 0 ..< TaskEnvMaxVars:
+    let n = if slot < count: int(tasks[src].envLens[slot]) else: 0
+    tasks[dst].envLens[slot] = uint16(n)
+    for b in 0 ..< TaskEnvEntryMax:
+      tasks[dst].envData[slot][b] =
+        if b < n: tasks[src].envData[slot][b] else: 0'u8
+
+proc taskEnvCount*(id: TaskId): int =
+  if id >= TaskId(MaxTasks):
+    return 0
+  var guard = irqLock()
+  result = int(tasks[int(id)].envCount)
+  irqUnlock(guard)
+
+proc taskEnvGet*(id: TaskId, name: ptr uint8, nameLen: int, dst: ptr uint8,
+    cap: uint64, outLen: var uint64): TaskEnvError =
+  outLen = 0'u64
+  if id >= TaskId(MaxTasks):
+    return teInvalidName
+  if not envNameValid(name, nameLen):
+    return teInvalidName
+  var guard = irqLock()
+  let slot = findTaskEnvUnlocked(int(id), name, nameLen)
+  if slot < 0:
+    irqUnlock(guard)
+    return teNoEnt
+  let entryLen = int(tasks[int(id)].envLens[slot])
+  let valueLen = entryLen - nameLen - 1
+  if cap < uint64(valueLen + 1) or (valueLen > 0 and dst.isNil):
+    irqUnlock(guard)
+    return teTooBig
+  let d = cast[ptr UncheckedArray[uint8]](dst)
+  for b in 0 ..< valueLen:
+    d[b] = tasks[int(id)].envData[slot][nameLen + 1 + b]
+  if not dst.isNil:
+    d[valueLen] = 0'u8
+  outLen = uint64(valueLen)
+  irqUnlock(guard)
+  teOk
+
+proc taskEnvSet*(id: TaskId, name: ptr uint8, nameLen: int, value: ptr uint8,
+    valueLen: int, overwrite: bool): TaskEnvError =
+  if id >= TaskId(MaxTasks) or not envNameValid(name, nameLen):
+    return teInvalidName
+  if valueLen < 0 or valueLen > TaskEnvValueMax:
+    return teInvalidValue
+  if valueLen > 0 and value.isNil:
+    return teInvalidValue
+  let entryLen = nameLen + 1 + valueLen
+  if entryLen > TaskEnvEntryMax:
+    return teTooBig
+  var guard = irqLock()
+  let idInt = int(id)
+  var slot = findTaskEnvUnlocked(idInt, name, nameLen)
+  if slot >= 0 and not overwrite:
+    irqUnlock(guard)
+    return teOk
+  if slot < 0:
+    let count = int(tasks[idInt].envCount)
+    if count >= TaskEnvMaxVars:
+      irqUnlock(guard)
+      return teNoSpace
+    slot = count
+    tasks[idInt].envCount = uint8(count + 1)
+  for b in 0 ..< TaskEnvEntryMax:
+    tasks[idInt].envData[slot][b] = 0'u8
+  let np = cast[ptr UncheckedArray[uint8]](name)
+  for b in 0 ..< nameLen:
+    tasks[idInt].envData[slot][b] = np[b]
+  tasks[idInt].envData[slot][nameLen] = uint8(ord('='))
+  if valueLen > 0:
+    let vp = cast[ptr UncheckedArray[uint8]](value)
+    for b in 0 ..< valueLen:
+      tasks[idInt].envData[slot][nameLen + 1 + b] = vp[b]
+  tasks[idInt].envLens[slot] = uint16(entryLen)
+  irqUnlock(guard)
+  teOk
+
+proc taskEnvUnset*(id: TaskId, name: ptr uint8, nameLen: int): TaskEnvError =
+  if id >= TaskId(MaxTasks) or not envNameValid(name, nameLen):
+    return teInvalidName
+  var guard = irqLock()
+  let idInt = int(id)
+  let slot = findTaskEnvUnlocked(idInt, name, nameLen)
+  if slot < 0:
+    irqUnlock(guard)
+    return teNoEnt
+  let count = int(tasks[idInt].envCount)
+  for i in slot ..< count - 1:
+    tasks[idInt].envLens[i] = tasks[idInt].envLens[i + 1]
+    for b in 0 ..< TaskEnvEntryMax:
+      tasks[idInt].envData[i][b] = tasks[idInt].envData[i + 1][b]
+  let last = count - 1
+  tasks[idInt].envLens[last] = 0'u16
+  for b in 0 ..< TaskEnvEntryMax:
+    tasks[idInt].envData[last][b] = 0'u8
+  tasks[idInt].envCount = uint8(count - 1)
+  irqUnlock(guard)
+  teOk
+
+proc taskEnvEntry*(id: TaskId, index: int, dst: ptr uint8,
+    cap: uint64, outLen: var uint64): TaskEnvError =
+  outLen = 0'u64
+  if id >= TaskId(MaxTasks):
+    return teNoEnt
+  var guard = irqLock()
+  let count = int(tasks[int(id)].envCount)
+  if index < 0 or index >= count:
+    irqUnlock(guard)
+    return teNoEnt
+  let n = int(tasks[int(id)].envLens[index])
+  if cap < uint64(n) or (n > 0 and dst.isNil):
+    irqUnlock(guard)
+    return teTooBig
+  let d = cast[ptr UncheckedArray[uint8]](dst)
+  for b in 0 ..< n:
+    d[b] = tasks[int(id)].envData[index][b]
+  outLen = uint64(n)
+  irqUnlock(guard)
+  teOk
+
 proc taskResetCurrentFpuState*() =
   ## Reset the current ring-3 task's FPU image and live CPU state to the
   ## default x87/SSE template (used on a successful SYS_EXEC).
@@ -459,6 +633,8 @@ proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
   tasks[slot] = Task()
   tasks[slot].state = tsReady
   tasks[slot].parentId = parentId
+  if parentId < TaskId(MaxTasks):
+    copyTaskEnvUnlocked(slot, int(parentId))
   if parentId != 0'u32 and parentId < TaskId(MaxTasks) and
       tasks[int(parentId)].isUser:
     tasks[slot].pgid = tasks[int(parentId)].pgid
@@ -535,6 +711,7 @@ proc taskForkCurrent*(frame: ptr ExceptionFrame, outChild: var TaskId):
   tasks[slot].sid = tasks[cur].sid
   tasks[slot].uid = tasks[cur].uid
   tasks[slot].gid = tasks[cur].gid
+  copyTaskEnvUnlocked(slot, cur)
   tasks[slot].aspace = childAspace
   tasks[slot].state = tsReady
   fpuSave(fpuStatePtr(cur))

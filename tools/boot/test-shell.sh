@@ -136,6 +136,21 @@ steps = [
     (b"touch perm.txt\n",
      b"touch perm.txt\nkatana:/work> "),
     (b"id\n", b"id\nuid=0 gid=0\nkatana:/work> "),
+    (b"export GREET=hello\n",
+     b"export GREET=hello\nkatana:/work> "),
+    (b"echo $GREET\n",
+     b"echo $GREET\nhello\nkatana:/work> "),
+    (b"env\n", b"env\nGREET=hello\nkatana:/work> "),
+    (b"run /bin/envprobe show\n",
+     b"run /bin/envprobe show\nENV: GREET=hello\n"
+     b"run: exit status 0\nkatana:/work> "),
+    (b"export GREET=later\n",
+     b"export GREET=later\nkatana:/work> "),
+    (b"echo ${GREET}\n",
+     b"echo ${GREET}\nlater\nkatana:/work> "),
+    (b"unset GREET\n", b"unset GREET\nkatana:/work> "),
+    (b"echo [$GREET]\n", b"echo [$GREET]\n[]\nkatana:/work> "),
+    (b"env\n", b"env\nkatana:/work> "),
     (b"ls\n", b"ls\nperm.txt\nkatana:/work> "),
     (b"rm perm.txt\n", b"rm perm.txt\nkatana:/work> "),
     (b"ls\n", b"ls\nkatana:/work> "),
@@ -189,7 +204,7 @@ PY
             bad "positive: model ok count != 1"
         else
             summary="$(grep -aoE 'SHELL: summary .*' "$out" | tail -n1 | tr -d '\r')"
-            expected='SHELL: summary rxBytes=639 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=639 chdirs=4 spawns=4 waits=4 fsErrors=2 execs=1 execFaults=1'
+            expected='SHELL: summary rxBytes=760 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=760 chdirs=4 spawns=5 waits=5 fsErrors=2 execs=1 execFaults=1'
             if [[ -z "$summary" ]]; then
                 bad "positive: missing SHELL summary"
             elif ! grep -qE "^${expected}$" <<<"$summary"; then

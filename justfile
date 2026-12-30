@@ -338,6 +338,10 @@ test-hardlink:
 test-perm:
     @tools/boot/test-perm.sh
 
+# Build and boot environment strings and argv[0] synthesis self-test.
+test-env:
+    @tools/boot/test-env.sh
+
 # Build and boot exec/writable-ELF self-test (two boots, same disk).
 test-exec:
     @tools/boot/test-exec.sh

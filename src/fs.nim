@@ -17,7 +17,7 @@ import ./tty
 import ./timer
 
 const
-  MaxFsArchiveBytes* = 256'u64 * 1024'u64
+  MaxFsArchiveBytes* = 512'u64 * 1024'u64
   FsOpenWriteAccess* = 1'u64
   FsOpenReadWriteAccess* = 2'u64
   FsOpenAccessMask* = 3'u64

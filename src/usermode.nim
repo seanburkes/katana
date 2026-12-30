@@ -79,6 +79,10 @@ const
   SysGetgid* = 44'u64
   SysSetuid* = 45'u64
   SysSetgid* = 46'u64
+  SysGetenv* = 47'u64
+  SysSetenv* = 48'u64
+  SysUnsetenv* = 49'u64
+  SysEnvEntry* = 50'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -104,11 +108,16 @@ const
   SysErrLoop* = 0xFFFFFFFFFFFFFFD8'u64 # -40
   SysErrSrch* = 0xFFFFFFFFFFFFFFFD'u64 # -3
   SysErrNotTty* = 0xFFFFFFFFFFFFFFE7'u64 # -25
+  SysErrRange* = 0xFFFFFFFFFFFFFFDE'u64 # -34
 
   FaultExitTag* = 0x8000000000000000'u64
   MaxUserWriteBytes* = 4096'u64
   MaxUserReadBytes* = 4096'u64
   MaxUserPathLen* = 128
+
+static:
+  doAssert MaxElfEnvp == TaskEnvMaxVars
+  doAssert MaxElfEnvLen == TaskEnvEntryMax
 
 type
   UserImage* = object
@@ -203,6 +212,12 @@ type
     setuids*: uint64
     setgids*: uint64
     credentialErrors*: uint64
+    getenvs*: uint64
+    setenvs*: uint64
+    unsetenvs*: uint64
+    envEntries*: uint64
+    envErrors*: uint64
+    envFaults*: uint64
     userFaults*: uint64
     lastFaultVector*: uint64
     lastFaultRip*: uint64
@@ -317,6 +332,12 @@ var
   setuidCountValue {.volatile.}: uint64 = 0
   setgidCountValue {.volatile.}: uint64 = 0
   credentialErrorCountValue {.volatile.}: uint64 = 0
+  getenvCountValue {.volatile.}: uint64 = 0
+  setenvCountValue {.volatile.}: uint64 = 0
+  unsetenvCountValue {.volatile.}: uint64 = 0
+  envEntryCountValue {.volatile.}: uint64 = 0
+  envErrorCountValue {.volatile.}: uint64 = 0
+  envFaultCountValue {.volatile.}: uint64 = 0
   userFaultCountValue {.volatile.}: uint64 = 0
   lastFaultVectorValue {.volatile.}: uint64 = 0
   lastFaultRipValue {.volatile.}: uint64 = 0
@@ -465,6 +486,12 @@ proc userAuditSnapshot*(): UserAudit =
   result.setuids = setuidCountValue
   result.setgids = setgidCountValue
   result.credentialErrors = credentialErrorCountValue
+  result.getenvs = getenvCountValue
+  result.setenvs = setenvCountValue
+  result.unsetenvs = unsetenvCountValue
+  result.envEntries = envEntryCountValue
+  result.envErrors = envErrorCountValue
+  result.envFaults = envFaultCountValue
   result.userFaults = userFaultCountValue
   result.lastFaultVector = lastFaultVectorValue
   result.lastFaultRip = lastFaultRipValue
@@ -561,12 +588,34 @@ proc spawnLoadedElf*(res: var ElfLoadResult, parentId: TaskId): TaskId =
   res.aspace.rootPhys = 0'u64
   id
 
+proc snapshotTaskEnv(id: TaskId,
+    envs: var array[MaxElfEnvp, ElfArg]): int =
+  let count = taskEnvCount(id)
+  let n = if count > MaxElfEnvp: MaxElfEnvp else: count
+  for i in 0 ..< n:
+    envs[i] = ElfArg()
+    var buf: array[TaskEnvEntryMax, uint8]
+    var outLen = 0'u64
+    if taskEnvEntry(id, i, addr buf[0], uint64(TaskEnvEntryMax),
+        outLen) != teOk or outLen > uint64(MaxElfEnvLen):
+      return -1
+    envs[i].length = outLen
+    for b in 0 ..< int(outLen):
+      envs[i].bytes[b] = buf[b]
+  n
+
 proc spawnElfKernel*(image: ptr uint8, imageLen: uint64,
     args: ptr UncheckedArray[ElfArg], argc: int,
     outError: var ElfError, parentId: TaskId = 0'u32): TaskId =
   ## Kernel-side spawn path used by self-tests; user spawn goes through
   ## SYS_SPAWN with a user image pointer.
-  var res = loadElf64Kernel(image, imageLen, args, argc)
+  var envElfs: array[MaxElfEnvp, ElfArg]
+  let envCount = snapshotTaskEnv(parentId, envElfs)
+  if envCount < 0:
+    outError = elfInvalidArgument
+    return 0'u32
+  var res = loadElf64Kernel(image, imageLen, args, argc,
+    cast[ptr UncheckedArray[ElfArg]](addr envElfs[0]), envCount)
   outError = res.error
   if res.error != elfOk:
     return 0'u32
@@ -649,9 +698,11 @@ proc fsImageReader(ctx: pointer, offset: uint64, dst: ptr uint8,
   true
 
 proc loadElfNode(node: int, imageLen: uint64,
-    args: ptr UncheckedArray[ElfArg], argc: int): ElfLoadResult =
+    args: ptr UncheckedArray[ElfArg], argc: int,
+    envs: ptr UncheckedArray[ElfArg], envc: int): ElfLoadResult =
   var ctx = FsImageCtx(node: node, length: imageLen)
-  result = loadElf64Reader(fsImageReader, addr ctx, imageLen, args, argc)
+  result = loadElf64Reader(fsImageReader, addr ctx, imageLen, args, argc,
+    envs, envc)
   if result.error == elfImageFault and ctx.readFailed:
     result.error = elfReadError
 
@@ -660,7 +711,8 @@ proc loadElfPathForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
     outError: var uint64): ElfLoadResult =
   ## Resolve a path against `owner`'s cwd and load an ELF from any readable VFS
   ## file node. `outError` is 0 on success or a negative syscall errno value;
-  ## on failure the returned result has no owned address space.
+  ## on failure the returned result has no owned address space. Zero supplied
+  ## arguments synthesize `argv[0]` from `path`; explicit args pass verbatim.
   outError = 0'u64
   result = ElfLoadResult(error: elfInvalidArgument)
   var node = -1
@@ -680,7 +732,27 @@ proc loadElfPathForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
   if accessErr != fsOk:
     outError = errnoForFs(accessErr)
     return
-  result = loadElfNode(node, stat.size, args, argc)
+  var envElfs: array[MaxElfEnvp, ElfArg]
+  let envCount = snapshotTaskEnv(owner, envElfs)
+  if envCount < 0:
+    outError = SysErrIo
+    return
+  var synthArgs: array[1, ElfArg]
+  var loadArgs = args
+  var loadArgc = argc
+  if argc == 0:
+    if path.isNil or pathLen == 0 or pathLen > uint64(MaxElfArgLen):
+      outError = SysErrInval
+      return
+    synthArgs[0] = ElfArg()
+    let pp = cast[ptr UncheckedArray[uint8]](path)
+    for i in 0 ..< int(pathLen):
+      synthArgs[0].bytes[i] = pp[i]
+    synthArgs[0].length = pathLen
+    loadArgs = cast[ptr UncheckedArray[ElfArg]](addr synthArgs[0])
+    loadArgc = 1
+  result = loadElfNode(node, stat.size, loadArgs, loadArgc,
+    cast[ptr UncheckedArray[ElfArg]](addr envElfs[0]), envCount)
   if result.error != elfOk:
     outError = errnoForElf(result.error)
 
@@ -730,6 +802,32 @@ proc copyArgvFromUser(argvVa: uint64, argc: uint64,
     args[int(i)].length = outLen
     i = i + 1'u64
   0'u64
+
+proc copyEnvNameFromUser(nameVa: uint64,
+    dst: var array[TaskEnvNameMax + 1, uint8],
+    outLen: var uint64): uint64 =
+  let err = copyStringFromUser(addr dst[0], uint64(TaskEnvNameMax + 1),
+    nameVa, outLen)
+  if err == uaOk:
+    if outLen > uint64(TaskEnvNameMax):
+      return SysErrInval
+    return 0'u64
+  if err == uaFault:
+    return SysErrFault
+  SysErrInval
+
+proc copyEnvValueFromUser(valueVa: uint64,
+    dst: var array[TaskEnvValueMax + 1, uint8],
+    outLen: var uint64): uint64 =
+  let err = copyStringFromUser(addr dst[0], uint64(TaskEnvValueMax + 1),
+    valueVa, outLen)
+  if err == uaOk:
+    if outLen > uint64(TaskEnvValueMax):
+      return SysErrInval
+    return 0'u64
+  if err == uaFault:
+    return SysErrFault
+  SysErrInval
 
 proc rewriteExecFrame(frame: ptr ExceptionFrame, entry, initialRsp: uint64) =
   ## Rewrite a ring-3 syscall trap frame so iretq enters the new image with
@@ -1578,6 +1676,122 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       return
     setgidCountValue = setgidCountValue + 1'u64
     frame.rax = 0'u64
+  of SysGetenv:
+    let cur = taskCurrentId()
+    var nameBuf: array[TaskEnvNameMax + 1, uint8]
+    var nameLen = 0'u64
+    let nameErr = copyEnvNameFromUser(frame.rdi, nameBuf, nameLen)
+    if nameErr != 0'u64:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      if nameErr == SysErrFault:
+        envFaultCountValue = envFaultCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = nameErr
+      return
+    var valueBuf: array[TaskEnvValueMax + 1, uint8]
+    var valueLen = 0'u64
+    let getErr = taskEnvGet(cur, addr nameBuf[0], int(nameLen),
+      addr valueBuf[0], frame.rdx, valueLen)
+    if getErr != teOk:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      case getErr
+      of teNoEnt: frame.rax = SysErrNoEnt
+      of teTooBig: frame.rax = SysErrRange
+      else: frame.rax = SysErrInval
+      return
+    let cerr = copyToUser(frame.rsi, addr valueBuf[0], valueLen + 1'u64)
+    if cerr != uaOk:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      if cerr == uaFault:
+        envFaultCountValue = envFaultCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if cerr == uaFault: SysErrFault else: SysErrInval
+      return
+    getenvCountValue = getenvCountValue + 1'u64
+    frame.rax = valueLen
+  of SysSetenv:
+    let cur = taskCurrentId()
+    let flags = frame.rdx
+    if flags > 1'u64:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    var nameBuf: array[TaskEnvNameMax + 1, uint8]
+    var nameLen = 0'u64
+    let nameErr = copyEnvNameFromUser(frame.rdi, nameBuf, nameLen)
+    if nameErr != 0'u64:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      if nameErr == SysErrFault:
+        envFaultCountValue = envFaultCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = nameErr
+      return
+    var valueBuf: array[TaskEnvValueMax + 1, uint8]
+    var valueLen = 0'u64
+    let valueErr = copyEnvValueFromUser(frame.rsi, valueBuf, valueLen)
+    if valueErr != 0'u64:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      if valueErr == SysErrFault:
+        envFaultCountValue = envFaultCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = valueErr
+      return
+    let setErr = taskEnvSet(cur, addr nameBuf[0], int(nameLen),
+      addr valueBuf[0], int(valueLen), flags == 1'u64)
+    if setErr != teOk:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      case setErr
+      of teNoSpace: frame.rax = SysErrNoSpace
+      else: frame.rax = SysErrInval
+      return
+    setenvCountValue = setenvCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysUnsetenv:
+    let cur = taskCurrentId()
+    var nameBuf: array[TaskEnvNameMax + 1, uint8]
+    var nameLen = 0'u64
+    let nameErr = copyEnvNameFromUser(frame.rdi, nameBuf, nameLen)
+    if nameErr != 0'u64:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      if nameErr == SysErrFault:
+        envFaultCountValue = envFaultCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = nameErr
+      return
+    let unsetErr = taskEnvUnset(cur, addr nameBuf[0], int(nameLen))
+    if unsetErr != teOk and unsetErr != teNoEnt:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    unsetenvCountValue = unsetenvCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysEnvEntry:
+    let cur = taskCurrentId()
+    let index = frame.rdi
+    if index >= uint64(TaskEnvMaxVars):
+      frame.rax = SysErrNoEnt
+      return
+    var entryBuf: array[TaskEnvEntryMax, uint8]
+    var entryLen = 0'u64
+    let entryErr = taskEnvEntry(cur, int(index), addr entryBuf[0],
+      frame.rdx, entryLen)
+    if entryErr != teOk:
+      if entryErr == teNoEnt:
+        frame.rax = SysErrNoEnt
+      else:
+        envErrorCountValue = envErrorCountValue + 1'u64
+        frame.rax = if entryErr == teTooBig: SysErrRange else: SysErrInval
+      return
+    let cerr = copyToUser(frame.rsi, addr entryBuf[0], entryLen)
+    if cerr != uaOk:
+      envErrorCountValue = envErrorCountValue + 1'u64
+      if cerr == uaFault:
+        envFaultCountValue = envFaultCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if cerr == uaFault: SysErrFault else: SysErrInval
+      return
+    envEntryCountValue = envEntryCountValue + 1'u64
+    frame.rax = entryLen
   of SysExec:
     let pathVa = frame.rdi
     let argvVa = frame.rsi

@@ -43,6 +43,7 @@ import ./nametest
 import ./linktest
 import ./hardlinktest
 import ./permtest
+import ./envtest
 import ./exectest
 import ./forktest
 import ./fdtest
@@ -226,6 +227,11 @@ proc kmain() {.exportc, cdecl.} =
   let permTest = permTestVariant()
   if permTest >= 0:
     runPermTest(permTest)
+    katanaHalt()
+
+  let envTest = envTestVariant()
+  if envTest >= 0:
+    runEnvTest()
     katanaHalt()
 
   let execTest = execTestVariant()

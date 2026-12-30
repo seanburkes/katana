@@ -200,7 +200,11 @@ The flags are load-bearing:
   fresh address space is populated; file bytes are copied and
   `p_memsz - p_filesz` is zeroed. The initial stack is a four-page window ending
   at `0x8000100000` (bottom `0x80000FC000`) with System V-style
-  `[argc][argv...][NULL]` and a 16-byte-aligned `rsp`; no `envp` or auxv yet.
+  `[argc][argv...][NULL][envp...][NULL]` (up to 8 environment entries of 89
+  bytes) and a 16-byte-aligned `rsp`; there is no auxv yet. A path load with
+  zero supplied arguments synthesizes `argv[0]` from the exec path (bounded by
+  `MaxElfArgLen`); explicit arguments pass verbatim. Environment strings are
+  snapshotted from the owning task's bounded table at load time.
   Task IDs serve as process IDs with `parentId` and `exitStatus`; user tasks
   stay `tsDone` zombies until `taskReap`, `SYS_WAIT` blocks by re-executing
   `int 0x80` after wakeup, fault termination records
@@ -221,10 +225,10 @@ The flags are load-bearing:
   (`rip`/`rsp` from the loader, GPRs cleared, user `rsp`/`ss` in the 16-byte
   return tail) and returns through the shared trap-return router (`iretq` for
   `int 0x80` frames, `sysretq` for marked fast-syscall frames). The task keeps
-  its id, parent, scheduler state/weight, cwd, and fd table (including offsets
-  and unlinked-open lifetimes; there is no `O_CLOEXEC`), and resets its
-  per-task x87/SSE image and live CPU state to the default FXSAVE template
-  (`taskResetCurrentFpuState()`). `SYS_EXEC` is single-threaded, trap-only, and
+  its id, parent, scheduler state/weight, cwd, fd table (including offsets
+  and unlinked-open lifetimes; there is no `O_CLOEXEC`), and task environment,
+  and resets its per-task x87/SSE image and live CPU state to the default
+  FXSAVE template (`taskResetCurrentFpuState()`). `SYS_EXEC` is single-threaded, trap-only, and
   preserves the task's kernel stack and TSS `rsp0`. Audit counters track
   successful `execs` and failed `execFaults`.
 - **Fork and copy-on-write `SYS_FORK` (18):** `SYS_FORK()` takes no arguments
@@ -234,8 +238,9 @@ The flags are load-bearing:
   user `rip`/`rflags`/`rsp`/`ss` on its own static kernel stack; task-slot,
   frame, or fs-resource exhaustion returns
   `-ENOMEM` (invalid context `-EINVAL`) with no partial task. The child inherits
-  the parent's cwd, scheduler weight, and a snapshot of the parent's live
-  FXSAVE image (`fpuSave`s the parent first, then copies the 512-byte image);
+  the parent's cwd, scheduler weight, task environment, and a snapshot of the
+  parent's live FXSAVE image (`fpuSave`s the parent first, then copies the
+  512-byte image);
   it stays runnable only after all state is installed. `cloneAddressSpace()`
   copies only the user PML4 subtree, retains every leaf frame, and marks
   writable leaves read-only with software
@@ -272,11 +277,11 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (26 entries including `/bin/fs2probe`, `/bin/nameprobe`, `/bin/linkprobe`,
-  `/bin/hardlinkprobe`, `/bin/permprobe`, `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
-  `/bin/jobprobe`, `/bin/fullprobe`, `/bin/queryprobe`, and `/bin/utf8probe`;
-  the validated
-  archive cap is 256 KiB). `src/fs.nim` validates the whole image
+  (27 entries including `/bin/fs2probe`, `/bin/nameprobe`, `/bin/linkprobe`,
+  `/bin/hardlinkprobe`, `/bin/permprobe`, `/bin/envprobe`, `/bin/fdprobe`,
+  `/bin/pipeprobe`, `/bin/ttyprobe`, `/bin/jobprobe`, `/bin/fullprobe`,
+  `/bin/queryprobe`, and `/bin/utf8probe`; the validated archive cap is
+  512 KiB so the fixture set has headroom). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
   descriptor table (`MaxFdsPerTask = 8`) whose slots reference shared
@@ -714,6 +719,28 @@ The flags are load-bearing:
   `src/permtest.nim` verify owner/group/other enforcement, credentials,
   `EFAULT`, non-root ELF execute denial/allowance, hardlink metadata sharing,
   and two-boot persistence.
+- **Environment strings and `argv[0]` synthesis:** Every task slot carries a
+  bounded environment table (`MaxVars = 8`, `NAME` max 24 bytes with
+  letter/underscore start and alphanumeric/underscore tail, `VALUE` max 64
+  bytes, stored as `NAME=VALUE` of at most 89 bytes); it starts empty, is
+  copied on user spawn and fork, preserved across exec, isolated per task, and
+  cleared when a reaped slot becomes a fresh `Task()`. `SYS_GETENV` (47)
+  returns the value length and writes a NUL-terminated value (short buffer
+  `-ERANGE`, missing `-ENOENT`, bad name/value/flags `-EINVAL`); `SYS_SETENV`
+  (48) takes `(name, value, flags)` where flags 0 preserves an existing value
+  and 1 overwrites, returning `-ENOSPC` on a full table; `SYS_UNSETENV` (49)
+  succeeds for present or absent names; `SYS_ENV_ENTRY` (50) copies the raw
+  `NAME=VALUE` bytes at an index and returns `-ENOENT` past the end. All four
+  copy user strings/buffers through the fault-safe helpers and map bad user
+  pointers to `-EFAULT`; `getenvs`/`setenvs`/`unsetenvs`/`envEntries`/`envErrors`/
+  `envFaults` audit counters track them. The loader projects the table onto
+  the standard `envp` stack vector, and zero-argument `SYS_SPAWN`/`SYS_EXEC`
+  calls synthesize `argv[0]` from the path while explicit arguments stay
+  verbatim (preserving probe-mode arguments). The shell gains `export
+  NAME=value`, `unset NAME`, `env`, and `$NAME`/`${NAME}` expansion; `/bin/envprobe`
+  plus `src/envtest.nim` verify model limits/errors, ring-3 syscalls/EFAULT,
+  synthesized `argv[0]`, fork isolation, spawn inheritance, exec preservation,
+  and audit/resource cleanup.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -927,6 +954,17 @@ The flags are load-bearing:
   Advertising `?2004h/l` from `/bin/init`, mouse/clipboard sources, paste undo,
   paste during incremental search, and multi-line/wrap-aware editing remain
   deferred.
+- **User-owned `envp` pointer ABI instead of a per-task environment table:**
+  rejected for this milestone. The existing three-argument syscall ABI has no
+  room for an `envp` pointer without adding a fourth register convention or
+  new `execve`-style syscalls, and every process image would have to copy and
+  validate user-side pointer arrays. A fixed per-task table keeps environment
+  mutation syscall-driven, makes fork/spawn/exec inheritance and isolation
+  deterministic, and lets the loader build a standard System V `envp` stack;
+  user-memory `environ`, `execve(envp)` replacement, and auxv remain deferred.
+  Synthesizing `argv[0]` only when a caller supplies zero arguments preserves
+  the existing probe-mode ABI while giving `/bin/init` and bare `run`/`exec`
+  commands a conventional name.
 - **Lazy `CR0.TS` FPU switching or XSAVE/AVX state now:** rejected/deferred for
   this milestone. Eager `fxsave`/`fxrstor` of a fixed 512-byte image on real
   switches is simple, auditable, and bounded for the 16-slot task table; a
@@ -965,12 +1003,13 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-uaccess` | Build and boot the fault-safe user-copy self-test and the negative kernel-`#PF`-outside-copy variant, asserting `KATANA: UACCESS OK` or the `KATANA: EXC 14` halt once. |
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
 | `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |
-| `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run`/`exec` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
+| `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run`/`exec`/`export`/`unset`/`env`/`$VAR` output, cwd inheritance, environment audit counters, clean reap, and `KATANA: SHELL OK` once. |
 | `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
 | `just test-namespace` | Build and boot the rename/rmdir namespace self-test twice on the same disposable data disk, asserting file/directory rename, open-handle survival across rename and atomic replacement, directory subtree path rewrites with cwd updates, error errnos, `rmdir` emptiness/busy/root checks, audit counters (`renames`/`rmdirs`), the `/bin/nameprobe` ring-3 syscall probe and EFAULT copies, cross-boot persistence, phase summaries, host-side KATFS2 metadata/content checks, and `KATANA: NAMESPACE OK` once on the second boot. |
 | `just test-symlink` | Build and boot the symbolic-link/path-resolution self-test twice on the same disposable data disk, asserting KATFS2 symlink target extents, relative/absolute/intermediate/chained/dangling/loop resolution, expansion-sensitive `..`, bounded expansion `ELOOP`, final follow/no-follow rules for open/stat/mkdir/unlink/rename/rmdir/readlink/lstat, canonical cwd updates, dirent kind 3, target-length and EFAULT errors, the `/bin/linkprobe` ring-3 probe and `symlinks`/`readlinks`/`lstats` audit deltas, two-boot persistence, host KATFS2 `links=`/`--expect-link` validation, and `KATANA: SYMLINK OK` once on the second boot. |
 | `just test-hardlink` | Build and boot the hard-link/link-count self-test twice on the same disposable data disk, asserting KATFS2 alias/link-count validation, shared reads/writes/truncation, canonical-unlink-with-alias and last-descriptor free timing, link-count and audit deltas, rename/replace/same-file no-op/directory rewrite/symlink-follow behavior, error errnos including `ENOSPC`, `EFAULT` copies, the `/bin/hardlinkprobe` ring-3 probe, two-boot persistence of both canonical-file and unlinked-canonical aliases, host KATFS2 `--expect-hardlink`/`--expect-link-count` validation, and `KATANA: HARDLINK OK` once on the second boot. |
 | `just test-perm` | Build and boot the permissions/ownership/timestamp self-test twice on the same disposable data disk, asserting KATFS2 metadata validation, owner/group/other read/write/search enforcement, root bypass, `chmod`/`chown`/`utime` rules and errors, credential inheritance and syscall rules, timestamp mutation policies, hardlink metadata sharing and symlink-follow behavior, the `/bin/permprobe` ring-3 probe including non-root execute denial/allowance and EFAULT copies, audit deltas, two-boot persistence of exact metadata, host KATFS2 `--expect-mode`/`--expect-owner`/`--expect-atime`/`--expect-mtime` validation, and `KATANA: PERM OK` once on the second boot. |
+| `just test-env` | Build and boot the environment/argv[0] self-test, asserting task environment limits/overwrite/order/unset errors, initial `envp` stack projection, synthesized `argv[0]` for zero-argument loads versus verbatim explicit args, ring-3 getenv/setenv/unset/env-entry syscalls including short buffers and EFAULT copies, fork isolation, spawn inheritance, exec preservation, audit deltas, and clean frame/task/descriptor state with `KATANA: ENV OK` once. |
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |

@@ -309,6 +309,11 @@ proc runPositive() =
   let utimes = userAfter.utimes - userBefore.utimes
   let getuids = userAfter.getuids - userBefore.getuids
   let getgids = userAfter.getgids - userBefore.getgids
+  let getenvs = userAfter.getenvs - userBefore.getenvs
+  let setenvs = userAfter.setenvs - userBefore.setenvs
+  let unsetenvs = userAfter.unsetenvs - userBefore.unsetenvs
+  let envEntries = userAfter.envEntries - userBefore.envEntries
+  let envErrors = userAfter.envErrors - userBefore.envErrors
 
   var probeNode = -1
   var probeStat: FsStat
@@ -322,9 +327,9 @@ proc runPositive() =
 
   if chdirs != 4'u64:
     fail("chdir audit mismatch")
-  if spawns != 4'u64:
+  if spawns != 5'u64:
     fail("spawn audit mismatch")
-  if waits != 4'u64:
+  if waits != 5'u64:
     fail("wait audit mismatch")
   if fsErrors != 2'u64:
     fail("fs error audit mismatch")
@@ -352,6 +357,10 @@ proc runPositive() =
     fail("metadata command audit mismatch")
   if getuids != 1'u64 or getgids != 1'u64:
     fail("credential query audit mismatch")
+  if getenvs != 2'u64 or setenvs != 2'u64 or unsetenvs != 1'u64 or
+      envEntries != 1'u64 or envErrors != 1'u64 or
+      userAfter.envFaults != userBefore.envFaults:
+    fail("shell environment audit mismatch")
   if userAfter.consoleReads <= userBefore.consoleReads:
     fail("console read audit did not advance")
   if userAfter.getcwds <= userBefore.getcwds:
