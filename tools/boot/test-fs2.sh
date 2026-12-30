@@ -97,7 +97,7 @@ else
             check_out="$(python3 tools/boot/katfs2.py check "$data_img" \
                 --expect-sha256 "persist/hello.txt=$hello_sha" \
                 --expect-sha256 "persist/note.txt=$note_sha" 2>&1 || true)"
-            if [[ "$check_out" != "KATFS2: check ok files=3 dirs=29 usedBlocks=2 freeBlocks=32749" ]]; then
+            if [[ "$check_out" != "KATFS2: check ok files=3 dirs=29 links=0 usedBlocks=2 freeBlocks=32749" ]]; then
                 bad "host disk check failed: $check_out"
             else
                 ok "boot1 metadata/model/ring-3 + boot2 persistence + host KATFS2 check ($out1, $out2)"

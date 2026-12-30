@@ -46,6 +46,9 @@ typedef unsigned char u8;
 #define SYS_TCSETPGRP 33
 #define SYS_RENAME    34
 #define SYS_RMDIR     35
+#define SYS_SYMLINK   36
+#define SYS_READLINK  37
+#define SYS_LSTAT     38
 
 #define SIGINT   2
 #define SIGQUIT  3
@@ -63,6 +66,7 @@ typedef unsigned char u8;
 #define EBUSY 16
 #define ENOTTY 25
 #define ENOTEMPTY 39
+#define ELOOP 40
 
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -173,6 +177,7 @@ static const char *errno_text(i64 err) {
         case EMFILE: return "too many open files";
         case EPIPE: return "broken pipe";
         case ENOTEMPTY: return "directory not empty";
+        case ELOOP: return "too many levels of symbolic links";
         case ENAMETOOLONG: return "name too long";
         case EEXIST: return "file exists";
         case EFBIG: return "file too large";
@@ -756,6 +761,30 @@ static void cmd_rmdir(int argc, char **argv) {
     if (err < 0) print_error("rmdir", argv[1], err);
 }
 
+static void cmd_ln(int argc, char **argv) {
+    if (argc != 4 || !str_eq(argv[1], "-s")) {
+        write_str("ln: usage: ln -s <target> <link>\n");
+        return;
+    }
+    i64 err = syscall3(SYS_SYMLINK, (u64)argv[2], (u64)argv[3], 0);
+    if (err < 0) print_error("ln", argv[3], err);
+}
+
+static void cmd_readlink(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("readlink: usage: readlink <path>\n");
+        return;
+    }
+    char buf[128];
+    i64 n = syscall3(SYS_READLINK, (u64)argv[1], (u64)buf, sizeof(buf));
+    if (n < 0) {
+        print_error("readlink", argv[1], n);
+        return;
+    }
+    sys_write(buf, (u64)n);
+    write_char('\n');
+}
+
 static i64 write_all_stdout(const u8 *buf, u64 len) {
     u64 off = 0;
     while (off < len) {
@@ -802,8 +831,8 @@ static void cmd_clear(void) {
 
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
-              "rm <path> mv <src> <dst> rmdir <dir> cat [path] "
-              "run <path> [args...] "
+              "rm <path> mv <src> <dst> rmdir <dir> ln -s <target> <link> "
+              "readlink <path> cat [path] run <path> [args...] "
               "exec <path> [args...] echo ... clear help exit "
               "jobs fg [id] bg [id]; "
               "< <path> input redirect, > <path> output redirect, "
@@ -827,6 +856,10 @@ static void run_builtin(int argc, char **argv) {
         cmd_mv(argc, argv);
     } else if (str_eq(argv[0], "rmdir")) {
         cmd_rmdir(argc, argv);
+    } else if (str_eq(argv[0], "ln")) {
+        cmd_ln(argc, argv);
+    } else if (str_eq(argv[0], "readlink")) {
+        cmd_readlink(argc, argv);
     } else if (str_eq(argv[0], "cat")) {
         cmd_cat(argc, argv);
     } else if (str_eq(argv[0], "echo")) {

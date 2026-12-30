@@ -254,7 +254,7 @@ The test script then runs the host-side KATFS2 parser on the raw disk before
 cleanup. It confirms metadata validity and exact persisted contents:
 
 ```text
-KATFS2: check ok files=2 dirs=3 usedBlocks=2 freeBlocks=32749
+KATFS2: check ok files=2 dirs=3 links=0 usedBlocks=2 freeBlocks=32749
 persisted
 nested
 ```

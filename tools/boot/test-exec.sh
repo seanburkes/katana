@@ -109,7 +109,7 @@ else
             check_out="$(python3 tools/boot/katfs2.py check "$data_img" \
                 --expect-sha256 "work/execprobe=$probe_sha" \
                 --expect-sha256 "work/execdata.txt=$data_sha" 2>&1 || true)"
-            want_check="KATFS2: check ok files=2 dirs=1 usedBlocks=$used_blocks freeBlocks=$free_blocks"
+            want_check="KATFS2: check ok files=2 dirs=1 links=0 usedBlocks=$used_blocks freeBlocks=$free_blocks"
             if [[ "$check_out" != "$want_check" ]]; then
                 bad "host disk check failed: $check_out (want $want_check)"
             else

@@ -40,6 +40,7 @@ import ./fstest
 import ./shelltest
 import ./fs2test
 import ./nametest
+import ./linktest
 import ./exectest
 import ./forktest
 import ./fdtest
@@ -208,6 +209,11 @@ proc kmain() {.exportc, cdecl.} =
   let nameTest = nameTestVariant()
   if nameTest >= 0:
     runNameTest(nameTest)
+    katanaHalt()
+
+  let linkTest = linkTestVariant()
+  if linkTest >= 0:
+    runLinkTest(linkTest)
     katanaHalt()
 
   let execTest = execTestVariant()

@@ -40,13 +40,14 @@ const
   MaxFsPathBuffer* = 40
   DirEntrySize* = 64
   StatSize* = 16
+  MaxSymlinkExpansions = 8
+  MaxResolveWork = 2048
   MaxFdsPerTask* = 8
   FirstFileFd* = 3 # first fd normally used by files after default 0/1/2
   MaxOpenFilesPerTask* = MaxFdsPerTask
   MaxOpenFilesSystem* = MaxTasks * MaxFdsPerTask
   MaxDirBatch* = 16
   MaxFsReadChunk* = 4096'u64
-  TaskPathMaxInput = 192
 
   ArchiveHeaderSize = 32'u64
   ArchiveEntrySize = 64'u64
@@ -96,11 +97,13 @@ type
     fsNoDataDisk,
     fsBadWritable,
     fsWouldBlock,
-    fsBrokenPipe
+    fsBrokenPipe,
+    fsLoop
 
   FsKind* = enum
     fkFile,
-    fkDir
+    fkDir,
+    fkSymlink
 
   FsStat* = object
     kind*: FsKind
@@ -390,7 +393,10 @@ proc fsEntryCount*(): int {.inline.} =
   entryCountValue
 
 proc fsKindWire*(kind: FsKind): uint64 {.inline.} =
-  if kind == fkFile: 1'u64 else: 2'u64
+  case kind
+  of fkFile: 1'u64
+  of fkDir: 2'u64
+  of fkSymlink: 3'u64
 
 proc normalizePath(src: ptr uint8, srcLen: uint64,
     dst: var array[MaxFsPathBuffer, uint8], outLen: var int): FsError =
@@ -435,35 +441,6 @@ proc normalizePath(src: ptr uint8, srcLen: uint64,
   dst[dstLen] = 0'u8
   outLen = dstLen
   fsOk
-
-proc normalizeForTask(owner: TaskId, path: ptr uint8, pathLen: uint64,
-    dst: var array[MaxFsPathBuffer, uint8], outLen: var int): FsError =
-  outLen = 0
-  if not fsReadyValue:
-    return fsInvalidArchive
-  if path.isNil or pathLen == 0'u64:
-    return fsBadPath
-  let s = cast[ptr UncheckedArray[uint8]](path)
-  if s[0] == uint8(ord('/')):
-    return normalizePath(path, pathLen, dst, outLen)
-  let idx = int(owner)
-  if idx < 0 or idx >= int(MaxTasks):
-    return fsBadHandle
-  let cwdLen = cwdLens[idx]
-  var combined: array[TaskPathMaxInput, uint8]
-  var total = 0
-  if cwdLen > 0:
-    for k in 0 ..< cwdLen:
-      combined[total] = cwdPaths[idx][k]
-      inc total
-    combined[total] = uint8(ord('/'))
-    inc total
-  if pathLen > uint64(TaskPathMaxInput - total):
-    return fsNameTooLong
-  for k in 0 ..< int(pathLen):
-    combined[total + k] = s[k]
-  total += int(pathLen)
-  normalizePath(addr combined[0], uint64(total), dst, outLen)
 
 proc resolveNormalized(norm: var array[MaxFsPathBuffer, uint8],
     normLen: int, outNode: var int): FsError =
@@ -567,6 +544,190 @@ proc nodeSize(node: int): uint64 =
   else:
     0'u64
 
+proc nodeIsSymlink(node: int): bool =
+  isWritableNode(node) and fs2EntryIsSymlink(writableIndex(node))
+
+proc nodeReadSymlink(node: int, dst: ptr uint8, maxLen: uint64,
+    outLen: var uint64): FsError =
+  outLen = 0'u64
+  if not isWritableNode(node) or not nodeIsSymlink(node):
+    return fsBadArgument
+  let err = fs2ReadSymlink(writableIndex(node), dst, maxLen, outLen)
+  if err != f2Ok:
+    return fs2ToFsError(err)
+  fsOk
+
+proc lookupExactOverlay(path: ptr uint8, pathLen: int,
+    outNode: var int): FsError =
+  outNode = -1
+  if pathLen == 0:
+    return fsOk
+  if fs2Mounted():
+    var widx = -1
+    let ferr = fs2FindPath(path, pathLen, widx)
+    if ferr == f2Ok:
+      outNode = writableNode(widx)
+      return fsOk
+    if ferr != f2NotFound:
+      return fs2ToFsError(ferr)
+  let aidx = findEntryPath(archiveBase, entryCountValue, path, pathLen)
+  if aidx >= 0:
+    outNode = aidx
+    return fsOk
+  fsNotFound
+
+proc copyResolvedNorm(src: var array[MaxFsPathBuffer, uint8], srcLen: int,
+    dst: var array[MaxFsPathBuffer, uint8], dstLen: var int) {.inline.} =
+  dstLen = srcLen
+  for k in 0 ..< srcLen:
+    dst[k] = src[k]
+  for k in srcLen ..< MaxFsPathBuffer:
+    dst[k] = 0'u8
+
+proc resolvePathForTask(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    followFinal, allowMissing: bool, outNode: var int,
+    outMissing: var bool, outNorm: var array[MaxFsPathBuffer, uint8],
+    outNormLen: var int): FsError =
+  outNode = -1
+  outMissing = false
+  outNormLen = 0
+  if not fsReadyValue:
+    return fsInvalidArchive
+  if path.isNil or pathLen == 0'u64:
+    return fsBadPath
+  if pathLen > uint64(MaxResolveWork):
+    return fsNameTooLong
+  let s = cast[ptr UncheckedArray[uint8]](path)
+  for i in 0 ..< int(pathLen):
+    if s[i] == 0'u8:
+      return fsBadPath
+  var resolved: array[MaxFsPathBuffer, uint8]
+  var resolvedLen = 0
+  if s[0] == uint8(ord('/')):
+    resolvedLen = 0
+  else:
+    let idx = int(owner)
+    if idx < 0 or idx >= int(MaxTasks):
+      return fsBadHandle
+    resolvedLen = cwdLens[idx]
+    for k in 0 ..< resolvedLen:
+      resolved[k] = cwdPaths[idx][k]
+  var work: array[MaxResolveWork, uint8]
+  var workPos = 0
+  var workLen = int(pathLen)
+  for i in 0 ..< workLen:
+    work[i] = s[i]
+  var expansions = 0
+  while true:
+    while workPos < workLen and work[workPos] == uint8(ord('/')):
+      inc workPos
+    if workPos >= workLen:
+      var node = -1
+      let lerr = lookupExactOverlay(addr resolved[0], resolvedLen, node)
+      if lerr != fsOk:
+        return lerr
+      outNode = node
+      copyResolvedNorm(resolved, resolvedLen, outNorm, outNormLen)
+      return fsOk
+    let compStart = workPos
+    while workPos < workLen and work[workPos] != uint8(ord('/')):
+      inc workPos
+    let compEnd = workPos
+    let compLen = compEnd - compStart
+    var trailingSlash = false
+    if workPos < workLen and work[workPos] == uint8(ord('/')):
+      trailingSlash = true
+      while workPos < workLen and work[workPos] == uint8(ord('/')):
+        inc workPos
+    let more = workPos < workLen
+    if compLen == 1 and work[compStart] == uint8(ord('.')):
+      continue
+    if compLen == 2 and work[compStart] == uint8(ord('.')) and
+        work[compStart + 1] == uint8(ord('.')):
+      if resolvedLen > 0:
+        var p = resolvedLen
+        while p > 0 and resolved[p - 1] != uint8(ord('/')):
+          dec p
+        if p > 0:
+          resolvedLen = p - 1
+        else:
+          resolvedLen = 0
+      continue
+    let oldResolvedLen = resolvedLen
+    if resolvedLen > 0:
+      if resolvedLen + 1 + compLen > MaxFsPathChars:
+        return fsNameTooLong
+      resolved[resolvedLen] = uint8(ord('/'))
+      inc resolvedLen
+    else:
+      if compLen > MaxFsPathChars:
+        return fsNameTooLong
+    for k in 0 ..< compLen:
+      resolved[resolvedLen + k] = work[compStart + k]
+    resolvedLen += compLen
+    var node = -1
+    let lerr = lookupExactOverlay(addr resolved[0], resolvedLen, node)
+    if lerr == fsNotFound:
+      if more or trailingSlash:
+        return fsNotFound
+      if allowMissing:
+        outMissing = true
+        outNode = -1
+        copyResolvedNorm(resolved, resolvedLen, outNorm, outNormLen)
+        return fsOk
+      return fsNotFound
+    elif lerr != fsOk:
+      return lerr
+    let finalComponent = not more
+    if nodeIsSymlink(node):
+      if finalComponent and not followFinal and not trailingSlash:
+        outNode = node
+        copyResolvedNorm(resolved, resolvedLen, outNorm, outNormLen)
+        return fsOk
+      inc expansions
+      if expansions > MaxSymlinkExpansions:
+        return fsLoop
+      var target: array[Fs2MaxSymlinkBytes, uint8]
+      var targetLen = 0'u64
+      let terr = nodeReadSymlink(node, addr target[0],
+        uint64(Fs2MaxSymlinkBytes), targetLen)
+      if terr != fsOk:
+        return terr
+      if targetLen == 0'u64:
+        return fsBadArgument
+      let tlen = int(targetLen)
+      if target[0] == uint8(ord('/')):
+        resolvedLen = 0
+      else:
+        resolvedLen = oldResolvedLen
+      let oldRemLen = workLen - workPos
+      for k in 0 ..< oldRemLen:
+        work[k] = work[workPos + k]
+      let sepLen = if oldRemLen > 0 or trailingSlash: 1 else: 0
+      let addLen = tlen + sepLen
+      if addLen + oldRemLen > work.len:
+        return fsNameTooLong
+      var idx = oldRemLen - 1
+      while idx >= 0:
+        work[idx + addLen] = work[idx]
+        dec idx
+      for k in 0 ..< tlen:
+        work[k] = target[k]
+      if sepLen == 1:
+        work[tlen] = uint8(ord('/'))
+      workLen = addLen + oldRemLen
+      workPos = 0
+      continue
+    if finalComponent:
+      if trailingSlash and not nodeIsDir(node):
+        return fsNotDir
+      outNode = node
+      copyResolvedNorm(resolved, resolvedLen, outNorm, outNormLen)
+      return fsOk
+    if not nodeIsDir(node):
+      return fsNotDir
+  fsNotFound
+
 proc resolveOverlayNormalized(norm: var array[MaxFsPathBuffer, uint8],
     normLen: int, outNode: var int): FsError =
   outNode = -1
@@ -609,30 +770,14 @@ proc resolveOverlayNormalized(norm: var array[MaxFsPathBuffer, uint8],
 proc fsResolveForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
     outNode: var int): FsError =
   ## Resolve a path against the task's working directory over the writable
-  ## overlay and initramfs fallback.
+  ## overlay and initramfs fallback, following symlinks including the final
+  ## component.
   outNode = -1
   var norm: array[MaxFsPathBuffer, uint8]
   var normLen = 0
-  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
-  if nerr != fsOk:
-    return nerr
-  resolveOverlayNormalized(norm, normLen, outNode)
-
-proc checkParentDir(norm: var array[MaxFsPathBuffer, uint8],
-    normLen: int): FsError =
-  var lastSlash = -1
-  for k in 0 ..< normLen:
-    if norm[k] == uint8(ord('/')):
-      lastSlash = k
-  if lastSlash < 0:
-    return fsOk
-  var parentNode = -1
-  let perr = resolveOverlayNormalized(norm, lastSlash, parentNode)
-  if perr != fsOk:
-    return perr
-  if not nodeIsDir(parentNode):
-    return fsNotDir
-  fsOk
+  var missing = false
+  resolvePathForTask(owner, path, pathLen, true, false, outNode, missing,
+    norm, normLen)
 
 proc fsMountWritable*(): FsError =
   if not fsReadyValue:
@@ -667,11 +812,10 @@ proc fsChdirForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64): FsError =
     return fsBadHandle
   var norm: array[MaxFsPathBuffer, uint8]
   var normLen = 0
-  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
-  if nerr != fsOk:
-    return nerr
   var node = -1
-  let rerr = resolveOverlayNormalized(norm, normLen, node)
+  var missing = false
+  let rerr = resolvePathForTask(owner, path, pathLen, true, false,
+    node, missing, norm, normLen)
   if rerr != fsOk:
     return rerr
   var stat: FsStat
@@ -737,11 +881,14 @@ proc fsNodeStat*(node: int, outStat: var FsStat): FsError =
     if idx < 0 or idx >= Fs2MaxEntries:
       return fsNotFound
     let kind = fs2EntryKind(idx)
-    if kind == 0'u32 or kind == 4'u32:
+    if kind == KindFree or kind == KindUnlinked:
       return fsNotFound
-    if kind == 2'u32:
+    if kind == KindDir:
       outStat.kind = fkDir
       outStat.size = 0'u64
+    elif kind == KindSymlink:
+      outStat.kind = fkSymlink
+      outStat.size = fs2EntrySize(idx)
     else:
       outStat.kind = fkFile
       outStat.size = fs2EntrySize(idx)
@@ -974,14 +1121,14 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
     return fsBadArgument
   var norm: array[MaxFsPathBuffer, uint8]
   var normLen = 0
-  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
-  if nerr != fsOk:
-    return nerr
   var node = -1
-  let rerr = resolveOverlayNormalized(norm, normLen, node)
-  if rerr != fsOk and rerr != fsNotFound:
+  var missing = false
+  let create = (flags and FsOpenCreate) != 0'u64
+  let rerr = resolvePathForTask(owner, path, pathLen, true, create,
+    node, missing, norm, normLen)
+  if rerr != fsOk:
     return rerr
-  let exists = rerr == fsOk
+  let exists = not missing
   let slot = freeSlotFor(owner)
   if slot < 0:
     return fsTooManyFiles
@@ -1012,15 +1159,14 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
         if access != 0'u64 and not isWritableNode(node):
           return fsReadOnly
   else:
-    if (flags and FsOpenCreate) == 0'u64:
+    if not create:
       return fsNotFound
+    if normLen == 0:
+      return fsExists
     if not fs2Mounted():
       return fsReadOnly
-    let perr = checkParentDir(norm, normLen)
-    if perr != fsOk:
-      return perr
     var widx = -1
-    let cerr = fs2CreateEntry(addr norm[0], normLen, 1'u32, widx)
+    let cerr = fs2CreateEntry(addr norm[0], normLen, KindFile, widx)
     if cerr != f2Ok:
       return fs2ToFsError(cerr)
     node = writableNode(widx)
@@ -1413,27 +1559,86 @@ proc fsMkdirForTask*(owner: TaskId, path: ptr uint8,
     pathLen: uint64): FsError =
   var norm: array[MaxFsPathBuffer, uint8]
   var normLen = 0
-  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
-  if nerr != fsOk:
-    return nerr
+  var node = -1
+  var missing = false
+  let rerr = resolvePathForTask(owner, path, pathLen, false, true,
+    node, missing, norm, normLen)
+  if rerr != fsOk:
+    return rerr
+  if not missing:
+    return fsExists
   if normLen == 0:
     return fsExists
-  var node = -1
-  let rerr = resolveOverlayNormalized(norm, normLen, node)
-  if rerr == fsOk:
-    return fsExists
-  if rerr != fsNotFound:
-    return rerr
   if not fs2Mounted():
     return fsReadOnly
-  let perr = checkParentDir(norm, normLen)
-  if perr != fsOk:
-    return perr
   var widx = -1
-  let cerr = fs2CreateEntry(addr norm[0], normLen, 2'u32, widx)
+  let cerr = fs2CreateEntry(addr norm[0], normLen, KindDir, widx)
   if cerr != f2Ok:
     return fs2ToFsError(cerr)
   fsOk
+
+proc fsSymlinkForTask*(owner: TaskId, target: ptr uint8,
+    targetLen: uint64, linkPath: ptr uint8, linkPathLen: uint64): FsError =
+  if target.isNil or targetLen == 0'u64:
+    return fsBadArgument
+  if targetLen > uint64(Fs2MaxSymlinkBytes):
+    return fsNameTooLong
+  let t = cast[ptr UncheckedArray[uint8]](target)
+  for k in 0 ..< int(targetLen):
+    if t[k] == 0'u8:
+      return fsBadArgument
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  var node = -1
+  var missing = false
+  let rerr = resolvePathForTask(owner, linkPath, linkPathLen, false, true,
+    node, missing, norm, normLen)
+  if rerr != fsOk:
+    return rerr
+  if not missing:
+    return fsExists
+  if normLen == 0:
+    return fsExists
+  if not fs2Mounted():
+    return fsReadOnly
+  var widx = -1
+  let cerr = fs2CreateSymlink(addr norm[0], normLen, target, int(targetLen),
+    widx)
+  if cerr != f2Ok:
+    return fs2ToFsError(cerr)
+  fsOk
+
+proc fsReadlinkForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    dst: ptr uint8, maxLen: uint64, outLen: var uint64): FsError =
+  outLen = 0'u64
+  if maxLen == 0'u64 or dst.isNil:
+    return fsBadArgument
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  var node = -1
+  var missing = false
+  let rerr = resolvePathForTask(owner, path, pathLen, false, false,
+    node, missing, norm, normLen)
+  if rerr != fsOk:
+    return rerr
+  if not nodeIsSymlink(node):
+    return fsBadArgument
+  let lerr = nodeReadSymlink(node, dst, maxLen, outLen)
+  if lerr != fsOk:
+    return lerr
+  fsOk
+
+proc fsLstatForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    outStat: var FsStat): FsError =
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  var node = -1
+  var missing = false
+  let rerr = resolvePathForTask(owner, path, pathLen, false, false,
+    node, missing, norm, normLen)
+  if rerr != fsOk:
+    return rerr
+  fsNodeStat(node, outStat)
 
 proc cwdPathMatchesPrefix(ownerIdx: int, norm: ptr uint8,
     normLen: int, outDescendant: var bool): bool =
@@ -1497,18 +1702,20 @@ proc fsRenameForTask*(owner: TaskId, oldPath: ptr uint8, oldLen: uint64,
   var newNorm: array[MaxFsPathBuffer, uint8]
   var oldNormLen = 0
   var newNormLen = 0
-  let oerr = normalizeForTask(owner, oldPath, oldLen, oldNorm, oldNormLen)
-  if oerr != fsOk:
-    return oerr
-  let nerr = normalizeForTask(owner, newPath, newLen, newNorm, newNormLen)
-  if nerr != fsOk:
-    return nerr
-  if oldNormLen == 0 or newNormLen == 0:
-    return fsBadArgument
   var oldNode = -1
-  let rerr = resolveOverlayNormalized(oldNorm, oldNormLen, oldNode)
+  var newNode = -1
+  var oldMissing = false
+  var newMissing = false
+  let rerr = resolvePathForTask(owner, oldPath, oldLen, false, false,
+    oldNode, oldMissing, oldNorm, oldNormLen)
   if rerr != fsOk:
     return rerr
+  let nres = resolvePathForTask(owner, newPath, newLen, false, true,
+    newNode, newMissing, newNorm, newNormLen)
+  if nres != fsOk:
+    return nres
+  if oldNormLen == 0 or newNormLen == 0:
+    return fsBadArgument
   if not isWritableNode(oldNode):
     return fsReadOnly
   if oldNormLen == newNormLen:
@@ -1519,20 +1726,13 @@ proc fsRenameForTask*(owner: TaskId, oldPath: ptr uint8, oldLen: uint64,
         break
     if same:
       return fsOk
-  var newNode = -1
-  let nres = resolveOverlayNormalized(newNorm, newNormLen, newNode)
-  if nres != fsOk and nres != fsNotFound:
-    return nres
-  if nres == fsOk:
+  if not newMissing:
     if not isWritableNode(newNode):
       return fsReadOnly
     if writableIndex(newNode) == writableIndex(oldNode):
       return fsOk
     if nodeIsDir(newNode) and cwdInsideOrAt(addr newNorm[0], newNormLen):
       return fsBusy
-  let perr = checkParentDir(newNorm, newNormLen)
-  if perr != fsOk:
-    return perr
   if nodeIsDir(oldNode):
     let cerr = checkCwdRename(addr oldNorm[0], oldNormLen,
       addr newNorm[0], newNormLen)
@@ -1550,15 +1750,14 @@ proc fsRmdirForTask*(owner: TaskId, path: ptr uint8,
     pathLen: uint64): FsError =
   var norm: array[MaxFsPathBuffer, uint8]
   var normLen = 0
-  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
-  if nerr != fsOk:
-    return nerr
-  if normLen == 0:
-    return fsBadArgument
   var node = -1
-  let rerr = resolveOverlayNormalized(norm, normLen, node)
+  var missing = false
+  let rerr = resolvePathForTask(owner, path, pathLen, false, false,
+    node, missing, norm, normLen)
   if rerr != fsOk:
     return rerr
+  if normLen == 0:
+    return fsBadArgument
   if not isWritableNode(node):
     if nodeIsDir(node):
       return fsReadOnly
@@ -1576,15 +1775,14 @@ proc fsUnlinkForTask*(owner: TaskId, path: ptr uint8,
     pathLen: uint64): FsError =
   var norm: array[MaxFsPathBuffer, uint8]
   var normLen = 0
-  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
-  if nerr != fsOk:
-    return nerr
-  if normLen == 0:
-    return fsIsDir
   var node = -1
-  let rerr = resolveOverlayNormalized(norm, normLen, node)
+  var missing = false
+  let rerr = resolvePathForTask(owner, path, pathLen, false, false,
+    node, missing, norm, normLen)
   if rerr != fsOk:
     return rerr
+  if normLen == 0:
+    return fsIsDir
   if not isWritableNode(node):
     return fsReadOnly
   if nodeIsDir(node):
@@ -1715,7 +1913,10 @@ proc collectChildren(dirNode: int,
         if nameLen > 0 and nameLen <= 48:
           for k in 0 ..< nameLen:
             nameBuf[k] = fs2EntryPathByte(i, nameStart + k)
-          let kind = if fs2EntryIsDir(i): 2'u64 else: 1'u64
+          let kind =
+            if fs2EntryIsDir(i): 2'u64
+            elif fs2EntryIsSymlink(i): 3'u64
+            else: 1'u64
           addMergedChild(children, count, kind, nameBuf, nameLen)
 
 proc put64Wire(dst: var array[DirEntrySize, uint8], off: int,

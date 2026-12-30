@@ -14,7 +14,7 @@ Layout (all little-endian, 512-byte sectors):
     48  dataStartSector u64
     56  dataSectorCount u64
   entries: entryCapacity * 128-byte records starting at entriesStartSector
-    0   kind u32 (0 free, 1 file, 2 dir)
+    0   kind u32 (0 free, 1 file, 2 dir, 4 symlink)
     4   pathLen u32
     8   size u64
     16  extentStart u64
@@ -39,6 +39,7 @@ MAX_PATH = 39
 PATH_FIELD = 40
 MAX_FILE_SECTORS = 128
 MAX_FILE_BYTES = MAX_FILE_SECTORS * SECTOR
+MAX_SYMLINK_BYTES = 127
 DEFAULT_SIZE_MIB = 16
 
 SUPER = struct.Struct("<8sIIQIIQQQQ")
@@ -46,6 +47,7 @@ ENTRY = struct.Struct("<IIQQQ40s56s")
 KIND_FREE = 0
 KIND_FILE = 1
 KIND_DIR = 2
+KIND_SYMLINK = 4
 
 
 def geometry(total_sectors):
@@ -134,7 +136,7 @@ def parse_and_check(path):
             if plen or size or extent_start or extent_sectors or any(name):
                 raise ValueError(f"free entry {i} not zero")
             continue
-        if kind not in (KIND_FILE, KIND_DIR):
+        if kind not in (KIND_FILE, KIND_DIR, KIND_SYMLINK):
             raise ValueError(f"entry {i} bad kind {kind}")
         if plen == 0 or plen > MAX_PATH or plen >= PATH_FIELD:
             raise ValueError(f"entry {i} bad pathLen")
@@ -150,6 +152,9 @@ def parse_and_check(path):
             if size or extent_start or extent_sectors:
                 raise ValueError(f"dir {p} has data")
         else:
+            if kind == KIND_SYMLINK:
+                if size == 0 or size > MAX_SYMLINK_BYTES or extent_sectors != 1:
+                    raise ValueError(f"symlink {p} bad target extent")
             if size > MAX_FILE_BYTES:
                 raise ValueError(f"file {p} too large")
             if extent_sectors > MAX_FILE_SECTORS:
@@ -203,6 +208,23 @@ def cmd_format(args):
 def cmd_check(args):
     info = parse_and_check(args.image)
     files = {p: (size, start, count) for kind, p, size, start, count in info["entries"] if kind == KIND_FILE}
+    links = {p: (size, start, count) for kind, p, size, start, count in info["entries"] if kind == KIND_SYMLINK}
+    for spec in args.expect_link or []:
+        if "=" not in spec:
+            print(f"katfs2: bad --expect-link {spec!r}", file=sys.stderr)
+            return 2
+        path, want = spec.split("=", 1)
+        if path not in links:
+            print(f"katfs2: expected symlink missing: {path}", file=sys.stderr)
+            return 1
+        size, start, count = links[path]
+        with open(args.image, "rb") as f:
+            f.seek(start * SECTOR)
+            content = f.read(size)
+        if content != want.encode():
+            print(f"katfs2: symlink target mismatch for {path}: {content!r} != {want!r}",
+                  file=sys.stderr)
+            return 1
     for spec in args.expect_sha256 or []:
         if "=" not in spec:
             print(f"katfs2: bad --expect-sha256 {spec!r}", file=sys.stderr)
@@ -222,7 +244,8 @@ def cmd_check(args):
             return 1
     nfiles = sum(1 for kind, *_ in info["entries"] if kind == KIND_FILE)
     ndirs = sum(1 for kind, *_ in info["entries"] if kind == KIND_DIR)
-    print(f"KATFS2: check ok files={nfiles} dirs={ndirs} "
+    nlinks = sum(1 for kind, *_ in info["entries"] if kind == KIND_SYMLINK)
+    print(f"KATFS2: check ok files={nfiles} dirs={ndirs} links={nlinks} "
           f"usedBlocks={info['used_blocks']} freeBlocks={info['free_blocks']}")
     return 0
 
@@ -249,6 +272,7 @@ def main():
     p = sub.add_parser("check")
     p.add_argument("image")
     p.add_argument("--expect-sha256", action="append")
+    p.add_argument("--expect-link", action="append")
     p.set_defaults(func=cmd_check)
     p = sub.add_parser("cat")
     p.add_argument("image")

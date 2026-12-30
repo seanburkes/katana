@@ -326,6 +326,10 @@ test-fs2:
 test-namespace:
     @tools/boot/test-namespace.sh
 
+# Build and boot symbolic-link/path-resolution self-test (two boots, same disk).
+test-symlink:
+    @tools/boot/test-symlink.sh
+
 # Build and boot exec/writable-ELF self-test (two boots, same disk).
 test-exec:
     @tools/boot/test-exec.sh

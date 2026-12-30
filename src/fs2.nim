@@ -25,10 +25,12 @@ const
   DataStartSector = Fs2DataStartSector
   DataSectors = Fs2DataSectors
 
-  KindFree = 0'u32
-  KindFile = 1'u32
-  KindDir = 2'u32
-  KindUnlinked = 3'u32
+  KindFree* = 0'u32
+  KindFile* = 1'u32
+  KindDir* = 2'u32
+  KindUnlinked* = 3'u32
+  KindSymlink* = 4'u32
+  Fs2MaxSymlinkBytes* = 127
 
   SuperVersionOffset = 8'u64
   SuperSectorSizeOffset = 12'u64
@@ -87,6 +89,7 @@ type
     unlinks*: uint64
     renames*: uint64
     rmdirs*: uint64
+    symlinks*: uint64
     truncates*: uint64
     allocs*: uint64
     frees*: uint64
@@ -117,6 +120,7 @@ var
   unlinkCountValue {.volatile.}: uint64 = 0
   renameCountValue {.volatile.}: uint64 = 0
   rmdirCountValue {.volatile.}: uint64 = 0
+  symlinkCountValue {.volatile.}: uint64 = 0
   truncateCountValue {.volatile.}: uint64 = 0
   allocCountValue {.volatile.}: uint64 = 0
   freeCountValue {.volatile.}: uint64 = 0
@@ -213,7 +217,8 @@ proc pathHasChildPrefix(path: ptr uint8, pathLen: int,
   true
 
 proc entryPathUnderDir(index: int, dirPath: ptr uint8, dirLen: int): bool =
-  if entryKindRaw(index) != KindFile and entryKindRaw(index) != KindDir:
+  let k = entryKindRaw(index)
+  if k != KindFile and k != KindDir and k != KindSymlink:
     return false
   let plen = entryPathLenRaw(index)
   if plen <= dirLen:
@@ -227,7 +232,8 @@ proc entryPathUnderDir(index: int, dirPath: ptr uint8, dirLen: int): bool =
 
 proc pathHasDescendant(path: ptr uint8, pathLen: int): bool =
   for i in 0 ..< Fs2MaxEntries:
-    if entryKindRaw(i) != KindFile and entryKindRaw(i) != KindDir:
+    let k = entryKindRaw(i)
+    if k != KindFile and k != KindDir and k != KindSymlink:
       continue
     let plen = entryPathLenRaw(i)
     if plen <= pathLen:
@@ -353,7 +359,7 @@ proc validateMetadataBytes*(superBytes, entriesBytes,
         if byteAt(e, EntPathOffset + k) != 0'u8:
           return f2BadEntry
       continue
-    if kind != KindFile and kind != KindDir:
+    if kind != KindFile and kind != KindDir and kind != KindSymlink:
       return f2BadEntry
     if plen <= 0 or plen > Fs2MaxPathChars or plen >= Fs2PathFieldSize:
       return f2BadPath
@@ -367,7 +373,7 @@ proc validateMetadataBytes*(superBytes, entriesBytes,
       let e2 = cast[ptr uint8](cast[uint64](entriesBytes) +
         uint64(j * Fs2EntrySize))
       let kind2 = rd32(e2, EntKindOffset)
-      if kind2 != KindFile and kind2 != KindDir:
+      if kind2 != KindFile and kind2 != KindDir and kind2 != KindSymlink:
         continue
       let plen2 = int(rd32(e2, EntPathLenOffset))
       if plen2 != plen:
@@ -387,6 +393,10 @@ proc validateMetadataBytes*(superBytes, entriesBytes,
         return f2BadExtent
       if size > extSectors * Fs2SectorSize:
         return f2BadExtent
+      if kind == KindSymlink:
+        if size == 0'u64 or size > uint64(Fs2MaxSymlinkBytes) or
+            extSectors != 1'u64:
+          return f2BadExtent
       if extSectors == 0'u64:
         if size != 0'u64 or extStart != 0'u64:
           return f2BadExtent
@@ -494,7 +504,7 @@ proc fs2EntryIsLive*(index: int): bool =
   if index < 0 or index >= Fs2MaxEntries:
     return false
   let k = entryKindRaw(index)
-  k == KindFile or k == KindDir
+  k == KindFile or k == KindDir or k == KindSymlink
 
 proc fs2EntryPathLen*(index: int): int =
   if not fs2EntryIsLive(index):
@@ -510,7 +520,7 @@ proc fs2EntrySize*(index: int): uint64 =
   if index < 0 or index >= Fs2MaxEntries:
     return 0'u64
   let k = entryKindRaw(index)
-  if k == KindFile or k == KindUnlinked:
+  if k == KindFile or k == KindUnlinked or k == KindSymlink:
     return entrySizeRaw(index)
   if k == KindDir:
     return 0'u64
@@ -518,6 +528,9 @@ proc fs2EntrySize*(index: int): uint64 =
 
 proc fs2EntryIsDir*(index: int): bool =
   index >= 0 and index < Fs2MaxEntries and entryKindRaw(index) == KindDir
+
+proc fs2EntryIsSymlink*(index: int): bool =
+  index >= 0 and index < Fs2MaxEntries and entryKindRaw(index) == KindSymlink
 
 proc fs2FindPath*(path: ptr uint8, pathLen: int, outIdx: var int): Fs2Error =
   outIdx = -1
@@ -527,7 +540,7 @@ proc fs2FindPath*(path: ptr uint8, pathLen: int, outIdx: var int): Fs2Error =
     return f2BadPath
   for i in 0 ..< Fs2MaxEntries:
     let k = entryKindRaw(i)
-    if k != KindFile and k != KindDir:
+    if k != KindFile and k != KindDir and k != KindSymlink:
       continue
     if entryPathLenRaw(i) != pathLen:
       continue
@@ -806,7 +819,7 @@ proc unlinkFileEntryInMemory(index: int): Fs2Error =
   let k = entryKindRaw(index)
   if k == KindDir:
     return f2IsDir
-  if k != KindFile:
+  if k != KindFile and k != KindSymlink:
     return f2BadHandle
   if refs[index] > 0'u32:
     wr32(entryPtr(index), EntKindOffset, KindUnlinked)
@@ -853,7 +866,8 @@ proc fs2RenamePath*(oldPath: ptr uint8, oldLen: int,
     return f2Ok
   let oldKind = entryKindRaw(oldIdx)
   let oldIsDir = oldKind == KindDir
-  if oldKind != KindFile and oldKind != KindDir:
+  if oldKind != KindFile and oldKind != KindDir and
+      oldKind != KindSymlink:
     return f2BadHandle
   var newIdx = -1
   let nerr = fs2FindPath(newPath, newLen, newIdx)
@@ -875,7 +889,7 @@ proc fs2RenamePath*(oldPath: ptr uint8, oldLen: int,
     else:
       if newKind == KindDir:
         return f2IsDir
-      if newKind != KindFile:
+      if newKind != KindFile and newKind != KindSymlink:
         return f2BadHandle
 
   if oldIsDir:
@@ -900,7 +914,7 @@ proc fs2RenamePath*(oldPath: ptr uint8, oldLen: int,
         if j == oldIdx or j == newIdx or j == i:
           continue
         let jk = entryKindRaw(j)
-        if jk != KindFile and jk != KindDir:
+        if jk != KindFile and jk != KindDir and jk != KindSymlink:
           continue
         if entryPathUnderDir(j, oldPath, oldLen):
           continue
@@ -945,7 +959,7 @@ proc fs2RemoveDirEntry*(index: int): Fs2Error =
   if index < 0 or index >= Fs2MaxEntries:
     return f2BadHandle
   let k = entryKindRaw(index)
-  if k == KindFile or k == KindUnlinked:
+  if k == KindFile or k == KindUnlinked or k == KindSymlink:
     return f2NotDir
   if k != KindDir:
     return f2BadHandle
@@ -969,6 +983,84 @@ proc fs2RemoveDirEntry*(index: int): Fs2Error =
   rmdirCountValue = rmdirCountValue + 1'u64
   f2Ok
 
+proc fs2CreateSymlink*(path: ptr uint8, pathLen: int,
+    target: ptr uint8, targetLen: int, outIdx: var int): Fs2Error =
+  outIdx = -1
+  if not mountedValue:
+    return f2NotMounted
+  if path.isNil or not pathIsCanonical(path, pathLen):
+    return f2BadPath
+  if target.isNil or targetLen <= 0:
+    return f2BadPath
+  if targetLen > Fs2MaxSymlinkBytes:
+    return f2NameTooLong
+  for k in 0 ..< targetLen:
+    if byteAt(target, k) == 0'u8:
+      return f2BadPath
+  var existing = -1
+  if fs2FindPath(path, pathLen, existing) == f2Ok:
+    return f2Exists
+  var slot = -1
+  for i in 0 ..< Fs2MaxEntries:
+    if entryKindRaw(i) == KindFree:
+      slot = i
+      break
+  if slot < 0:
+    return f2NoSpace
+  var start = 0'u64
+  if not findFreeExtent(1'u64, start):
+    return f2NoSpace
+  backupMetadataState()
+  zeroEntry(slot)
+  setEntryPath(slot, path, pathLen)
+  wr32(entryPtr(slot), EntKindOffset, KindSymlink)
+  setEntrySize(slot, uint64(targetLen))
+  setEntryExtent(slot, start, 1'u64)
+  for i in 0 ..< Fs2SectorSize:
+    ioBuf[i] = 0'u8
+  for k in 0 ..< targetLen:
+    ioBuf[k] = byteAt(target, k)
+  if blockdevWriteSector(dataDev, start, addr ioBuf[0]) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    restoreMetadataState()
+    return f2IoError
+  setExtentUsed(start, 1'u64, true)
+  let perr = persistMetadata()
+  if perr != f2Ok:
+    restoreMetadataState()
+    return perr
+  outIdx = slot
+  createCountValue = createCountValue + 1'u64
+  allocCountValue = allocCountValue + 1'u64
+  symlinkCountValue = symlinkCountValue + 1'u64
+  f2Ok
+
+proc fs2ReadSymlink*(index: int, dst: ptr uint8, maxLen: uint64,
+    outLen: var uint64): Fs2Error =
+  outLen = 0'u64
+  if not mountedValue:
+    return f2NotMounted
+  if index < 0 or index >= Fs2MaxEntries:
+    return f2BadHandle
+  if entryKindRaw(index) != KindSymlink:
+    return f2BadHandle
+  let size = entrySizeRaw(index)
+  if maxLen == 0'u64:
+    return f2Ok
+  if dst.isNil:
+    return f2BadHandle
+  let start = entryExtentStartRaw(index)
+  if blockdevReadSector(dataDev, start, addr ioBuf[0]) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2IoError
+  var n = maxLen
+  if n > size:
+    n = size
+  for k in 0 ..< int(n):
+    setByteAt(dst, k, ioBuf[k])
+  outLen = n
+  f2Ok
+
 proc fs2ReleaseEntry*(index: int): Fs2Error =
   if not mountedValue or index < 0 or index >= Fs2MaxEntries:
     return f2Ok
@@ -990,6 +1082,7 @@ proc fs2Audit*(): Fs2Audit =
   result.unlinks = unlinkCountValue
   result.renames = renameCountValue
   result.rmdirs = rmdirCountValue
+  result.symlinks = symlinkCountValue
   result.truncates = truncateCountValue
   result.allocs = allocCountValue
   result.frees = freeCountValue
@@ -999,7 +1092,8 @@ proc fs2Audit*(): Fs2Audit =
   result.freeBlocks = DataSectors - usedBlocksValue
   result.liveEntries = 0
   for i in 0 ..< Fs2MaxEntries:
-    if entryKindRaw(i) == KindFile or entryKindRaw(i) == KindDir:
+    let k = entryKindRaw(i)
+    if k == KindFile or k == KindDir or k == KindSymlink:
       inc result.liveEntries
 
 proc fs2CopySuperblockForTest*(dst: ptr uint8) =

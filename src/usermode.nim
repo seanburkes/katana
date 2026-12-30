@@ -68,6 +68,9 @@ const
   SysTcsetpgrp* = 33'u64
   SysRename* = 34'u64
   SysRmdir* = 35'u64
+  SysSymlink* = 36'u64
+  SysReadlink* = 37'u64
+  SysLstat* = 38'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -90,6 +93,7 @@ const
   SysErrPipe* = 0xFFFFFFFFFFFFFFE0'u64 # -32
   SysErrNotEmpty* = 0xFFFFFFFFFFFFFFD9'u64 # -39
   SysErrBusy* = 0xFFFFFFFFFFFFFFF0'u64 # -16
+  SysErrLoop* = 0xFFFFFFFFFFFFFFD8'u64 # -40
   SysErrSrch* = 0xFFFFFFFFFFFFFFFD'u64 # -3
   SysErrNotTty* = 0xFFFFFFFFFFFFFFE7'u64 # -25
 
@@ -179,6 +183,9 @@ type
     unlinks*: uint64
     renames*: uint64
     rmdirs*: uint64
+    symlinks*: uint64
+    readlinks*: uint64
+    lstats*: uint64
     userFaults*: uint64
     lastFaultVector*: uint64
     lastFaultRip*: uint64
@@ -281,6 +288,9 @@ var
   unlinkCountValue {.volatile.}: uint64 = 0
   renameCountValue {.volatile.}: uint64 = 0
   rmdirCountValue {.volatile.}: uint64 = 0
+  symlinkCountValue {.volatile.}: uint64 = 0
+  readlinkCountValue {.volatile.}: uint64 = 0
+  lstatCountValue {.volatile.}: uint64 = 0
   userFaultCountValue {.volatile.}: uint64 = 0
   lastFaultVectorValue {.volatile.}: uint64 = 0
   lastFaultRipValue {.volatile.}: uint64 = 0
@@ -417,6 +427,9 @@ proc userAuditSnapshot*(): UserAudit =
   result.unlinks = unlinkCountValue
   result.renames = renameCountValue
   result.rmdirs = rmdirCountValue
+  result.symlinks = symlinkCountValue
+  result.readlinks = readlinkCountValue
+  result.lstats = lstatCountValue
   result.userFaults = userFaultCountValue
   result.lastFaultVector = lastFaultVectorValue
   result.lastFaultRip = lastFaultRipValue
@@ -558,12 +571,21 @@ proc errnoForFs(err: FsError): uint64 =
   of fsIoError, fsNoDataDisk, fsBadWritable: SysErrIo
   of fsWouldBlock: SysErrAgain
   of fsBrokenPipe: SysErrPipe
+  of fsLoop: SysErrLoop
   else: SysErrInval
 
 proc copyPathFromUser(pathVa: uint64,
     dst: var array[MaxUserPathLen, uint8],
     outLen: var uint64): UaccessError =
   copyStringFromUser(addr dst[0], uint64(MaxUserPathLen), pathVa, outLen)
+
+proc encodeStatWire(stat: FsStat, wire: var array[StatSize, uint8]) =
+  for i in 0 ..< StatSize:
+    wire[i] = 0'u8
+  let kindWire = fsKindWire(stat.kind)
+  for b in 0 ..< 8:
+    wire[b] = uint8((kindWire shr (b * 8)) and 0xFF'u64)
+    wire[8 + b] = uint8((stat.size shr (b * 8)) and 0xFF'u64)
 
 type
   FsImageCtx = object
@@ -1047,12 +1069,7 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       frame.rax = errnoForFs(statErr)
       return
     var wire: array[StatSize, uint8]
-    for i in 0 ..< StatSize:
-      wire[i] = 0'u8
-    let kindWire = fsKindWire(stat.kind)
-    for b in 0 ..< 8:
-      wire[b] = uint8((kindWire shr (b * 8)) and 0xFF'u64)
-      wire[8 + b] = uint8((stat.size shr (b * 8)) and 0xFF'u64)
+    encodeStatWire(stat, wire)
     if copyToUser(statVa, addr wire[0], uint64(StatSize)) != uaOk:
       fsErrorCountValue = fsErrorCountValue + 1'u64
       badUserCopyCountValue = badUserCopyCountValue + 1'u64
@@ -1296,6 +1313,92 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       frame.rax = errnoForFs(err)
       return
     rmdirCountValue = rmdirCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysSymlink:
+    var targetBuf: array[MaxUserPathLen, uint8]
+    var linkBuf: array[MaxUserPathLen, uint8]
+    var targetLen = 0'u64
+    var linkLen = 0'u64
+    let targetErr = copyPathFromUser(frame.rdi, targetBuf, targetLen)
+    if targetErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if targetErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if targetErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let linkErr = copyPathFromUser(frame.rsi, linkBuf, linkLen)
+    if linkErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if linkErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if linkErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let err = fsSymlinkForTask(taskCurrentId(), addr targetBuf[0], targetLen,
+      addr linkBuf[0], linkLen)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    symlinkCountValue = symlinkCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysReadlink:
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(frame.rdi, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let size = frame.rdx
+    if size == 0'u64:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    var linkBuf: array[MaxUserPathLen, uint8]
+    let cap = if size > uint64(MaxUserPathLen): uint64(MaxUserPathLen)
+      else: size
+    var got = 0'u64
+    let err = fsReadlinkForTask(taskCurrentId(), addr pathBuf[0], pathLen,
+      addr linkBuf[0], cap, got)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    if got > 0'u64:
+      if copyToUser(frame.rsi, addr linkBuf[0], got) != uaOk:
+        fsErrorCountValue = fsErrorCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+        frame.rax = SysErrFault
+        return
+    readlinkCountValue = readlinkCountValue + 1'u64
+    frame.rax = got
+  of SysLstat:
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(frame.rdi, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    var stat: FsStat
+    let statErr = fsLstatForTask(taskCurrentId(), addr pathBuf[0], pathLen,
+      stat)
+    if statErr != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(statErr)
+      return
+    var wire: array[StatSize, uint8]
+    encodeStatWire(stat, wire)
+    if copyToUser(frame.rsi, addr wire[0], uint64(StatSize)) != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = SysErrFault
+      return
+    lstatCountValue = lstatCountValue + 1'u64
     frame.rax = 0'u64
   of SysExec:
     let pathVa = frame.rdi
