@@ -14,13 +14,16 @@ Layout (all little-endian, 512-byte sectors):
     48  dataStartSector u64
     56  dataSectorCount u64
   entries: entryCapacity * 128-byte records starting at entriesStartSector
-    0   kind u32 (0 free, 1 file, 2 dir, 4 symlink)
+    0   kind u32 (0 free, 1 file, 2 dir, 3 unlinked data owner,
+                 4 symlink, 5 hardlink alias)
     4   pathLen u32
     8   size u64
     16  extentStart u64
     24  extentSectors u64
     32  path[40] NUL-padded
-    72  reserved[56] zero
+    72  linkCount u32 (canonical file/unlinked path references; else zero)
+    76  linkTarget u32 (hardlink alias canonical slot; else zero)
+    80  reserved[48] zero
   bitmap: one bit per data sector starting at bitmapStartSector
   data: file extents starting at dataStartSector
 """
@@ -47,7 +50,9 @@ ENTRY = struct.Struct("<IIQQQ40s56s")
 KIND_FREE = 0
 KIND_FILE = 1
 KIND_DIR = 2
+KIND_UNLINKED = 3
 KIND_SYMLINK = 4
+KIND_HARDLINK = 5
 
 
 def geometry(total_sectors):
@@ -123,6 +128,7 @@ def parse_and_check(path):
         raise ValueError("superblock reserved bytes nonzero")
 
     entries = []
+    records = {}
     used_names = set()
     used_ranges = []
     used_blocks = 0
@@ -130,47 +136,97 @@ def parse_and_check(path):
         off = estart * SECTOR + i * ENTRY_SIZE
         kind, plen, size, extent_start, extent_sectors, name, reserved = \
             ENTRY.unpack_from(data, off)
-        if any(reserved):
+        link_count = struct.unpack_from("<I", reserved, 0)[0]
+        link_target = struct.unpack_from("<I", reserved, 4)[0]
+        if any(reserved[8:]):
             raise ValueError(f"entry {i} reserved bytes nonzero")
         if kind == KIND_FREE:
-            if plen or size or extent_start or extent_sectors or any(name):
+            if plen or size or extent_start or extent_sectors or \
+                    link_count or link_target or any(name):
                 raise ValueError(f"free entry {i} not zero")
             continue
-        if kind not in (KIND_FILE, KIND_DIR, KIND_SYMLINK):
+        if kind not in (KIND_FILE, KIND_DIR, KIND_UNLINKED,
+                        KIND_SYMLINK, KIND_HARDLINK):
             raise ValueError(f"entry {i} bad kind {kind}")
-        if plen == 0 or plen > MAX_PATH or plen >= PATH_FIELD:
-            raise ValueError(f"entry {i} bad pathLen")
-        if not valid_path(name[:plen]):
-            raise ValueError(f"entry {i} bad path")
-        if any(name[plen:]):
-            raise ValueError(f"entry {i} path padding nonzero")
-        p = name[:plen].decode("ascii")
-        if p in used_names:
-            raise ValueError(f"duplicate path {p}")
-        used_names.add(p)
+        if kind == KIND_UNLINKED:
+            if plen != 0 or any(name):
+                raise ValueError(f"unlinked entry {i} has path")
+            p = ""
+        else:
+            if plen == 0 or plen > MAX_PATH or plen >= PATH_FIELD:
+                raise ValueError(f"entry {i} bad pathLen")
+            if not valid_path(name[:plen]):
+                raise ValueError(f"entry {i} bad path")
+            if any(name[plen:]):
+                raise ValueError(f"entry {i} path padding nonzero")
+            p = name[:plen].decode("ascii")
+            if p in used_names:
+                raise ValueError(f"duplicate path {p}")
+            used_names.add(p)
+        records[i] = {
+            "kind": kind,
+            "path": p,
+            "size": size,
+            "link_count": link_count,
+            "link_target": link_target,
+        }
         if kind == KIND_DIR:
             if size or extent_start or extent_sectors:
                 raise ValueError(f"dir {p} has data")
+            if link_count or link_target:
+                raise ValueError(f"dir {p} has link metadata")
+            entries.append((kind, p, size, extent_start, extent_sectors))
+        elif kind == KIND_HARDLINK:
+            if size or extent_start or extent_sectors or link_count:
+                raise ValueError(f"hardlink {p} has data or link count")
+            if link_target >= MAX_ENTRIES:
+                raise ValueError(f"hardlink {p} bad target {link_target}")
+            entries.append((kind, p, size, extent_start, extent_sectors))
         else:
+            if link_target:
+                raise ValueError(f"entry {i} unexpected link target")
             if kind == KIND_SYMLINK:
+                if link_count:
+                    raise ValueError(f"symlink {p} has link count")
                 if size == 0 or size > MAX_SYMLINK_BYTES or extent_sectors != 1:
                     raise ValueError(f"symlink {p} bad target extent")
+            elif kind in (KIND_FILE, KIND_UNLINKED):
+                if link_count == 0 or link_count > MAX_ENTRIES:
+                    raise ValueError(f"entry {i} bad link count")
             if size > MAX_FILE_BYTES:
-                raise ValueError(f"file {p} too large")
+                raise ValueError(f"file {p or ('entry' + str(i))} too large")
             if extent_sectors > MAX_FILE_SECTORS:
-                raise ValueError(f"file {p} extent too large")
+                raise ValueError(f"file {p or ('entry' + str(i))} extent too large")
             if size > extent_sectors * SECTOR:
-                raise ValueError(f"file {p} size exceeds extent")
+                raise ValueError(f"file {p or ('entry' + str(i))} size exceeds extent")
             if extent_sectors == 0:
                 if size != 0 or extent_start != 0:
-                    raise ValueError(f"file {p} empty extent metadata")
+                    raise ValueError(f"file {p or ('entry' + str(i))} empty extent metadata")
             else:
                 if extent_start < dstart or \
                         extent_start + extent_sectors > total_sectors:
-                    raise ValueError(f"file {p} extent out of range")
-                used_ranges.append((extent_start, extent_start + extent_sectors, p))
+                    raise ValueError(f"file {p or ('entry' + str(i))} extent out of range")
+                label = p or ("entry" + str(i))
+                used_ranges.append((extent_start, extent_start + extent_sectors, label))
                 used_blocks += extent_sectors
-        entries.append((kind, p, size, extent_start, extent_sectors))
+            if kind != KIND_UNLINKED:
+                entries.append((kind, p, size, extent_start, extent_sectors))
+
+    for i, rec in records.items():
+        if rec["kind"] == KIND_HARDLINK:
+            target = records.get(rec["link_target"])
+            if target is None or target["kind"] not in (KIND_FILE, KIND_UNLINKED):
+                raise ValueError(f"hardlink entry {i} bad target {rec['link_target']}")
+    link_refs = {i: 0 for i in records}
+    for i, rec in records.items():
+        if rec["kind"] == KIND_FILE:
+            link_refs[i] += 1
+        elif rec["kind"] == KIND_HARDLINK:
+            link_refs[rec["link_target"]] += 1
+    for i, rec in records.items():
+        if rec["kind"] in (KIND_FILE, KIND_UNLINKED):
+            if rec["link_count"] != link_refs[i] or link_refs[i] == 0:
+                raise ValueError(f"entry {i} link count mismatch")
 
     used_ranges.sort()
     for a, b in zip(used_ranges, used_ranges[1:]):
@@ -192,6 +248,7 @@ def parse_and_check(path):
     return {
         "total_sectors": total_sectors,
         "entries": entries,
+        "records": records,
         "used_blocks": used_blocks,
         "free_blocks": dcount - used_blocks,
     }
@@ -207,8 +264,14 @@ def cmd_format(args):
 
 def cmd_check(args):
     info = parse_and_check(args.image)
+    records = info["records"]
     files = {p: (size, start, count) for kind, p, size, start, count in info["entries"] if kind == KIND_FILE}
     links = {p: (size, start, count) for kind, p, size, start, count in info["entries"] if kind == KIND_SYMLINK}
+    hardlinks = {rec["path"]: rec["link_target"]
+                 for rec in records.values() if rec["kind"] == KIND_HARDLINK}
+    path_to_index = {rec["path"]: idx for idx, rec in records.items()
+                     if rec["kind"] in (KIND_FILE, KIND_DIR, KIND_SYMLINK,
+                                        KIND_HARDLINK)}
     for spec in args.expect_link or []:
         if "=" not in spec:
             print(f"katfs2: bad --expect-link {spec!r}", file=sys.stderr)
@@ -224,6 +287,55 @@ def cmd_check(args):
         if content != want.encode():
             print(f"katfs2: symlink target mismatch for {path}: {content!r} != {want!r}",
                   file=sys.stderr)
+            return 1
+    for spec in args.expect_hardlink or []:
+        if "=" in spec:
+            path, want = spec.split("=", 1)
+            if path not in hardlinks:
+                print(f"katfs2: expected hardlink missing: {path}", file=sys.stderr)
+                return 1
+            target = records.get(hardlinks[path])
+            if target is None:
+                print(f"katfs2: hardlink {path} target missing", file=sys.stderr)
+                return 1
+            if want == "-":
+                if target["kind"] != KIND_UNLINKED:
+                    print(f"katfs2: hardlink {path} target is not unlinked",
+                          file=sys.stderr)
+                    return 1
+            elif target["kind"] != KIND_FILE or target["path"] != want:
+                print(f"katfs2: hardlink {path} target mismatch: "
+                      f"{target['kind']}:{target['path']!r}", file=sys.stderr)
+                return 1
+        elif spec not in hardlinks:
+            print(f"katfs2: expected hardlink missing: {spec}", file=sys.stderr)
+            return 1
+    for spec in args.expect_link_count or []:
+        if "=" not in spec:
+            print(f"katfs2: bad --expect-link-count {spec!r}", file=sys.stderr)
+            return 2
+        path, want = spec.split("=", 1)
+        if path not in path_to_index:
+            print(f"katfs2: expected link-count path missing: {path}",
+                  file=sys.stderr)
+            return 1
+        idx = path_to_index[path]
+        rec = records[idx]
+        if rec["kind"] == KIND_HARDLINK:
+            idx = rec["link_target"]
+        target = records.get(idx)
+        if target is None or target["kind"] not in (KIND_FILE, KIND_UNLINKED):
+            print(f"katfs2: link-count path is not a file: {path}",
+                  file=sys.stderr)
+            return 1
+        try:
+            count = int(want)
+        except ValueError:
+            print(f"katfs2: bad --expect-link-count {spec!r}", file=sys.stderr)
+            return 2
+        if target["link_count"] != count:
+            print(f"katfs2: link-count mismatch for {path}: "
+                  f"{target['link_count']} != {count}", file=sys.stderr)
             return 1
     for spec in args.expect_sha256 or []:
         if "=" not in spec:
@@ -242,7 +354,8 @@ def cmd_check(args):
             print(f"katfs2: sha256 mismatch for {path}: {got} != {want}",
                   file=sys.stderr)
             return 1
-    nfiles = sum(1 for kind, *_ in info["entries"] if kind == KIND_FILE)
+    nfiles = sum(1 for kind, *_ in info["entries"]
+                 if kind in (KIND_FILE, KIND_HARDLINK))
     ndirs = sum(1 for kind, *_ in info["entries"] if kind == KIND_DIR)
     nlinks = sum(1 for kind, *_ in info["entries"] if kind == KIND_SYMLINK)
     print(f"KATFS2: check ok files={nfiles} dirs={ndirs} links={nlinks} "
@@ -273,6 +386,8 @@ def main():
     p.add_argument("image")
     p.add_argument("--expect-sha256", action="append")
     p.add_argument("--expect-link", action="append")
+    p.add_argument("--expect-hardlink", action="append")
+    p.add_argument("--expect-link-count", action="append")
     p.set_defaults(func=cmd_check)
     p = sub.add_parser("cat")
     p.add_argument("image")

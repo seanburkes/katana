@@ -49,6 +49,7 @@ typedef unsigned char u8;
 #define SYS_SYMLINK   36
 #define SYS_READLINK  37
 #define SYS_LSTAT     38
+#define SYS_LINK      39
 
 #define SIGINT   2
 #define SIGQUIT  3
@@ -762,12 +763,17 @@ static void cmd_rmdir(int argc, char **argv) {
 }
 
 static void cmd_ln(int argc, char **argv) {
-    if (argc != 4 || !str_eq(argv[1], "-s")) {
-        write_str("ln: usage: ln -s <target> <link>\n");
+    if (argc == 4 && str_eq(argv[1], "-s")) {
+        i64 err = syscall3(SYS_SYMLINK, (u64)argv[2], (u64)argv[3], 0);
+        if (err < 0) print_error("ln", argv[3], err);
         return;
     }
-    i64 err = syscall3(SYS_SYMLINK, (u64)argv[2], (u64)argv[3], 0);
-    if (err < 0) print_error("ln", argv[3], err);
+    if (argc == 3) {
+        i64 err = syscall3(SYS_LINK, (u64)argv[1], (u64)argv[2], 0);
+        if (err < 0) print_error("ln", argv[2], err);
+        return;
+    }
+    write_str("ln: usage: ln [-s] <target> <link>\n");
 }
 
 static void cmd_readlink(int argc, char **argv) {
@@ -831,7 +837,7 @@ static void cmd_clear(void) {
 
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
-              "rm <path> mv <src> <dst> rmdir <dir> ln -s <target> <link> "
+              "rm <path> mv <src> <dst> rmdir <dir> ln [-s] <target> <link> "
               "readlink <path> cat [path] run <path> [args...] "
               "exec <path> [args...] echo ... clear help exit "
               "jobs fg [id] bg [id]; "

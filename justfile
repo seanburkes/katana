@@ -330,6 +330,10 @@ test-namespace:
 test-symlink:
     @tools/boot/test-symlink.sh
 
+# Build and boot hard-link/link-count self-test (two boots, same disk).
+test-hardlink:
+    @tools/boot/test-hardlink.sh
+
 # Build and boot exec/writable-ELF self-test (two boots, same disk).
 test-exec:
     @tools/boot/test-exec.sh

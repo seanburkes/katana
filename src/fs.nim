@@ -934,9 +934,9 @@ proc fsNodeReadAt*(node: int, offset: uint64, dst: ptr uint8,
     if idx < 0 or idx >= Fs2MaxEntries:
       return fsNotFound
     let kind = fs2EntryKind(idx)
-    if kind == 2'u32:
+    if kind == KindDir:
       return fsIsDir
-    if kind != 1'u32 and kind != 3'u32:
+    if kind != KindFile and kind != KindUnlinked and kind != KindHardlink:
       return fsNotFound
     let err = fs2ReadEntry(idx, offset, dst, maxLen, outN)
     if err != f2Ok:
@@ -1142,6 +1142,10 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
       if (flags and FsOpenCreate) != 0'u64:
         return fsExists
     else:
+      if isWritableNode(node):
+        let dataIdx = fs2DataIndex(writableIndex(node))
+        if dataIdx >= 0:
+          node = writableNode(dataIdx)
       if (flags and FsOpenTruncate) != 0'u64:
         if nodeIsDir(node):
           return fsIsDir
@@ -1604,6 +1608,44 @@ proc fsSymlinkForTask*(owner: TaskId, target: ptr uint8,
   var widx = -1
   let cerr = fs2CreateSymlink(addr norm[0], normLen, target, int(targetLen),
     widx)
+  if cerr != f2Ok:
+    return fs2ToFsError(cerr)
+  fsOk
+
+proc fsLinkForTask*(owner: TaskId, oldPath: ptr uint8, oldLen: uint64,
+    newPath: ptr uint8, newLen: uint64): FsError =
+  var oldNorm: array[MaxFsPathBuffer, uint8]
+  var newNorm: array[MaxFsPathBuffer, uint8]
+  var oldNormLen = 0
+  var newNormLen = 0
+  var oldNode = -1
+  var newNode = -1
+  var oldMissing = false
+  var newMissing = false
+  let oerr = resolvePathForTask(owner, oldPath, oldLen, true, false,
+    oldNode, oldMissing, oldNorm, oldNormLen)
+  if oerr != fsOk:
+    return oerr
+  if oldNormLen == 0 or nodeIsDir(oldNode):
+    return fsPermission
+  if not isWritableNode(oldNode):
+    return fsReadOnly
+  let oldIdx = writableIndex(oldNode)
+  let oldKind = fs2EntryKind(oldIdx)
+  if oldKind != KindFile and oldKind != KindHardlink:
+    return fsPermission
+  let nerr = resolvePathForTask(owner, newPath, newLen, false, true,
+    newNode, newMissing, newNorm, newNormLen)
+  if nerr != fsOk:
+    return nerr
+  if newNormLen == 0:
+    return fsExists
+  if not newMissing:
+    return fsExists
+  if not fs2Mounted():
+    return fsReadOnly
+  var widx = -1
+  let cerr = fs2CreateHardlink(oldIdx, addr newNorm[0], newNormLen, widx)
   if cerr != f2Ok:
     return fs2ToFsError(cerr)
   fsOk

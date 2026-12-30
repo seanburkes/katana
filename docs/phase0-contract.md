@@ -272,9 +272,10 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (24 entries including `/bin/fs2probe`, `/bin/nameprobe`, `/bin/linkprobe`,
-  `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`, `/bin/jobprobe`,
-  `/bin/fullprobe`, `/bin/queryprobe`, and `/bin/utf8probe`; the validated
+  (25 entries including `/bin/fs2probe`, `/bin/nameprobe`, `/bin/linkprobe`,
+  `/bin/hardlinkprobe`, `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
+  `/bin/jobprobe`, `/bin/fullprobe`, `/bin/queryprobe`, and `/bin/utf8probe`;
+  the validated
   archive cap is 256 KiB). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
@@ -607,10 +608,11 @@ The flags are load-bearing:
   DMA-lease and queue baselines are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
   sector size, total sectors, entry capacity/size, area offsets, data count),
   32 fixed 128-byte path entries (kind, pathLen, size, contiguous extent
-  start/count, path[40], reserved zero), a bit-per-data-sector allocation
-  bitmap, and data extents; `src/fs2.nim` validates superblock, canonical
-  paths, duplicates, extent ranges/overlaps, and exact bitmap consistency
-  before publishing a mount. Mutations persist entry-table and bitmap sectors
+  start/count, path[40], linkCount, linkTarget, 48 reserved zero bytes), a
+  bit-per-data-sector allocation bitmap, and data extents; `src/fs2.nim`
+  validates superblock, canonical paths, duplicates, link targets/counts,
+  extent ranges/overlaps, and exact bitmap consistency before publishing a
+  mount. Mutations persist entry-table and bitmap sectors
   and issue `virtioBlkFlush`. `src/fs.nim` overlays writable entries over the
   read-only initramfs: writable wins on reads, directory listings merge direct
   children in lexical order, initramfs-only paths are read-only, and unlink
@@ -658,6 +660,28 @@ The flags are load-bearing:
   ring-3 paths/errnos/EFAULT, and `src/linktest.nim` verifies the model and
   two-boot persistence; host `tools/boot/katfs2.py` validates symlink extents,
   counts `links=`, and accepts `--expect-link path=target`.
+- **Hard links and link counts:** KATFS2 adds `KindHardlink = 5` alias entries
+  whose reserved `linkTarget` field names the canonical `KindFile` or
+  `KindUnlinked` data slot; canonical file/unlinked entries carry a
+  `linkCount` matching their own path (when live) plus all alias references,
+  and remaining reserved bytes stay zero. Metadata validation checks alias
+  target kind/index, zero alias payload fields, link-count agreement, and
+  persisted `KindUnlinked` canonical entries that still have live aliases.
+  `fs2DataIndex` redirects read/write/truncate/retain/release and opened
+  descriptor nodes to the canonical data holder, so aliases share one extent
+  without duplicating bitmap ownership; unlink decrements link count and frees
+  data only at the last path reference and descriptor release. `fs2RenamePath`
+  treats renaming two links to the same file as a no-op, decrements a replaced
+  alias's canonical count, and rewrites alias paths inside moved directory
+  subtrees. `fsLinkForTask` resolves the source with final symlink following
+  (writable regular files only), resolves the destination without following
+  its final component, rejects existing destinations/directories/archive
+  sources/missing parents/path-bound overflow, and maps `EEXIST`, `ENOENT`,
+  `EPERM`, `ENOTDIR`, `EROFS`, and `ENAMETOOLONG`. `SYS_LINK` (39) exposes it
+  with fault-safe path copies and a `links` user audit counter; the shell
+  `ln` builtin accepts `ln <src> <dst>` alongside `ln -s <target> <link>`.
+  Host `katfs2.py` validates the link fields and accepts
+  `--expect-hardlink path=target` and `--expect-link-count path=N`.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -831,13 +855,16 @@ The flags are load-bearing:
   mutation rewrites entry and bitmap sectors and flushes, trading performance
   for a simple, auditable durability story. Journaling, crash recovery, and
   block caching remain out of scope.
-- **Adding a link-count inode table for this namespace milestone:** deferred.
+- **Adding a full inode table for rename/hard-link milestones:** deferred.
   Flat path entries still identify open handles and unlink tombstones, so
-  `rename` can rewrite one path or a directory prefix transactionally without
-  an indirection table; hard links and permissions/timestamps remain separate
-  later work. Replacing a non-empty directory, renaming across the read-only
-  initramfs overlay, and `rmdir` on an open directory are rejected rather than
-  emulated with partial deletes.
+  `rename` can rewrite one path or a directory prefix transactionally; hard
+  links reuse the existing entry table by making one canonical slot own the
+  extent and pointing `KindHardlink` alias slots at it with a persisted link
+  count, keeping the fixed 32-slot geometry and single-persist transactions.
+  Permissions/ownership/timestamps, directory hard links, and dirfd variants
+  remain separate later work. Replacing a non-empty directory, renaming across
+  the read-only initramfs overlay, and `rmdir` on an open directory are
+  rejected rather than emulated with partial deletes.
 - **Lexically normalizing paths before resolving symlinks:** rejected. A path
   such as `/link/../x` must expand `link` before applying `..`, and a relative
   target can move above the original directory; the resolver therefore walks
@@ -910,6 +937,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
 | `just test-namespace` | Build and boot the rename/rmdir namespace self-test twice on the same disposable data disk, asserting file/directory rename, open-handle survival across rename and atomic replacement, directory subtree path rewrites with cwd updates, error errnos, `rmdir` emptiness/busy/root checks, audit counters (`renames`/`rmdirs`), the `/bin/nameprobe` ring-3 syscall probe and EFAULT copies, cross-boot persistence, phase summaries, host-side KATFS2 metadata/content checks, and `KATANA: NAMESPACE OK` once on the second boot. |
 | `just test-symlink` | Build and boot the symbolic-link/path-resolution self-test twice on the same disposable data disk, asserting KATFS2 symlink target extents, relative/absolute/intermediate/chained/dangling/loop resolution, expansion-sensitive `..`, bounded expansion `ELOOP`, final follow/no-follow rules for open/stat/mkdir/unlink/rename/rmdir/readlink/lstat, canonical cwd updates, dirent kind 3, target-length and EFAULT errors, the `/bin/linkprobe` ring-3 probe and `symlinks`/`readlinks`/`lstats` audit deltas, two-boot persistence, host KATFS2 `links=`/`--expect-link` validation, and `KATANA: SYMLINK OK` once on the second boot. |
+| `just test-hardlink` | Build and boot the hard-link/link-count self-test twice on the same disposable data disk, asserting KATFS2 alias/link-count validation, shared reads/writes/truncation, canonical-unlink-with-alias and last-descriptor free timing, link-count and audit deltas, rename/replace/same-file no-op/directory rewrite/symlink-follow behavior, error errnos including `ENOSPC`, `EFAULT` copies, the `/bin/hardlinkprobe` ring-3 probe, two-boot persistence of both canonical-file and unlinked-canonical aliases, host KATFS2 `--expect-hardlink`/`--expect-link-count` validation, and `KATANA: HARDLINK OK` once on the second boot. |
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |

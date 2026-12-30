@@ -61,7 +61,7 @@ else
         bad "boot1: BOOT OK count != 1"
     elif [[ "$(grep -aoF 'KATANA: FS2 PHASE1 OK' "$out1" | wc -l | tr -d ' ')" != "1" ]]; then
         bad "boot1: PHASE1 OK count != 1"
-    elif ! grep -aqF 'FS2: malformed cases=20' "$out1"; then
+    elif ! grep -aqF 'FS2: malformed cases=27' "$out1"; then
         bad "boot1: malformed case count mismatch"
         tail -n 40 "$out1" >&2 || true
     elif ! grep -aqF 'FS2: probe ok' "$out1"; then

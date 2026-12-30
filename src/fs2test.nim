@@ -19,7 +19,9 @@ const
   EntExtentStart = 16
   EntExtentSectors = 24
   EntPath = 32
-  EntReserved = 72
+  EntLinkCount = 72
+  EntLinkTarget = 76
+  EntReserved = 80
 
 var
   superCopy: array[Fs2SectorSize, uint8]
@@ -107,6 +109,11 @@ proc put32(off: int, value: uint32) =
 proc put64(off: int, value: uint64) =
   for i in 0 ..< 8:
     entriesCopy[off + i] = uint8((value shr (i * 8)) and 0xFF'u64)
+
+proc put32At(index, off: int, value: uint32) =
+  for i in 0 ..< 4:
+    entriesCopy[index * Fs2EntrySize + off + i] =
+      uint8((value shr (i * 8)) and 0xFF'u32)
 
 proc clearEntryCopy(index: int) =
   for i in 0 ..< Fs2EntrySize:
@@ -205,12 +212,14 @@ proc testMalformed() =
   resetMetaCopy(); clearEntryCopy(0)
   put32(EntOffset, 1'u32)
   setEntryPath(0, "file")
+  put32(EntLinkCount, 1'u32)
   put64(EntSize, 1'u64)
   expectMeta(f2BadExtent, "file-no-extent"); inc cases
 
   resetMetaCopy(); clearEntryCopy(0)
   put32(EntOffset, 1'u32)
   setEntryPath(0, "file")
+  put32(EntLinkCount, 1'u32)
   put64(EntSize, 1'u64)
   put64(EntExtentStart, Fs2DataStartSector + Fs2DataSectors - 1'u64)
   put64(EntExtentSectors, 4'u64)
@@ -219,6 +228,7 @@ proc testMalformed() =
   resetMetaCopy(); clearEntryCopy(0)
   put32(EntOffset, 1'u32)
   setEntryPath(0, "file")
+  put32(EntLinkCount, 1'u32)
   put64(EntSize, 1'u64)
   put64(EntExtentStart, Fs2DataStartSector)
   put64(EntExtentSectors, 1'u64)
@@ -226,10 +236,12 @@ proc testMalformed() =
 
   resetMetaCopy(); clearEntryCopy(0); clearEntryCopy(1)
   put32(EntOffset, 1'u32); setEntryPath(0, "a")
+  put32(EntLinkCount, 1'u32)
   put64(EntSize, 1'u64)
   put64(EntExtentStart, Fs2DataStartSector)
   put64(EntExtentSectors, 1'u64)
   put32(Fs2EntrySize + EntOffset, 1'u32); setEntryPath(1, "b")
+  put32At(1, EntLinkCount, 1'u32)
   put64(Fs2EntrySize + EntSize, 1'u64)
   put64(Fs2EntrySize + EntExtentStart, Fs2DataStartSector)
   put64(Fs2EntrySize + EntExtentSectors, 1'u64)
@@ -250,6 +262,49 @@ proc testMalformed() =
   resetMetaCopy(); clearEntryCopy(0)
   entriesCopy[EntReserved] = 1'u8
   expectMeta(f2BadEntry, "entry-reserved"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 1'u32)
+  setEntryPath(0, "file")
+  expectMeta(f2BadEntry, "file-link-count-zero"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 1'u32)
+  setEntryPath(0, "file")
+  put32(EntLinkCount, 2'u32)
+  put64(EntSize, 1'u64)
+  put64(EntExtentStart, Fs2DataStartSector)
+  put64(EntExtentSectors, 1'u64)
+  bitmapCopy[0] = 1'u8
+  expectMeta(f2BadEntry, "file-link-count-mismatch"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 5'u32)
+  setEntryPath(0, "hard")
+  put32(EntLinkTarget, 99'u32)
+  expectMeta(f2BadEntry, "hardlink-target-range"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0); clearEntryCopy(1)
+  put32(EntOffset, 2'u32); setEntryPath(0, "dir")
+  put32(Fs2EntrySize + EntOffset, 5'u32); setEntryPath(1, "hard")
+  put32At(1, EntLinkTarget, 0'u32)
+  expectMeta(f2BadEntry, "hardlink-target-dir"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0); clearEntryCopy(1)
+  put32(EntOffset, 2'u32); setEntryPath(0, "dir")
+  put32(Fs2EntrySize + EntOffset, 5'u32); setEntryPath(1, "hard")
+  put32At(1, EntLinkTarget, 0'u32)
+  put64(Fs2EntrySize + EntSize, 1'u64)
+  expectMeta(f2BadEntry, "hardlink-size-nonzero"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 3'u32)
+  setEntryPath(0, "gone")
+  expectMeta(f2BadPath, "unlinked-with-path"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 3'u32)
+  expectMeta(f2BadEntry, "unlinked-link-count-zero"); inc cases
 
   let auditAfter = fs2Audit()
   if auditAfter.liveEntries != auditBefore.liveEntries or

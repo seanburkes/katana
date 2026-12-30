@@ -71,6 +71,7 @@ const
   SysSymlink* = 36'u64
   SysReadlink* = 37'u64
   SysLstat* = 38'u64
+  SysLink* = 39'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -186,6 +187,7 @@ type
     symlinks*: uint64
     readlinks*: uint64
     lstats*: uint64
+    links*: uint64
     userFaults*: uint64
     lastFaultVector*: uint64
     lastFaultRip*: uint64
@@ -291,6 +293,7 @@ var
   symlinkCountValue {.volatile.}: uint64 = 0
   readlinkCountValue {.volatile.}: uint64 = 0
   lstatCountValue {.volatile.}: uint64 = 0
+  linkCountValue {.volatile.}: uint64 = 0
   userFaultCountValue {.volatile.}: uint64 = 0
   lastFaultVectorValue {.volatile.}: uint64 = 0
   lastFaultRipValue {.volatile.}: uint64 = 0
@@ -430,6 +433,7 @@ proc userAuditSnapshot*(): UserAudit =
   result.symlinks = symlinkCountValue
   result.readlinks = readlinkCountValue
   result.lstats = lstatCountValue
+  result.links = linkCountValue
   result.userFaults = userFaultCountValue
   result.lastFaultVector = lastFaultVectorValue
   result.lastFaultRip = lastFaultRipValue
@@ -1399,6 +1403,33 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       frame.rax = SysErrFault
       return
     lstatCountValue = lstatCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysLink:
+    var oldBuf: array[MaxUserPathLen, uint8]
+    var newBuf: array[MaxUserPathLen, uint8]
+    var oldLen = 0'u64
+    var newLen = 0'u64
+    let oldErr = copyPathFromUser(frame.rdi, oldBuf, oldLen)
+    if oldErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if oldErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if oldErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let newErr = copyPathFromUser(frame.rsi, newBuf, newLen)
+    if newErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if newErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if newErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let err = fsLinkForTask(taskCurrentId(), addr oldBuf[0], oldLen,
+      addr newBuf[0], newLen)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    linkCountValue = linkCountValue + 1'u64
     frame.rax = 0'u64
   of SysExec:
     let pathVa = frame.rdi
