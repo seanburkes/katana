@@ -86,6 +86,8 @@ type
     fsNameTooLong,
     fsTooManyFiles,
     fsExists,
+    fsNotEmpty,
+    fsBusy,
     fsNoSpace,
     fsReadOnly,
     fsFileTooBig,
@@ -506,6 +508,10 @@ proc fs2ToFsError(err: Fs2Error): FsError =
   of f2Ok: fsOk
   of f2NotFound: fsNotFound
   of f2Exists: fsExists
+  of f2NotEmpty: fsNotEmpty
+  of f2Busy: fsBusy
+  of f2NameTooLong: fsNameTooLong
+  of f2InvalidRename: fsBadArgument
   of f2IsDir: fsIsDir
   of f2NotDir: fsNotDir
   of f2ReadOnly: fsReadOnly
@@ -1427,6 +1433,143 @@ proc fsMkdirForTask*(owner: TaskId, path: ptr uint8,
   let cerr = fs2CreateEntry(addr norm[0], normLen, 2'u32, widx)
   if cerr != f2Ok:
     return fs2ToFsError(cerr)
+  fsOk
+
+proc cwdPathMatchesPrefix(ownerIdx: int, norm: ptr uint8,
+    normLen: int, outDescendant: var bool): bool =
+  outDescendant = false
+  let clen = cwdLens[ownerIdx]
+  if clen <= 0:
+    return false
+  if clen == normLen:
+    for k in 0 ..< normLen:
+      if cwdPaths[ownerIdx][k] != byteAt(norm, uint64(k)):
+        return false
+    return true
+  if clen > normLen and cwdPaths[ownerIdx][normLen] == uint8(ord('/')):
+    for k in 0 ..< normLen:
+      if cwdPaths[ownerIdx][k] != byteAt(norm, uint64(k)):
+        return false
+    outDescendant = true
+    return true
+  false
+
+proc checkCwdRename(oldNorm: ptr uint8, oldLen: int,
+    newNorm: ptr uint8, newLen: int): FsError =
+  for idx in 0 ..< int(MaxTasks):
+    var descendant = false
+    if not cwdPathMatchesPrefix(idx, oldNorm, oldLen, descendant):
+      continue
+    let suffixLen = cwdLens[idx] - oldLen
+    if newLen + suffixLen > MaxFsPathChars:
+      return fsNameTooLong
+  fsOk
+
+proc applyCwdRename(oldNorm: ptr uint8, oldLen: int,
+    newNorm: ptr uint8, newLen: int) =
+  for idx in 0 ..< int(MaxTasks):
+    var descendant = false
+    if not cwdPathMatchesPrefix(idx, oldNorm, oldLen, descendant):
+      continue
+    let oldCwdLen = cwdLens[idx]
+    var suffix: array[MaxFsPathBuffer, uint8]
+    for k in oldLen ..< oldCwdLen:
+      suffix[k - oldLen] = cwdPaths[idx][k]
+    let newCwdLen = newLen + (oldCwdLen - oldLen)
+    for k in 0 ..< newLen:
+      cwdPaths[idx][k] = byteAt(newNorm, uint64(k))
+    for k in 0 ..< (oldCwdLen - oldLen):
+      cwdPaths[idx][newLen + k] = suffix[k]
+    for k in newCwdLen ..< MaxFsPathBuffer:
+      cwdPaths[idx][k] = 0'u8
+    cwdLens[idx] = newCwdLen
+
+proc cwdInsideOrAt(norm: ptr uint8, normLen: int): bool =
+  for idx in 0 ..< int(MaxTasks):
+    var descendant = false
+    if cwdPathMatchesPrefix(idx, norm, normLen, descendant):
+      return true
+  false
+
+proc fsRenameForTask*(owner: TaskId, oldPath: ptr uint8, oldLen: uint64,
+    newPath: ptr uint8, newLen: uint64): FsError =
+  var oldNorm: array[MaxFsPathBuffer, uint8]
+  var newNorm: array[MaxFsPathBuffer, uint8]
+  var oldNormLen = 0
+  var newNormLen = 0
+  let oerr = normalizeForTask(owner, oldPath, oldLen, oldNorm, oldNormLen)
+  if oerr != fsOk:
+    return oerr
+  let nerr = normalizeForTask(owner, newPath, newLen, newNorm, newNormLen)
+  if nerr != fsOk:
+    return nerr
+  if oldNormLen == 0 or newNormLen == 0:
+    return fsBadArgument
+  var oldNode = -1
+  let rerr = resolveOverlayNormalized(oldNorm, oldNormLen, oldNode)
+  if rerr != fsOk:
+    return rerr
+  if not isWritableNode(oldNode):
+    return fsReadOnly
+  if oldNormLen == newNormLen:
+    var same = true
+    for k in 0 ..< oldNormLen:
+      if oldNorm[k] != newNorm[k]:
+        same = false
+        break
+    if same:
+      return fsOk
+  var newNode = -1
+  let nres = resolveOverlayNormalized(newNorm, newNormLen, newNode)
+  if nres != fsOk and nres != fsNotFound:
+    return nres
+  if nres == fsOk:
+    if not isWritableNode(newNode):
+      return fsReadOnly
+    if writableIndex(newNode) == writableIndex(oldNode):
+      return fsOk
+    if nodeIsDir(newNode) and cwdInsideOrAt(addr newNorm[0], newNormLen):
+      return fsBusy
+  let perr = checkParentDir(newNorm, newNormLen)
+  if perr != fsOk:
+    return perr
+  if nodeIsDir(oldNode):
+    let cerr = checkCwdRename(addr oldNorm[0], oldNormLen,
+      addr newNorm[0], newNormLen)
+    if cerr != fsOk:
+      return cerr
+  let ferr = fs2RenamePath(addr oldNorm[0], oldNormLen,
+    addr newNorm[0], newNormLen)
+  if ferr != f2Ok:
+    return fs2ToFsError(ferr)
+  if nodeIsDir(oldNode):
+    applyCwdRename(addr oldNorm[0], oldNormLen, addr newNorm[0], newNormLen)
+  fsOk
+
+proc fsRmdirForTask*(owner: TaskId, path: ptr uint8,
+    pathLen: uint64): FsError =
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  let nerr = normalizeForTask(owner, path, pathLen, norm, normLen)
+  if nerr != fsOk:
+    return nerr
+  if normLen == 0:
+    return fsBadArgument
+  var node = -1
+  let rerr = resolveOverlayNormalized(norm, normLen, node)
+  if rerr != fsOk:
+    return rerr
+  if not isWritableNode(node):
+    if nodeIsDir(node):
+      return fsReadOnly
+    return fsNotDir
+  if not nodeIsDir(node):
+    return fsNotDir
+  if cwdInsideOrAt(addr norm[0], normLen):
+    return fsBusy
+  let derr = fs2RemoveDirEntry(writableIndex(node))
+  if derr != f2Ok:
+    return fs2ToFsError(derr)
   fsOk
 
 proc fsUnlinkForTask*(owner: TaskId, path: ptr uint8,

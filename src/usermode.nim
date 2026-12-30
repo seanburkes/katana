@@ -66,6 +66,8 @@ const
   SysGetsid* = 31'u64
   SysTcgetpgrp* = 32'u64
   SysTcsetpgrp* = 33'u64
+  SysRename* = 34'u64
+  SysRmdir* = 35'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -86,6 +88,8 @@ const
   SysErrIo* = 0xFFFFFFFFFFFFFFFB'u64 # -5
   SysErrAgain* = 0xFFFFFFFFFFFFFFF5'u64 # -11
   SysErrPipe* = 0xFFFFFFFFFFFFFFE0'u64 # -32
+  SysErrNotEmpty* = 0xFFFFFFFFFFFFFFD9'u64 # -39
+  SysErrBusy* = 0xFFFFFFFFFFFFFFF0'u64 # -16
   SysErrSrch* = 0xFFFFFFFFFFFFFFFD'u64 # -3
   SysErrNotTty* = 0xFFFFFFFFFFFFFFE7'u64 # -25
 
@@ -173,6 +177,8 @@ type
     seeks*: uint64
     mkdirs*: uint64
     unlinks*: uint64
+    renames*: uint64
+    rmdirs*: uint64
     userFaults*: uint64
     lastFaultVector*: uint64
     lastFaultRip*: uint64
@@ -273,6 +279,8 @@ var
   seekCountValue {.volatile.}: uint64 = 0
   mkdirCountValue {.volatile.}: uint64 = 0
   unlinkCountValue {.volatile.}: uint64 = 0
+  renameCountValue {.volatile.}: uint64 = 0
+  rmdirCountValue {.volatile.}: uint64 = 0
   userFaultCountValue {.volatile.}: uint64 = 0
   lastFaultVectorValue {.volatile.}: uint64 = 0
   lastFaultRipValue {.volatile.}: uint64 = 0
@@ -407,6 +415,8 @@ proc userAuditSnapshot*(): UserAudit =
   result.seeks = seekCountValue
   result.mkdirs = mkdirCountValue
   result.unlinks = unlinkCountValue
+  result.renames = renameCountValue
+  result.rmdirs = rmdirCountValue
   result.userFaults = userFaultCountValue
   result.lastFaultVector = lastFaultVectorValue
   result.lastFaultRip = lastFaultRipValue
@@ -539,6 +549,8 @@ proc errnoForFs(err: FsError): uint64 =
   of fsNameTooLong: SysErrNameTooLong
   of fsTooManyFiles: SysErrTooManyFiles
   of fsExists: SysErrExist
+  of fsNotEmpty: SysErrNotEmpty
+  of fsBusy: SysErrBusy
   of fsNoSpace: SysErrNoSpace
   of fsReadOnly: SysErrReadOnly
   of fsFileTooBig: SysErrFileTooBig
@@ -1240,6 +1252,50 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       frame.rax = errnoForFs(err)
       return
     unlinkCountValue = unlinkCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysRename:
+    var oldBuf: array[MaxUserPathLen, uint8]
+    var newBuf: array[MaxUserPathLen, uint8]
+    var oldLen = 0'u64
+    var newLen = 0'u64
+    let oldErr = copyPathFromUser(frame.rdi, oldBuf, oldLen)
+    if oldErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if oldErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if oldErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let newErr = copyPathFromUser(frame.rsi, newBuf, newLen)
+    if newErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if newErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if newErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let err = fsRenameForTask(taskCurrentId(), addr oldBuf[0], oldLen,
+      addr newBuf[0], newLen)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    renameCountValue = renameCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysRmdir:
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(frame.rdi, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let err = fsRmdirForTask(taskCurrentId(), addr pathBuf[0], pathLen)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    rmdirCountValue = rmdirCountValue + 1'u64
     frame.rax = 0'u64
   of SysExec:
     let pathVa = frame.rdi

@@ -44,6 +44,8 @@ typedef unsigned char u8;
 #define SYS_GETSID   31
 #define SYS_TCGETPGRP 32
 #define SYS_TCSETPGRP 33
+#define SYS_RENAME    34
+#define SYS_RMDIR     35
 
 #define SIGINT   2
 #define SIGQUIT  3
@@ -58,7 +60,9 @@ typedef unsigned char u8;
 #define WAIT_STOPPED_TAG 0x4000000000000000UL
 #define ESRCH 3
 #define EPERM 13
+#define EBUSY 16
 #define ENOTTY 25
+#define ENOTEMPTY 39
 
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -160,6 +164,7 @@ static const char *errno_text(i64 err) {
     switch (err) {
         case ENOENT: return "no such file or directory";
         case EBADF: return "bad file descriptor";
+        case EBUSY: return "device or resource busy";
         case EFAULT: return "bad user pointer";
         case ENOTDIR: return "not a directory";
         case EISDIR: return "is a directory";
@@ -167,6 +172,7 @@ static const char *errno_text(i64 err) {
         case EAGAIN: return "resource temporarily unavailable";
         case EMFILE: return "too many open files";
         case EPIPE: return "broken pipe";
+        case ENOTEMPTY: return "directory not empty";
         case ENAMETOOLONG: return "name too long";
         case EEXIST: return "file exists";
         case EFBIG: return "file too large";
@@ -732,6 +738,24 @@ static void cmd_rm(int argc, char **argv) {
     if (err < 0) print_error("rm", argv[1], err);
 }
 
+static void cmd_mv(int argc, char **argv) {
+    if (argc != 3) {
+        write_str("mv: usage: mv <src> <dst>\n");
+        return;
+    }
+    i64 err = syscall3(SYS_RENAME, (u64)argv[1], (u64)argv[2], 0);
+    if (err < 0) print_error("mv", argv[1], err);
+}
+
+static void cmd_rmdir(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("rmdir: usage: rmdir <dir>\n");
+        return;
+    }
+    i64 err = syscall3(SYS_RMDIR, (u64)argv[1], 0, 0);
+    if (err < 0) print_error("rmdir", argv[1], err);
+}
+
 static i64 write_all_stdout(const u8 *buf, u64 len) {
     u64 off = 0;
     while (off < len) {
@@ -778,7 +802,8 @@ static void cmd_clear(void) {
 
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
-              "rm <path> cat [path] run <path> [args...] "
+              "rm <path> mv <src> <dst> rmdir <dir> cat [path] "
+              "run <path> [args...] "
               "exec <path> [args...] echo ... clear help exit "
               "jobs fg [id] bg [id]; "
               "< <path> input redirect, > <path> output redirect, "
@@ -798,6 +823,10 @@ static void run_builtin(int argc, char **argv) {
         cmd_cp(argc, argv);
     } else if (str_eq(argv[0], "rm")) {
         cmd_rm(argc, argv);
+    } else if (str_eq(argv[0], "mv")) {
+        cmd_mv(argc, argv);
+    } else if (str_eq(argv[0], "rmdir")) {
+        cmd_rmdir(argc, argv);
     } else if (str_eq(argv[0], "cat")) {
         cmd_cat(argc, argv);
     } else if (str_eq(argv[0], "echo")) {

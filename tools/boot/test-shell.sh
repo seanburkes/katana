@@ -104,8 +104,13 @@ steps = [
      b"cp /data/hello.txt hello.txt\nkatana:/work> "),
     (b"cat hello.txt\n",
      b"cat hello.txt\nKATANA initramfs\nkatana:/work> "),
-    (b"ls\n", b"ls\nhello.txt\nkatana:/work> "),
-    (b"rm hello.txt\n", b"rm hello.txt\nkatana:/work> "),
+    (b"mv hello.txt moved.txt\n", b"mv hello.txt moved.txt\nkatana:/work> "),
+    (b"ls\n", b"ls\nmoved.txt\nkatana:/work> "),
+    (b"cat moved.txt\n",
+     b"cat moved.txt\nKATANA initramfs\nkatana:/work> "),
+    (b"mkdir empty\n", b"mkdir empty\nkatana:/work> "),
+    (b"rmdir empty\n", b"rmdir empty\nkatana:/work> "),
+    (b"rm moved.txt\n", b"rm moved.txt\nkatana:/work> "),
     (b"ls\n", b"ls\nkatana:/work> "),
     (b"cd ..\n", b"cd ..\nkatana:/> "),
     (b"rm work\n",
@@ -157,7 +162,7 @@ PY
             bad "positive: model ok count != 1"
         else
             summary="$(grep -aoE 'SHELL: summary .*' "$out" | tail -n1 | tr -d '\r')"
-            expected='SHELL: summary rxBytes=340 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=340 chdirs=4 spawns=4 waits=4 fsErrors=2 execs=1 execFaults=1'
+            expected='SHELL: summary rxBytes=401 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=401 chdirs=4 spawns=4 waits=4 fsErrors=2 execs=1 execFaults=1'
             if [[ -z "$summary" ]]; then
                 bad "positive: missing SHELL summary"
             elif ! grep -qE "^${expected}$" <<<"$summary"; then

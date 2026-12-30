@@ -272,9 +272,9 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (22 entries including `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
-  `/bin/jobprobe`, `/bin/fullprobe`, `/bin/queryprobe`, and `/bin/utf8probe`;
-  the validated
+  (23 entries including `/bin/fs2probe`, `/bin/nameprobe`, `/bin/fdprobe`,
+  `/bin/pipeprobe`, `/bin/ttyprobe`, `/bin/jobprobe`, `/bin/fullprobe`,
+  `/bin/queryprobe`, and `/bin/utf8probe`; the validated
   archive cap is 256 KiB). `src/fs.nim` validates the whole image
   before publishing it, normalizes kernel-copied user paths (`.`, `..`,
   duplicate/trailing slashes), and owns the unified bounded per-task
@@ -621,7 +621,22 @@ The flags are load-bearing:
   old stdout (`fd 1`) `SYS_WRITE` ABI is unchanged, while `SYS_FWRITE` (13)
   writes any writable terminal or file descriptor. The initramfs shell adds
   `mkdir`, `cp`, `rm`, and `cat`, then later `exec` on top of the file-backed
-  loader, plus `>` stdout redirection.
+  loader, plus `>` stdout redirection. Namespace mutations add `SYS_RENAME`
+  (34) and `SYS_RMDIR` (35): `src/fs2.nim:fs2RenamePath` validates canonical
+  source/target paths, atomically replaces a file destination while preserving
+  open-handle tombstones (`KindUnlinked`), replaces an empty non-open directory
+  destination, rejects wrong-kind/nonempty/self-subtree/busy cases, rewrites
+  all descendant paths for a moved directory (checking the 39-char bound and
+  duplicate targets first), and snapshots/restores entries plus the bitmap and
+  block counters if the single metadata persist fails. `fs2RemoveDirEntry`
+  removes only empty, unreferenced directories. `src/fs.nim` adds
+  `fsRenameForTask`/`fsRmdirForTask` with normalized paths, read-only archive
+  refusal, cwd updates for tasks inside renamed directories (with path-bound
+  checks), cwd/open-handle busy checks for `rmdir`, and errno mappings for
+  `ENOTEMPTY` (-39), `EBUSY` (-16), and `ENAMETOOLONG` (-36); the user audit
+  tracks `renames`/`rmdirs`. The shell gains `mv <src> <dst>` and
+  `rmdir <dir>`, and `/bin/nameprobe` plus `src/nametest.nim` verify model,
+  ring-3, and two-boot persistence behavior.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -795,6 +810,13 @@ The flags are load-bearing:
   mutation rewrites entry and bitmap sectors and flushes, trading performance
   for a simple, auditable durability story. Journaling, crash recovery, and
   block caching remain out of scope.
+- **Adding a link-count inode table for this namespace milestone:** deferred.
+  Flat path entries still identify open handles and unlink tombstones, so
+  `rename` can rewrite one path or a directory prefix transactionally without
+  an indirection table; hard links/symlinks and permissions/timestamps remain
+  separate later work. Replacing a non-empty directory, renaming across the
+  read-only initramfs overlay, and `rmdir` on an open directory are rejected
+  rather than emulated with partial deletes.
 - **Formatting or reusing the boot FAT/PAT disk:** rejected because the 64 MiB
   boot image belongs to Limine and the ESP; a fixed-capacity dedicated
   16 MiB data disk isolates writable state and leaves the 1 MiB hardware-test
@@ -857,6 +879,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |
 | `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run`/`exec` output, cwd inheritance, audit counters, clean reap, and `KATANA: SHELL OK` once. |
 | `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
+| `just test-namespace` | Build and boot the rename/rmdir namespace self-test twice on the same disposable data disk, asserting file/directory rename, open-handle survival across rename and atomic replacement, directory subtree path rewrites with cwd updates, error errnos, `rmdir` emptiness/busy/root checks, audit counters (`renames`/`rmdirs`), the `/bin/nameprobe` ring-3 syscall probe and EFAULT copies, cross-boot persistence, phase summaries, host-side KATFS2 metadata/content checks, and `KATANA: NAMESPACE OK` once on the second boot. |
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |

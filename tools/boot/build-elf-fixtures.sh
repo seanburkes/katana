@@ -29,6 +29,7 @@ build_one orphan  tools/fixtures/orphan.S
 build_one init    tools/fixtures/init.c
 build_one cwdprobe tools/fixtures/cwdprobe.S
 build_one fs2probe tools/fixtures/fs2probe.c
+build_one nameprobe tools/fixtures/nameprobe.c
 build_one execprobe tools/fixtures/execprobe.c
 build_one forkprobe tools/fixtures/forkprobe.c
 build_one termprobe tools/fixtures/termprobe.c
@@ -40,7 +41,7 @@ build_one fullprobe tools/fixtures/fullprobe.c -Oz
 build_one queryprobe tools/fixtures/queryprobe.c -Oz
 build_one utf8probe tools/fixtures/utf8probe.c -Oz
 
-for name in child parent fault fsprobe orphan init cwdprobe fs2probe execprobe forkprobe termprobe fdprobe pipeprobe ttyprobe jobprobe fullprobe queryprobe utf8probe; do
+for name in child parent fault fsprobe orphan init cwdprobe fs2probe nameprobe execprobe forkprobe termprobe fdprobe pipeprobe ttyprobe jobprobe fullprobe queryprobe utf8probe; do
     elf="$out/$name.elf"
     header="$(readelf -hW "$elf")"
     grep -qE 'Class:[[:space:]]+ELF64' <<<"$header"

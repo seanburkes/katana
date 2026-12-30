@@ -297,6 +297,8 @@ proc runPositive() =
   let fileWrites = userAfter.fileWrites - userBefore.fileWrites
   let mkdirs = userAfter.mkdirs - userBefore.mkdirs
   let unlinks = userAfter.unlinks - userBefore.unlinks
+  let renames = userAfter.renames - userBefore.renames
+  let rmdirs = userAfter.rmdirs - userBefore.rmdirs
   let execs = userAfter.execs - userBefore.execs
   let execFaults = userAfter.execFaults - userBefore.execFaults
 
@@ -320,10 +322,14 @@ proc runPositive() =
     fail("fs error audit mismatch")
   if fileWrites != expectedFileWrites:
     fail("file write audit mismatch")
-  if mkdirs != 1'u64:
+  if mkdirs != 2'u64:
     fail("mkdir audit mismatch")
   if unlinks != 1'u64:
     fail("unlink audit mismatch")
+  if renames != 1'u64:
+    fail("rename audit mismatch")
+  if rmdirs != 1'u64:
+    fail("rmdir audit mismatch")
   if execs != 1'u64:
     fail("exec success audit mismatch")
   if execFaults != 1'u64:
@@ -335,8 +341,9 @@ proc runPositive() =
   let f2a = fs2Audit()
   if f2a.usedBlocks != probeBlocks or f2a.liveEntries != 2:
     fail("fs2 shell state mismatch")
-  if f2a.writes != 17'u64 + probeSize or f2a.creates != 3'u64 or
-      f2a.unlinks != 1'u64 or f2a.frees < 1'u64:
+  if f2a.writes != 17'u64 + probeSize or f2a.creates != 4'u64 or
+      f2a.unlinks != 1'u64 or f2a.renames != 1'u64 or
+      f2a.rmdirs != 1'u64 or f2a.frees < 1'u64:
     fail("fs2 shell audit mismatch")
 
   discard serial.writeString("SHELL: model ok\n")

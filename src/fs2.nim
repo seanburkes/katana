@@ -61,6 +61,10 @@ type
     f2BadEntry,
     f2BadPath,
     f2DuplicatePath,
+    f2NotEmpty,
+    f2Busy,
+    f2NameTooLong,
+    f2InvalidRename,
     f2BadBitmap,
     f2BadExtent,
     f2Overlap,
@@ -81,6 +85,8 @@ type
     writeCalls*: uint64
     creates*: uint64
     unlinks*: uint64
+    renames*: uint64
+    rmdirs*: uint64
     truncates*: uint64
     allocs*: uint64
     frees*: uint64
@@ -98,6 +104,10 @@ var
   bitmapBuf: array[BitmapBufSize, uint8]
   refs: array[Fs2MaxEntries, uint32]
   ioBuf: array[Fs2SectorSize, uint8]
+  txnEntryBackup: array[Fs2MaxEntries * Fs2EntrySize, uint8]
+  txnBitmapBackup: array[BitmapBufSize, uint8]
+  txnUsedBlocksBackup: uint64 = 0'u64
+  txnFreeCountBackup: uint64 = 0'u64
 
   readBytesValue {.volatile.}: uint64 = 0
   readCallsValue {.volatile.}: uint64 = 0
@@ -105,6 +115,8 @@ var
   writeCallsValue {.volatile.}: uint64 = 0
   createCountValue {.volatile.}: uint64 = 0
   unlinkCountValue {.volatile.}: uint64 = 0
+  renameCountValue {.volatile.}: uint64 = 0
+  rmdirCountValue {.volatile.}: uint64 = 0
   truncateCountValue {.volatile.}: uint64 = 0
   allocCountValue {.volatile.}: uint64 = 0
   freeCountValue {.volatile.}: uint64 = 0
@@ -170,6 +182,82 @@ proc zeroEntry(index: int) =
   let p = entryPtr(index)
   for i in 0 ..< Fs2EntrySize:
     setByteAt(p, i, 0'u8)
+
+proc setEntryPath(index: int, path: ptr uint8, pathLen: int) =
+  setEntryPathLen(index, uint32(pathLen))
+  let e = entryPtr(index)
+  for k in 0 ..< Fs2PathFieldSize:
+    setByteAt(e, EntPathOffset + k, 0'u8)
+  for k in 0 ..< pathLen:
+    setByteAt(e, EntPathOffset + k, byteAt(path, k))
+
+proc entryPathEquals(index: int, path: ptr uint8, pathLen: int): bool =
+  if entryKindRaw(index) == KindFree or path.isNil or pathLen <= 0:
+    return false
+  if entryPathLenRaw(index) != pathLen:
+    return false
+  for k in 0 ..< pathLen:
+    if entryPathByteRaw(index, k) != byteAt(path, k):
+      return false
+  true
+
+proc pathHasChildPrefix(path: ptr uint8, pathLen: int,
+    prefix: ptr uint8, prefixLen: int): bool =
+  if path.isNil or prefix.isNil or pathLen <= prefixLen:
+    return false
+  if byteAt(path, prefixLen) != uint8(ord('/')):
+    return false
+  for k in 0 ..< prefixLen:
+    if byteAt(path, k) != byteAt(prefix, k):
+      return false
+  true
+
+proc entryPathUnderDir(index: int, dirPath: ptr uint8, dirLen: int): bool =
+  if entryKindRaw(index) != KindFile and entryKindRaw(index) != KindDir:
+    return false
+  let plen = entryPathLenRaw(index)
+  if plen <= dirLen:
+    return false
+  if entryPathByteRaw(index, dirLen) != uint8(ord('/')):
+    return false
+  for k in 0 ..< dirLen:
+    if entryPathByteRaw(index, k) != byteAt(dirPath, k):
+      return false
+  true
+
+proc pathHasDescendant(path: ptr uint8, pathLen: int): bool =
+  for i in 0 ..< Fs2MaxEntries:
+    if entryKindRaw(i) != KindFile and entryKindRaw(i) != KindDir:
+      continue
+    let plen = entryPathLenRaw(i)
+    if plen <= pathLen:
+      continue
+    if entryPathByteRaw(i, pathLen) != uint8(ord('/')):
+      continue
+    var same = true
+    for k in 0 ..< pathLen:
+      if entryPathByteRaw(i, k) != byteAt(path, k):
+        same = false
+        break
+    if same:
+      return true
+  false
+
+proc backupMetadataState() =
+  for i in 0 ..< entryBuf.len:
+    txnEntryBackup[i] = entryBuf[i]
+  for i in 0 ..< bitmapBuf.len:
+    txnBitmapBackup[i] = bitmapBuf[i]
+  txnUsedBlocksBackup = usedBlocksValue
+  txnFreeCountBackup = freeCountValue
+
+proc restoreMetadataState() =
+  for i in 0 ..< entryBuf.len:
+    entryBuf[i] = txnEntryBackup[i]
+  for i in 0 ..< bitmapBuf.len:
+    bitmapBuf[i] = txnBitmapBackup[i]
+  usedBlocksValue = txnUsedBlocksBackup
+  freeCountValue = txnFreeCountBackup
 
 proc bitmapBit(index: uint64): bool {.inline.} =
   let byteIdx = int(index div 8'u64)
@@ -714,11 +802,7 @@ proc fs2TruncateEntry*(index: int): Fs2Error =
   truncateCountValue = truncateCountValue + 1'u64
   f2Ok
 
-proc fs2UnlinkEntry*(index: int): Fs2Error =
-  if not mountedValue:
-    return f2NotMounted
-  if index < 0 or index >= Fs2MaxEntries:
-    return f2BadHandle
+proc unlinkFileEntryInMemory(index: int): Fs2Error =
   let k = entryKindRaw(index)
   if k == KindDir:
     return f2IsDir
@@ -732,10 +816,157 @@ proc fs2UnlinkEntry*(index: int): Fs2Error =
   else:
     discard freeEntryExtent(index)
     zeroEntry(index)
-  let err = persistMetadata()
+  f2Ok
+
+proc fs2UnlinkEntry*(index: int): Fs2Error =
+  if not mountedValue:
+    return f2NotMounted
+  if index < 0 or index >= Fs2MaxEntries:
+    return f2BadHandle
+  let err = unlinkFileEntryInMemory(index)
   if err != f2Ok:
     return err
+  let perr = persistMetadata()
+  if perr != f2Ok:
+    return perr
   unlinkCountValue = unlinkCountValue + 1'u64
+  f2Ok
+
+proc fs2RenamePath*(oldPath: ptr uint8, oldLen: int,
+    newPath: ptr uint8, newLen: int): Fs2Error =
+  ## Rename a live writable file or directory. File destinations are replaced
+  ## atomically (preserving open descriptors through KindUnlinked); directory
+  ## destinations must be empty and not open. All descendant paths of a moved
+  ## directory are rewritten before one metadata persist, and in-memory
+  ## entries/bitmap roll back if the persist fails.
+  if not mountedValue:
+    return f2NotMounted
+  if oldPath.isNil or newPath.isNil or
+      not pathIsCanonical(oldPath, oldLen) or
+      not pathIsCanonical(newPath, newLen):
+    return f2BadPath
+  var oldIdx = -1
+  let ferr = fs2FindPath(oldPath, oldLen, oldIdx)
+  if ferr != f2Ok:
+    return ferr
+  if entryPathEquals(oldIdx, newPath, newLen):
+    return f2Ok
+  let oldKind = entryKindRaw(oldIdx)
+  let oldIsDir = oldKind == KindDir
+  if oldKind != KindFile and oldKind != KindDir:
+    return f2BadHandle
+  var newIdx = -1
+  let nerr = fs2FindPath(newPath, newLen, newIdx)
+  if nerr != f2Ok and nerr != f2NotFound:
+    return nerr
+  if nerr == f2Ok and newIdx == oldIdx:
+    return f2Ok
+  if oldIsDir and pathHasChildPrefix(newPath, newLen, oldPath, oldLen):
+    return f2InvalidRename
+  if newIdx >= 0:
+    let newKind = entryKindRaw(newIdx)
+    if oldIsDir:
+      if newKind != KindDir:
+        return f2NotDir
+      if pathHasDescendant(newPath, newLen):
+        return f2NotEmpty
+      if refs[newIdx] > 0'u32:
+        return f2Busy
+    else:
+      if newKind == KindDir:
+        return f2IsDir
+      if newKind != KindFile:
+        return f2BadHandle
+
+  if oldIsDir:
+    # Validate target lengths and collisions for every descendant before
+    # mutating anything.
+    var candidate: array[Fs2PathFieldSize, uint8]
+    for i in 0 ..< Fs2MaxEntries:
+      if i == oldIdx or i == newIdx:
+        continue
+      if not entryPathUnderDir(i, oldPath, oldLen):
+        continue
+      let plen = entryPathLenRaw(i)
+      let suffixLen = plen - oldLen
+      let newChildLen = newLen + suffixLen
+      if newChildLen > Fs2MaxPathChars:
+        return f2NameTooLong
+      for k in 0 ..< newLen:
+        candidate[k] = byteAt(newPath, k)
+      for k in oldLen ..< plen:
+        candidate[newLen + k - oldLen] = entryPathByteRaw(i, k)
+      for j in 0 ..< Fs2MaxEntries:
+        if j == oldIdx or j == newIdx or j == i:
+          continue
+        let jk = entryKindRaw(j)
+        if jk != KindFile and jk != KindDir:
+          continue
+        if entryPathUnderDir(j, oldPath, oldLen):
+          continue
+        if entryPathEquals(j, addr candidate[0], newChildLen):
+          return f2Exists
+
+  backupMetadataState()
+  if newIdx >= 0:
+    if entryKindRaw(newIdx) == KindDir:
+      zeroEntry(newIdx)
+    else:
+      let rerr = unlinkFileEntryInMemory(newIdx)
+      if rerr != f2Ok:
+        restoreMetadataState()
+        return rerr
+  if oldIsDir:
+    for i in 0 ..< Fs2MaxEntries:
+      if i == oldIdx:
+        setEntryPath(i, newPath, newLen)
+      elif entryPathUnderDir(i, oldPath, oldLen):
+        let plen = entryPathLenRaw(i)
+        var rewritten: array[Fs2PathFieldSize, uint8]
+        for k in 0 ..< newLen:
+          rewritten[k] = byteAt(newPath, k)
+        var outLen = newLen
+        for k in oldLen ..< plen:
+          rewritten[outLen] = entryPathByteRaw(i, k)
+          inc outLen
+        setEntryPath(i, addr rewritten[0], outLen)
+  else:
+    setEntryPath(oldIdx, newPath, newLen)
+  let perr = persistMetadata()
+  if perr != f2Ok:
+    restoreMetadataState()
+    return perr
+  renameCountValue = renameCountValue + 1'u64
+  f2Ok
+
+proc fs2RemoveDirEntry*(index: int): Fs2Error =
+  if not mountedValue:
+    return f2NotMounted
+  if index < 0 or index >= Fs2MaxEntries:
+    return f2BadHandle
+  let k = entryKindRaw(index)
+  if k == KindFile or k == KindUnlinked:
+    return f2NotDir
+  if k != KindDir:
+    return f2BadHandle
+  if refs[index] > 0'u32:
+    return f2Busy
+  let plen = entryPathLenRaw(index)
+  var pathBuf: array[Fs2PathFieldSize, uint8]
+  for p in 0 ..< plen:
+    pathBuf[p] = entryPathByteRaw(index, p)
+  if pathHasDescendant(addr pathBuf[0], plen):
+    return f2NotEmpty
+  var oldEntry: array[Fs2EntrySize, uint8]
+  for k2 in 0 ..< Fs2EntrySize:
+    oldEntry[k2] = byteAt(entryPtr(index), k2)
+  zeroEntry(index)
+  let perr = persistMetadata()
+  if perr != f2Ok:
+    for k2 in 0 ..< Fs2EntrySize:
+      setByteAt(entryPtr(index), k2, oldEntry[k2])
+    return perr
+  rmdirCountValue = rmdirCountValue + 1'u64
   f2Ok
 
 proc fs2ReleaseEntry*(index: int): Fs2Error =
@@ -757,6 +988,8 @@ proc fs2Audit*(): Fs2Audit =
   result.writeCalls = writeCallsValue
   result.creates = createCountValue
   result.unlinks = unlinkCountValue
+  result.renames = renameCountValue
+  result.rmdirs = rmdirCountValue
   result.truncates = truncateCountValue
   result.allocs = allocCountValue
   result.frees = freeCountValue

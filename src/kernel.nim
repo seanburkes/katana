@@ -39,6 +39,7 @@ import ./elftest
 import ./fstest
 import ./shelltest
 import ./fs2test
+import ./nametest
 import ./exectest
 import ./forktest
 import ./fdtest
@@ -202,6 +203,11 @@ proc kmain() {.exportc, cdecl.} =
   let fs2Test = fs2TestVariant()
   if fs2Test >= 0:
     runFs2Test(fs2Test)
+    katanaHalt()
+
+  let nameTest = nameTestVariant()
+  if nameTest >= 0:
+    runNameTest(nameTest)
     katanaHalt()
 
   let execTest = execTestVariant()
