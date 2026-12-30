@@ -61,7 +61,7 @@ else
         bad "boot1: BOOT OK count != 1"
     elif [[ "$(grep -aoF 'KATANA: FS2 PHASE1 OK' "$out1" | wc -l | tr -d ' ')" != "1" ]]; then
         bad "boot1: PHASE1 OK count != 1"
-    elif ! grep -aqF 'FS2: malformed cases=33' "$out1"; then
+    elif ! grep -aqF 'FS2: malformed cases=35' "$out1"; then
         bad "boot1: malformed case count mismatch"
         tail -n 40 "$out1" >&2 || true
     elif ! grep -aqF 'FS2: probe ok' "$out1"; then
@@ -70,7 +70,7 @@ else
     elif ! grep -aqF 'FS2: entry capacity created=24' "$out1"; then
         bad "boot1: entry exhaustion diagnostic mismatch"
         tail -n 40 "$out1" >&2 || true
-    elif ! grep -aqF 'FS2: phase1 entries=32 usedBlocks=2 freeBlocks=32749 creates=36 unlinks=4 writes=650' "$out1"; then
+    elif ! grep -aqF 'FS2: phase1 entries=32 usedBlocks=2 freeBlocks=32493 creates=36 unlinks=4 writes=650' "$out1"; then
         bad "boot1: phase1 summary mismatch"
         tail -n 40 "$out1" >&2 || true
     else
@@ -88,7 +88,7 @@ else
             bad "boot2: BOOT OK count != 1"
         elif [[ "$(grep -aoF 'KATANA: FS2 OK' "$out2" | wc -l | tr -d ' ')" != "1" ]]; then
             bad "boot2: FS2 OK count != 1"
-        elif ! grep -aqF 'FS2: phase2 entries=32 usedBlocks=2 freeBlocks=32749 reads=52 writes=3' "$out2"; then
+        elif ! grep -aqF 'FS2: phase2 entries=32 usedBlocks=2 freeBlocks=32493 reads=52 writes=3' "$out2"; then
             bad "boot2: phase2 summary mismatch"
             tail -n 40 "$out2" >&2 || true
         else
@@ -97,7 +97,7 @@ else
             check_out="$(python3 tools/boot/katfs2.py check "$data_img" \
                 --expect-sha256 "persist/hello.txt=$hello_sha" \
                 --expect-sha256 "persist/note.txt=$note_sha" 2>&1 || true)"
-            if [[ "$check_out" != "KATFS2: check ok files=3 dirs=29 links=0 usedBlocks=2 freeBlocks=32749" ]]; then
+            if [[ "$check_out" != "KATFS2: check ok files=3 dirs=29 links=0 usedBlocks=2 freeBlocks=32493" ]]; then
                 bad "host disk check failed: $check_out"
             else
                 ok "boot1 metadata/model/ring-3 + boot2 persistence + host KATFS2 check ($out1, $out2)"

@@ -326,6 +326,10 @@ test-shell:
 test-fs2:
     @tools/boot/test-fs2.sh
 
+# Build and boot KATFS2 journal/crash-recovery self-test (four boots, same disk).
+test-journal:
+    @tools/boot/test-journal.sh
+
 # Build and boot rename/rmdir namespace self-test (two boots, same disk).
 test-namespace:
     @tools/boot/test-namespace.sh

@@ -1,6 +1,8 @@
 ## KATFS2: fixed-capacity writable filesystem on the dedicated virtio-blk data
 ## disk. Metadata lives in a superblock, 32 fixed 128-byte path entries, and a
-## block bitmap; file contents occupy contiguous extents in the data area.
+## block bitmap; file contents occupy contiguous extents in the data area. A
+## fixed redo journal at the end of the disk records metadata and data sector
+## writes so a crash can be recovered idempotently on the next mount.
 
 import ./blockdev
 import ./virtioblk
@@ -16,7 +18,9 @@ const
   Fs2MaxFileSectors* = 128'u64
   Fs2MaxFileBytes* = Fs2MaxFileSectors * Fs2SectorSize
   Fs2DataStartSector* = 17'u64
-  Fs2DataSectors* = 32751'u64
+  Fs2JournalSectors* = 256'u64
+  Fs2JournalStartSector* = Fs2TotalSectors - Fs2JournalSectors
+  Fs2DataSectors* = Fs2JournalStartSector - Fs2DataStartSector
 
   EntriesStartSector = 1'u64
   EntriesSectors = 8'u64
@@ -25,6 +29,20 @@ const
   BitmapBufSize = 8 * 512
   DataStartSector = Fs2DataStartSector
   DataSectors = Fs2DataSectors
+
+  JournalHeaderSector = Fs2JournalStartSector
+  JournalDescriptorStartSector = Fs2JournalStartSector + 1'u64
+  JournalDescriptorSectors = 3'u64
+  JournalPayloadStartSector = Fs2JournalStartSector + 4'u64
+  JournalMaxEntries = int(JournalDescriptorSectors) * Fs2SectorSize div 8
+  JournalVersion = 1'u32
+  JournalHeaderMagicOffset = 0
+  JournalHeaderVersionOffset = 8
+  JournalHeaderCountOffset = 12
+  JournalHeaderChecksumOffset = 16
+  JournalHeaderReservedOffset = 24
+  FnvOffsetBasis = 14695981039346656037'u64
+  FnvPrime = 1099511628211'u64
 
   KindFree* = 0'u32
   KindFile* = 1'u32
@@ -43,6 +61,8 @@ const
   SuperBitmapStartOffset = 40'u64
   SuperDataStartOffset = 48'u64
   SuperDataCountOffset = 56'u64
+  SuperJournalStartOffset = 64'u64
+  SuperJournalSectorsOffset = 72'u64
 
   EntKindOffset = 0
   EntPathLenOffset = 4
@@ -83,6 +103,7 @@ type
     f2BadBitmap,
     f2BadExtent,
     f2Overlap,
+    f2BadJournal,
     f2NotFound,
     f2Exists,
     f2IsDir,
@@ -111,10 +132,20 @@ type
     allocs*: uint64
     frees*: uint64
     flushes*: uint64
+    journalCommits*: uint64
+    journalReplays*: uint64
+    journalRecoveredSectors*: uint64
+    journalErrors*: uint64
     ioErrors*: uint64
     usedBlocks*: uint64
     freeBlocks*: uint64
     liveEntries*: int
+
+  Fs2CrashPoint* = enum
+    cpNone,
+    cpBeforeCommit,
+    cpAfterCommit,
+    cpMidCheckpoint
 
 var
   dataDev: VirtioBlkDevice
@@ -128,6 +159,13 @@ var
   txnBitmapBackup: array[BitmapBufSize, uint8]
   txnUsedBlocksBackup: uint64 = 0'u64
   txnFreeCountBackup: uint64 = 0'u64
+  journalHeaderBuf: array[Fs2SectorSize, uint8]
+  journalDescBuf: array[int(JournalDescriptorSectors) * Fs2SectorSize, uint8]
+  txnTargets: array[JournalMaxEntries, uint64]
+  txnActive = false
+  txnEntryCount = 0
+  crashPointValue = cpNone
+  crashCountdownValue = 1
 
   readBytesValue {.volatile.}: uint64 = 0
   readCallsValue {.volatile.}: uint64 = 0
@@ -146,6 +184,10 @@ var
   allocCountValue {.volatile.}: uint64 = 0
   freeCountValue {.volatile.}: uint64 = 0
   flushCountValue {.volatile.}: uint64 = 0
+  journalCommitCountValue {.volatile.}: uint64 = 0
+  journalReplayCountValue {.volatile.}: uint64 = 0
+  journalRecoveredSectorCountValue {.volatile.}: uint64 = 0
+  journalErrorCountValue {.volatile.}: uint64 = 0
   ioErrorCountValue {.volatile.}: uint64 = 0
   usedBlocksValue {.volatile.}: uint64 = 0
 
@@ -398,7 +440,7 @@ proc validateSuperblockBytes*(buf: ptr uint8): Fs2Error =
   for i in 0 ..< magic.len:
     if byteAt(buf, i) != magic[i]:
       return f2BadSuperblock
-  if rd32(buf, SuperVersionOffset) != 1'u32:
+  if rd32(buf, SuperVersionOffset) != 2'u32:
     return f2BadSuperblock
   if rd32(buf, SuperSectorSizeOffset) != uint32(Fs2SectorSize):
     return f2BadGeometry
@@ -410,9 +452,11 @@ proc validateSuperblockBytes*(buf: ptr uint8): Fs2Error =
   if rd64(buf, SuperEntriesStartOffset) != EntriesStartSector or
       rd64(buf, SuperBitmapStartOffset) != BitmapStartSector or
       rd64(buf, SuperDataStartOffset) != DataStartSector or
-      rd64(buf, SuperDataCountOffset) != DataSectors:
+      rd64(buf, SuperDataCountOffset) != DataSectors or
+      rd64(buf, SuperJournalStartOffset) != Fs2JournalStartSector or
+      rd64(buf, SuperJournalSectorsOffset) != Fs2JournalSectors:
     return f2BadGeometry
-  for i in 64 ..< Fs2SectorSize:
+  for i in 80 ..< Fs2SectorSize:
     if byteAt(buf, i) != 0'u8:
       return f2BadSuperblock
   f2Ok
@@ -541,7 +585,7 @@ proc validateMetadataBytes*(superBytes, entriesBytes,
           return f2BadExtent
       else:
         if extStart < DataStartSector or
-            extStart + extSectors > Fs2TotalSectors:
+            extStart + extSectors > Fs2JournalStartSector:
           return f2BadExtent
         for s in 0'u64 ..< extSectors:
           let dataIdx = extStart + s - DataStartSector
@@ -582,27 +626,291 @@ proc validateMetadataBytes*(superBytes, entriesBytes,
       return f2BadBitmap
   f2Ok
 
-proc persistMetadata(): Fs2Error =
-  # Write the entry table (8 sectors) and bitmap (8 sectors), then flush.
-  for s in 0'u64 ..< EntriesSectors:
-    for k in 0 ..< Fs2SectorSize:
-      ioBuf[k] = entryBuf[int(s) * Fs2SectorSize + k]
-    if blockdevWriteSector(dataDev, EntriesStartSector + s, addr ioBuf[0]) !=
-        bdOk:
-      ioErrorCountValue = ioErrorCountValue + 1'u64
-      return f2IoError
-  for s in 0'u64 ..< BitmapSectors:
-    for k in 0 ..< Fs2SectorSize:
-      ioBuf[k] = bitmapBuf[int(s) * Fs2SectorSize + k]
-    if blockdevWriteSector(dataDev, BitmapStartSector + s, addr ioBuf[0]) !=
-        bdOk:
-      ioErrorCountValue = ioErrorCountValue + 1'u64
-      return f2IoError
+const JournalMagicBytes = [uint8(ord('K')), uint8(ord('A')),
+  uint8(ord('T')), uint8(ord('J')), uint8(ord('R')), uint8(ord('N')),
+  uint8(ord('L')), uint8(ord('1'))]
+
+proc flushDevice(): Fs2Error =
   if blockdevFlush(dataDev) != bdOk:
     ioErrorCountValue = ioErrorCountValue + 1'u64
     return f2FlushFailed
   flushCountValue = flushCountValue + 1'u64
   f2Ok
+
+proc clearJournalHeaderSector(): Fs2Error =
+  for i in 0 ..< Fs2SectorSize:
+    ioBuf[i] = 0'u8
+  if blockdevWriteSector(dataDev, JournalHeaderSector, addr ioBuf[0]) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2IoError
+  f2Ok
+
+proc writeJournalHeader(count: int, checksum: uint64): Fs2Error =
+  for i in 0 ..< Fs2SectorSize:
+    ioBuf[i] = 0'u8
+  for i in 0 ..< JournalMagicBytes.len:
+    ioBuf[JournalHeaderMagicOffset + i] = JournalMagicBytes[i]
+  wr32(addr ioBuf[0], JournalHeaderVersionOffset, JournalVersion)
+  wr32(addr ioBuf[0], JournalHeaderCountOffset, uint32(count))
+  wr64(addr ioBuf[0], JournalHeaderChecksumOffset, checksum)
+  if blockdevWriteSector(dataDev, JournalHeaderSector, addr ioBuf[0]) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2IoError
+  f2Ok
+
+proc journalHeaderIsZero(buf: ptr uint8): bool =
+  for i in 0 ..< Fs2SectorSize:
+    if byteAt(buf, i) != 0'u8:
+      return false
+  true
+
+proc journalHeaderMagicOk(buf: ptr uint8): bool =
+  for i in 0 ..< JournalMagicBytes.len:
+    if byteAt(buf, JournalHeaderMagicOffset + i) != JournalMagicBytes[i]:
+      return false
+  true
+
+proc checksumByte(h: uint64, b: uint8): uint64 {.inline.} =
+  cast[uint64](cast[int64](h xor uint64(b)) *% cast[int64](FnvPrime))
+
+proc abortJournalTxn() =
+  txnActive = false
+  txnEntryCount = 0
+
+proc txnWriteSector(target: uint64, src: ptr uint8): Fs2Error =
+  if target == 0'u64 or target >= Fs2JournalStartSector:
+    journalErrorCountValue = journalErrorCountValue + 1'u64
+    return f2BadJournal
+  if not txnActive:
+    txnActive = true
+    txnEntryCount = 0
+  var slot = -1
+  for i in 0 ..< txnEntryCount:
+    if txnTargets[i] == target:
+      slot = i
+      break
+  if slot < 0:
+    if txnEntryCount >= JournalMaxEntries:
+      abortJournalTxn()
+      return f2IoError
+    slot = txnEntryCount
+    txnTargets[slot] = target
+    inc txnEntryCount
+  if blockdevWriteSector(dataDev, JournalPayloadStartSector + uint64(slot),
+      src) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    abortJournalTxn()
+    return f2IoError
+  f2Ok
+
+proc txnReadSector(target: uint64, dst: ptr uint8): Fs2Error =
+  if txnActive:
+    for i in 0 ..< txnEntryCount:
+      if txnTargets[i] == target:
+        if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+            dst) != bdOk:
+          ioErrorCountValue = ioErrorCountValue + 1'u64
+          return f2IoError
+        return f2Ok
+  if blockdevReadSector(dataDev, target, dst) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2IoError
+  f2Ok
+
+proc journalChecksum(count: int, outChecksum: var uint64): Fs2Error =
+  var h = FnvOffsetBasis
+  for i in 0 ..< count:
+    let target = txnTargets[i]
+    for b in 0 ..< 8:
+      h = checksumByte(h, uint8((target shr (b * 8)) and 0xFF'u64))
+    if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+        addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    for b in 0 ..< Fs2SectorSize:
+      h = checksumByte(h, ioBuf[b])
+  outChecksum = h
+  f2Ok
+
+proc commitJournalTxn(): Fs2Error =
+  if not txnActive or txnEntryCount == 0:
+    abortJournalTxn()
+    return f2Ok
+  let count = txnEntryCount
+  for i in 0 ..< journalDescBuf.len:
+    journalDescBuf[i] = 0'u8
+  for i in 0 ..< count:
+    wr64(addr journalDescBuf[0], uint64(i * 8), txnTargets[i])
+  for s in 0'u64 ..< JournalDescriptorSectors:
+    if blockdevWriteSector(dataDev, JournalDescriptorStartSector + s,
+        addr journalDescBuf[int(s) * Fs2SectorSize]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      abortJournalTxn()
+      return f2IoError
+  var checksum = 0'u64
+  let cerr = journalChecksum(count, checksum)
+  if cerr != f2Ok:
+    abortJournalTxn()
+    return cerr
+  let ferr = flushDevice()
+  if ferr != f2Ok:
+    abortJournalTxn()
+    return ferr
+  if crashPointValue == cpBeforeCommit:
+    crashPointValue = cpNone
+    abortJournalTxn()
+    return f2IoError
+  let herr = writeJournalHeader(count, checksum)
+  if herr != f2Ok:
+    abortJournalTxn()
+    return herr
+  let hf = flushDevice()
+  if hf != f2Ok:
+    abortJournalTxn()
+    mountedValue = false
+    return hf
+  if crashPointValue == cpAfterCommit:
+    crashPointValue = cpNone
+    abortJournalTxn()
+    mountedValue = false
+    return f2IoError
+  for i in 0 ..< count:
+    if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+        addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      abortJournalTxn()
+      mountedValue = false
+      return f2IoError
+    if blockdevWriteSector(dataDev, txnTargets[i], addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      abortJournalTxn()
+      mountedValue = false
+      return f2IoError
+    if crashPointValue == cpMidCheckpoint and i + 1 >= crashCountdownValue:
+      crashPointValue = cpNone
+      abortJournalTxn()
+      mountedValue = false
+      return f2IoError
+  let cf = flushDevice()
+  if cf != f2Ok:
+    abortJournalTxn()
+    mountedValue = false
+    return cf
+  let clr = clearJournalHeaderSector()
+  if clr != f2Ok:
+    abortJournalTxn()
+    mountedValue = false
+    return clr
+  let finalFlush = flushDevice()
+  if finalFlush != f2Ok:
+    abortJournalTxn()
+    mountedValue = false
+    return finalFlush
+  abortJournalTxn()
+  journalCommitCountValue = journalCommitCountValue + 1'u64
+  f2Ok
+
+proc persistMetadata(): Fs2Error =
+  for s in 0'u64 ..< EntriesSectors:
+    let err = txnWriteSector(EntriesStartSector + s,
+      addr entryBuf[int(s) * Fs2SectorSize])
+    if err != f2Ok:
+      return err
+  for s in 0'u64 ..< BitmapSectors:
+    let err = txnWriteSector(BitmapStartSector + s,
+      addr bitmapBuf[int(s) * Fs2SectorSize])
+    if err != f2Ok:
+      return err
+  commitJournalTxn()
+
+proc fs2SetCrashInjection*(point: Fs2CrashPoint, countdown: int = 1) =
+  ## Test-only crash injection before commit, after commit, or after writing
+  ## `countdown` checkpoint sectors.
+  crashPointValue = point
+  crashCountdownValue = if countdown < 1: 1 else: countdown
+
+proc recoverJournal(): Fs2Error =
+  if blockdevReadSector(dataDev, JournalHeaderSector,
+      addr journalHeaderBuf[0]) != bdOk:
+    ioErrorCountValue = ioErrorCountValue + 1'u64
+    return f2IoError
+  if journalHeaderIsZero(addr journalHeaderBuf[0]):
+    return f2Ok
+  if not journalHeaderMagicOk(addr journalHeaderBuf[0]):
+    # Torn/uncommitted header: targets were never checkpointed; clear it.
+    let clr = clearJournalHeaderSector()
+    if clr != f2Ok:
+      return clr
+    return flushDevice()
+  if rd32(addr journalHeaderBuf[0], JournalHeaderVersionOffset) !=
+      JournalVersion:
+    journalErrorCountValue = journalErrorCountValue + 1'u64
+    return f2BadJournal
+  let count = int(rd32(addr journalHeaderBuf[0], JournalHeaderCountOffset))
+  if count <= 0 or count > JournalMaxEntries:
+    journalErrorCountValue = journalErrorCountValue + 1'u64
+    return f2BadJournal
+  for i in JournalHeaderReservedOffset ..< Fs2SectorSize:
+    if journalHeaderBuf[i] != 0'u8:
+      journalErrorCountValue = journalErrorCountValue + 1'u64
+      return f2BadJournal
+  for s in 0'u64 ..< JournalDescriptorSectors:
+    if blockdevReadSector(dataDev, JournalDescriptorStartSector + s,
+        addr journalDescBuf[int(s) * Fs2SectorSize]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+  for i in 0 ..< count:
+    let target = rd64(addr journalDescBuf[0], uint64(i * 8))
+    if target == 0'u64 or target >= Fs2JournalStartSector:
+      journalErrorCountValue = journalErrorCountValue + 1'u64
+      return f2BadJournal
+    for j in 0 ..< i:
+      if txnTargets[j] == target:
+        journalErrorCountValue = journalErrorCountValue + 1'u64
+        return f2BadJournal
+    txnTargets[i] = target
+  var h = FnvOffsetBasis
+  for i in 0 ..< count:
+    let target = txnTargets[i]
+    for b in 0 ..< 8:
+      h = checksumByte(h, uint8((target shr (b * 8)) and 0xFF'u64))
+    if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+        addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    for b in 0 ..< Fs2SectorSize:
+      h = checksumByte(h, ioBuf[b])
+  if h != rd64(addr journalHeaderBuf[0], JournalHeaderChecksumOffset):
+    journalErrorCountValue = journalErrorCountValue + 1'u64
+    return f2BadJournal
+  for i in 0 ..< count:
+    if blockdevReadSector(dataDev, JournalPayloadStartSector + uint64(i),
+        addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+    if blockdevWriteSector(dataDev, txnTargets[i], addr ioBuf[0]) != bdOk:
+      ioErrorCountValue = ioErrorCountValue + 1'u64
+      return f2IoError
+  let ferr = flushDevice()
+  if ferr != f2Ok:
+    return ferr
+  let clr = clearJournalHeaderSector()
+  if clr != f2Ok:
+    return clr
+  let finalFlush = flushDevice()
+  if finalFlush != f2Ok:
+    return finalFlush
+  journalReplayCountValue = journalReplayCountValue + 1'u64
+  journalRecoveredSectorCountValue =
+    journalRecoveredSectorCountValue + uint64(count)
+  abortJournalTxn()
+  f2Ok
+
+proc fs2JournalCleanForTest*(): bool =
+  if blockdevReadSector(dataDev, JournalHeaderSector,
+      addr journalHeaderBuf[0]) != bdOk:
+    return false
+  journalHeaderIsZero(addr journalHeaderBuf[0])
 
 proc loadSectors(start: uint64, count: uint64, dst: pointer): Fs2Error =
   let d = cast[ptr UncheckedArray[uint8]](dst)
@@ -630,6 +938,9 @@ proc fs2Mount*(): Fs2Error =
   let serr = validateSuperblockBytes(addr superBuf[0])
   if serr != f2Ok:
     return serr
+  let jerr = recoverJournal()
+  if jerr != f2Ok:
+    return jerr
   err = loadSectors(EntriesStartSector, EntriesSectors, addr entryBuf[0])
   if err != f2Ok:
     return err
@@ -829,17 +1140,14 @@ proc writeZeroSectors(start, count: uint64): Fs2Error =
   for i in 0 ..< Fs2SectorSize:
     ioBuf[i] = 0'u8
   for s in 0'u64 ..< count:
-    if blockdevWriteSector(dataDev, start + s, addr ioBuf[0]) != bdOk:
-      ioErrorCountValue = ioErrorCountValue + 1'u64
+    if txnWriteSector(start + s, addr ioBuf[0]) != f2Ok:
       return f2IoError
   f2Ok
 
 proc copySector(src, dst: uint64): Fs2Error =
-  if blockdevReadSector(dataDev, src, addr ioBuf[0]) != bdOk:
-    ioErrorCountValue = ioErrorCountValue + 1'u64
+  if txnReadSector(src, addr ioBuf[0]) != f2Ok:
     return f2IoError
-  if blockdevWriteSector(dataDev, dst, addr ioBuf[0]) != bdOk:
-    ioErrorCountValue = ioErrorCountValue + 1'u64
+  if txnWriteSector(dst, addr ioBuf[0]) != f2Ok:
     return f2IoError
   f2Ok
 
@@ -946,13 +1254,11 @@ proc zeroFileRange(index: int, startOff, endOff: uint64): Fs2Error =
     let inSec = int(off mod uint64(Fs2SectorSize))
     let chunk = min(endOff - off, uint64(Fs2SectorSize - inSec))
     let sec = entryExtentStartRaw(index) + sectorOff
-    if blockdevReadSector(dataDev, sec, addr ioBuf[0]) != bdOk:
-      ioErrorCountValue = ioErrorCountValue + 1'u64
+    if txnReadSector(sec, addr ioBuf[0]) != f2Ok:
       return f2IoError
     for k in 0 ..< int(chunk):
       ioBuf[inSec + k] = 0'u8
-    if blockdevWriteSector(dataDev, sec, addr ioBuf[0]) != bdOk:
-      ioErrorCountValue = ioErrorCountValue + 1'u64
+    if txnWriteSector(sec, addr ioBuf[0]) != f2Ok:
       return f2IoError
     off = off + chunk
   f2Ok
@@ -978,15 +1284,18 @@ proc fs2WriteEntry*(index: int, offset: uint64, src: ptr uint8,
     return f2TooBig
   let endOff = offset + length
   let oldSize = entrySizeRaw(idx)
+  backupMetadataState()
   let neededSectors = (endOff + uint64(Fs2SectorSize) - 1'u64) div
     uint64(Fs2SectorSize)
   if neededSectors > entryExtentSectorsRaw(idx):
     let err = growEntryExtent(idx, neededSectors)
     if err != f2Ok:
+      restoreMetadataState()
       return err
   if offset > oldSize:
     let zerr = zeroFileRange(idx, oldSize, offset)
     if zerr != f2Ok:
+      restoreMetadataState()
       return zerr
   var written = 0'u64
   while written < length:
@@ -995,13 +1304,13 @@ proc fs2WriteEntry*(index: int, offset: uint64, src: ptr uint8,
     let inSec = int(fileOff mod uint64(Fs2SectorSize))
     let chunk = min(length - written, uint64(Fs2SectorSize - inSec))
     let sec = entryExtentStartRaw(idx) + sectorOff
-    if blockdevReadSector(dataDev, sec, addr ioBuf[0]) != bdOk:
-      ioErrorCountValue = ioErrorCountValue + 1'u64
+    if txnReadSector(sec, addr ioBuf[0]) != f2Ok:
+      restoreMetadataState()
       return f2IoError
     for b in 0 ..< int(chunk):
       ioBuf[inSec + b] = byteAt(src, int(written) + b)
-    if blockdevWriteSector(dataDev, sec, addr ioBuf[0]) != bdOk:
-      ioErrorCountValue = ioErrorCountValue + 1'u64
+    if txnWriteSector(sec, addr ioBuf[0]) != f2Ok:
+      restoreMetadataState()
       return f2IoError
     written = written + chunk
   if endOff > entrySizeRaw(idx):
@@ -1011,6 +1320,7 @@ proc fs2WriteEntry*(index: int, offset: uint64, src: ptr uint8,
   setEntryCtime(idx, writeTs)
   let perr = persistMetadata()
   if perr != f2Ok:
+    restoreMetadataState()
     return perr
   writeBytesValue = writeBytesValue + length
   writeCallsValue = writeCallsValue + 1'u64
@@ -1388,8 +1698,7 @@ proc fs2CreateSymlink*(path: ptr uint8, pathLen: int,
     ioBuf[i] = 0'u8
   for k in 0 ..< targetLen:
     ioBuf[k] = byteAt(target, k)
-  if blockdevWriteSector(dataDev, start, addr ioBuf[0]) != bdOk:
-    ioErrorCountValue = ioErrorCountValue + 1'u64
+  if txnWriteSector(start, addr ioBuf[0]) != f2Ok:
     restoreMetadataState()
     return f2IoError
   setExtentUsed(start, 1'u64, true)
@@ -1521,6 +1830,10 @@ proc fs2Audit*(): Fs2Audit =
   result.allocs = allocCountValue
   result.frees = freeCountValue
   result.flushes = flushCountValue
+  result.journalCommits = journalCommitCountValue
+  result.journalReplays = journalReplayCountValue
+  result.journalRecoveredSectors = journalRecoveredSectorCountValue
+  result.journalErrors = journalErrorCountValue
   result.ioErrors = ioErrorCountValue
   result.usedBlocks = usedBlocksValue
   result.freeBlocks = DataSectors - usedBlocksValue

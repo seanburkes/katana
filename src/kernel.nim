@@ -40,6 +40,7 @@ import ./elftest
 import ./fstest
 import ./shelltest
 import ./fs2test
+import ./journaltest
 import ./nametest
 import ./linktest
 import ./hardlinktest
@@ -214,6 +215,11 @@ proc kmain() {.exportc, cdecl.} =
   let fs2Test = fs2TestVariant()
   if fs2Test >= 0:
     runFs2Test(fs2Test)
+    katanaHalt()
+
+  let journalTest = journalTestVariant()
+  if journalTest >= 0:
+    runJournalTest()
     katanaHalt()
 
   let nameTest = nameTestVariant()

@@ -186,8 +186,14 @@ proc testMalformed() =
   resetMetaCopy(); superCopy[24] = 33'u8
   expectSuper(f2BadGeometry, "entry-capacity"); inc cases
 
-  resetMetaCopy(); superCopy[64] = 1'u8
+  resetMetaCopy(); superCopy[80] = 1'u8
   expectSuper(f2BadSuperblock, "super-reserved"); inc cases
+
+  resetMetaCopy(); superCopy[64] = superCopy[64] xor 1'u8
+  expectSuper(f2BadGeometry, "journal-start"); inc cases
+
+  resetMetaCopy(); superCopy[72] = superCopy[72] xor 1'u8
+  expectSuper(f2BadGeometry, "journal-sectors"); inc cases
 
   resetMetaCopy(); clearEntryCopy(0)
   put32(EntPathLen, 1'u32)

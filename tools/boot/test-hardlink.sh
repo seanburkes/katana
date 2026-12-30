@@ -93,7 +93,7 @@ else
                 --expect-hardlink "persist/gonehard=-" \
                 --expect-link-count "persist/file.txt=2" \
                 --expect-link-count "persist/gonehard=1" 2>&1 || true)"
-            if [[ "$check_out" != "KATFS2: check ok files=3 dirs=1 links=0 usedBlocks=2 freeBlocks=32749" ]]; then
+            if [[ "$check_out" != "KATFS2: check ok files=3 dirs=1 links=0 usedBlocks=2 freeBlocks=32493" ]]; then
                 bad "host disk check failed: $check_out"
             else
                 ok "hardlink model + ring-3 probe + boot2 persistence + host KATFS2 checks ($out1, $out2)"

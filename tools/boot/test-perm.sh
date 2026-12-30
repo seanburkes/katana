@@ -102,7 +102,7 @@ else
                 --expect-mtime "persist/file.txt=444" \
                 --expect-atime "persist/hard=333" \
                 --expect-mtime "persist/hard=444" 2>&1 || true)"
-            if [[ "$check_out" != "KATFS2: check ok files=2 dirs=1 links=1 usedBlocks=2 freeBlocks=32749" ]]; then
+            if [[ "$check_out" != "KATFS2: check ok files=2 dirs=1 links=1 usedBlocks=2 freeBlocks=32493" ]]; then
                 bad "host disk check failed: $check_out"
             else
                 ok "permission/ownership/timestamp model + ring-3 probe + boot2 persistence + host KATFS2 checks ($out1, $out2)"

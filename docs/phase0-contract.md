@@ -615,20 +615,21 @@ The flags are load-bearing:
   `tools/boot/run-qemu.sh` attaches it as a second `virtio-blk` drive.
   `src/blockdev.nim` selects the data disk by capacity (32768 sectors) and
   capacity-probes PCI before `virtioBlkInit` in poll mode; storage is mounted
-  only on normal boot, the shell test, `KatanaFs2Test`, `KatanaPermTest`,
-  `KatanaExecTest`, `KatanaForkTest`, `KatanaFdTest`, and `KatanaPipeTest`,
-  after all compile-selected self-test
-  branches so existing
-  DMA-lease and queue baselines are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
-  sector size, total sectors, entry capacity/size, area offsets, data count),
-  32 fixed 128-byte path entries (kind, pathLen, size, contiguous extent
-  start/count, path[40], linkCount, linkTarget, mode, uid, gid,
-  atime/mtime/ctime with zero padding and reserved tail), a
-  bit-per-data-sector allocation bitmap, and data extents; `src/fs2.nim`
-  validates superblock, canonical paths, duplicates, link targets/counts,
-  metadata mode/padding/reserved invariants, extent ranges/overlaps, and exact
-  bitmap consistency before publishing a mount. Mutations persist entry-table and bitmap sectors
-  and issue `virtioBlkFlush`. `src/fs.nim` overlays writable entries over the
+  only on normal boot, the shell test, `KatanaFs2Test`, `KatanaJournalTest`,
+  `KatanaPermTest`, `KatanaExecTest`, `KatanaForkTest`, `KatanaFdTest`, and
+  `KatanaPipeTest`, after all compile-selected self-test branches so existing
+  DMA-lease and queue baselines are untouched. KATFS2 v2 geometry is fixed:
+  sector 0 superblock (magic, version 2, sector size, total sectors, entry
+  capacity/size, entries/bitmap/data offsets, data count 32495, journal start
+  32512, journal sector count 256, reserved tail zero), 32 fixed 128-byte path
+  entries (kind, pathLen, size, contiguous extent start/count, path[40],
+  linkCount, linkTarget, mode, uid, gid, atime/mtime/ctime with zero padding and
+  reserved tail), a bit-per-data-sector allocation bitmap, data extents, and a
+  fixed redo journal region at sectors 32512..32767; `src/fs2.nim` validates
+  superblock, canonical paths, duplicates, link targets/counts, metadata
+  mode/padding/reserved invariants, extent ranges/overlaps, and exact bitmap
+  consistency before publishing a mount. Mutations stage entry-table, bitmap,
+  and data sectors through the journal and checkpoint them after commit. `src/fs.nim` overlays writable entries over the
   read-only initramfs: writable wins on reads, directory listings merge direct
   children in lexical order, initramfs-only paths are read-only, and unlink
   keeps an unreferenced-by-name inode alive as a tombstone until the last open
@@ -749,6 +750,30 @@ The flags are load-bearing:
   plus `src/envtest.nim` verify model limits/errors, ring-3 syscalls/EFAULT,
   synthesized `argv[0]`, fork isolation, spawn inheritance, exec preservation,
   and audit/resource cleanup.
+- **KATFS2 write-ahead journal and crash recovery:** The last 256 sectors of
+  the data disk are a fixed redo journal: sector `JournalHeaderSector` is the
+  commit header (`KATJRNL1` magic, version 1, entry count, FNV-1a checksum over
+  descriptors plus payload, zero reserved tail), the next three sectors hold up
+  to 192 unique target-sector `u64` descriptors, and following sectors hold
+  replacement 512-byte payload images. All mutating sector writes go through
+  `txnWriteSector`, which coalesces repeated targets into journal payload slots
+  and supports transaction-local reads through `txnReadSector`; `persistMetadata`
+  stages entry/bitmap sectors and commits. `commitJournalTxn` writes
+  descriptors, checksums payload/descriptors, flushes, writes the commit
+  header, flushes, checkpoints targets, flushes, clears the header, and flushes
+  again. Uncommitted transactions abort before checkpointing; post-commit
+  checkpoint failure fails closed (`mountedValue = false`). On mount,
+  `recoverJournal` treats a zero header as clean, clears a non-magic torn header
+  as uncommitted, and validates/replays a full committed header idempotently
+  before metadata validation, then clears and flushes the header. Invalid
+  committed journals return `f2BadJournal` (mapped to `fsBadWritable`); audit
+  counters track `journalCommits`, `journalReplays`, `journalRecoveredSectors`,
+  and `journalErrors`. Test-only `fs2SetCrashInjection` points cover
+  before-commit, after-commit, and mid-checkpoint crashes, and host
+  `katfs2.py` validates v2 geometry and rejects dirty/invalid journals.
+  `src/journaltest.nim` plus the four-boot `tools/boot/test-journal.sh` verify
+  normal multi-sector writes, before-commit rollback, after-commit replay,
+  mid-checkpoint idempotent replay, and final raw-image content.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -918,10 +943,11 @@ The flags are load-bearing:
 
 - **Flat KATFS2 path table and contiguous extents instead of an inode tree or
   block cache:** rejected/deferred to keep metadata validation, allocation, and
-  read/write paths small and provable without a heap; every write-through
-  mutation rewrites entry and bitmap sectors and flushes, trading performance
-  for a simple, auditable durability story. Journaling, crash recovery, and
-  block caching remain out of scope.
+  read/write paths small and provable without a heap; each mutation now
+  stages its changed sectors in the fixed redo journal and checkpoints them
+  after commit, trading performance for an auditable crash-consistency story.
+  Block caching remains out of scope; the journal is fixed-size and covers one
+  transaction at a time, not concurrent checkpoints or log-structured data.
 - **Adding a full inode table for rename/hard-link milestones:** deferred.
   Flat path entries still identify open handles and unlink tombstones, so
   `rename` can rewrite one path or a directory prefix transactionally; hard
@@ -1016,7 +1042,8 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-elf` | Build and boot the ELF64 loader/process-lifecycle self-test, asserting the malformed corpus rejection, argv stacks, spawn/wait/reap diagnostics, and `KATANA: ELF OK` once. |
 | `just test-fs` | Build and boot the read-only initramfs and filesystem syscall self-test, asserting malformed-archive rejection, VFS path/fd diagnostics, ring-3 open/read/close/stat/getdents, path spawn/wait/reap, orphan reaping, and `KATANA: FS OK` once. |
 | `just test-shell` | Build and boot the console input/cwd/init self-test, driving `/bin/init` over COM1 with scripted commands, asserting prompts, `ls`/`pwd`/`cd`/`run`/`exec`/`export`/`unset`/`env`/`$VAR` output, cwd inheritance, environment audit counters, clean reap, and `KATANA: SHELL OK` once. |
-| `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content checks, and `KATANA: FS2 OK` once on the second boot. |
+| `just test-fs2` | Build and boot the KATFS2 writable filesystem self-test twice on the same disposable data disk, asserting v2 superblock/journal-geometry and malformed metadata cases, overlay/model and ring-3 probe diagnostics, entry capacity/ENOSPC, cross-boot persistence, phase summaries, host-side raw image/bitmap/extent/content/journal-clean checks, and `KATANA: FS2 OK` once on the second boot. |
+| `just test-journal` | Build and boot the KATFS2 journal/crash-recovery self-test four times on the same disposable disk, asserting normal journal commits and multi-sector file data, before-commit crash leaves old data with zero replays, after-commit crash recovers new data with replay/recovered-sector counts, mid-checkpoint crash replays idempotently, final block/entry accounting and resource cleanup, host `katfs2.py` content/hash/geometry/journal-clean checks, and `KATANA: JOURNAL OK` once on the fourth boot. |
 | `just test-namespace` | Build and boot the rename/rmdir namespace self-test twice on the same disposable data disk, asserting file/directory rename, open-handle survival across rename and atomic replacement, directory subtree path rewrites with cwd updates, error errnos, `rmdir` emptiness/busy/root checks, audit counters (`renames`/`rmdirs`), the `/bin/nameprobe` ring-3 syscall probe and EFAULT copies, cross-boot persistence, phase summaries, host-side KATFS2 metadata/content checks, and `KATANA: NAMESPACE OK` once on the second boot. |
 | `just test-symlink` | Build and boot the symbolic-link/path-resolution self-test twice on the same disposable data disk, asserting KATFS2 symlink target extents, relative/absolute/intermediate/chained/dangling/loop resolution, expansion-sensitive `..`, bounded expansion `ELOOP`, final follow/no-follow rules for open/stat/mkdir/unlink/rename/rmdir/readlink/lstat, canonical cwd updates, dirent kind 3, target-length and EFAULT errors, the `/bin/linkprobe` ring-3 probe and `symlinks`/`readlinks`/`lstats` audit deltas, two-boot persistence, host KATFS2 `links=`/`--expect-link` validation, and `KATANA: SYMLINK OK` once on the second boot. |
 | `just test-hardlink` | Build and boot the hard-link/link-count self-test twice on the same disposable data disk, asserting KATFS2 alias/link-count validation, shared reads/writes/truncation, canonical-unlink-with-alias and last-descriptor free timing, link-count and audit deltas, rename/replace/same-file no-op/directory rewrite/symlink-follow behavior, error errnos including `ENOSPC`, `EFAULT` copies, the `/bin/hardlinkprobe` ring-3 probe, two-boot persistence of both canonical-file and unlinked-canonical aliases, host KATFS2 `--expect-hardlink`/`--expect-link-count` validation, and `KATANA: HARDLINK OK` once on the second boot. |

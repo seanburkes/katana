@@ -2,9 +2,9 @@
 """Format/check a Katana KATFS2 writable filesystem raw disk image.
 
 Layout (all little-endian, 512-byte sectors):
-  sector 0: superblock (64 bytes of fields, rest zero)
+  sector 0: superblock (80 bytes of fields, rest zero)
     0   magic "KATFS2\\0\\0"
-    8   version u32 (=1)
+    8   version u32 (=2)
     12  sectorSize u32 (=512)
     16  totalSectors u64
     24  entryCapacity u32 (=32)
@@ -13,6 +13,8 @@ Layout (all little-endian, 512-byte sectors):
     40  bitmapStartSector u64
     48  dataStartSector u64
     56  dataSectorCount u64
+    64  journalStartSector u64 (=32512)
+    72  journalSectorCount u64 (=256)
   entries: entryCapacity * 128-byte records starting at entriesStartSector
     0   kind u32 (0 free, 1 file, 2 dir, 3 unlinked data owner,
                  4 symlink, 5 hardlink alias)
@@ -33,7 +35,11 @@ Layout (all little-endian, 512-byte sectors):
     112 ctime u64
     120 reserved[8] zero
   bitmap: one bit per data sector starting at bitmapStartSector
-  data: file extents starting at dataStartSector
+  data: file extents starting at dataStartSector, ending before journal
+  journal: 256 sectors starting at journalStartSector
+    journalStartSector + 0      commit header (magic, version, count, checksum)
+    journalStartSector + 1..3   up to 192 target-sector descriptors (u64)
+    journalStartSector + 4..    payload sector images
 """
 import argparse
 import hashlib
@@ -43,7 +49,7 @@ import sys
 
 SECTOR = 512
 MAGIC = b"KATFS2\0\0"
-VERSION = 1
+VERSION = 2
 MAX_ENTRIES = 32
 ENTRY_SIZE = 128
 MAX_PATH = 39
@@ -52,8 +58,16 @@ MAX_FILE_SECTORS = 128
 MAX_FILE_BYTES = MAX_FILE_SECTORS * SECTOR
 MAX_SYMLINK_BYTES = 127
 DEFAULT_SIZE_MIB = 16
+JOURNAL_SECTORS = 256
+JOURNAL_MAGIC = b"KATJRNL1"
+JOURNAL_VERSION = 1
+JOURNAL_DESCRIPTOR_SECTORS = 3
+JOURNAL_MAX_ENTRIES = JOURNAL_DESCRIPTOR_SECTORS * SECTOR // 8
+FNV_OFFSET = 14695981039346656037
+FNV_PRIME = 1099511628211
+FNV_MASK = (1 << 64) - 1
 
-SUPER = struct.Struct("<8sIIQIIQQQQ")
+SUPER = struct.Struct("<8sIIQIIQQQQQQ")
 ENTRY = struct.Struct("<IIQQQ40s56s")
 KIND_FREE = 0
 KIND_FILE = 1
@@ -67,18 +81,21 @@ def geometry(total_sectors):
     entries_start = 1
     entries_sectors = (MAX_ENTRIES * ENTRY_SIZE + SECTOR - 1) // SECTOR
     bitmap_start = entries_start + entries_sectors
-    bitmap_bytes = (total_sectors + 7) // 8
+    journal_start = total_sectors - JOURNAL_SECTORS
+    data_start = bitmap_start + 8  # 8 fixed bitmap sectors
+    data_sectors = journal_start - data_start
+    bitmap_bytes = (data_sectors + 7) // 8
     bitmap_sectors = (bitmap_bytes + SECTOR - 1) // SECTOR
-    data_start = bitmap_start + bitmap_sectors
-    data_sectors = total_sectors - data_start
-    return entries_start, entries_sectors, bitmap_start, bitmap_sectors, data_start, data_sectors
+    return (entries_start, entries_sectors, bitmap_start, bitmap_sectors,
+            data_start, data_sectors, journal_start, JOURNAL_SECTORS)
 
 
 def fmt_super(total_sectors):
-    entries_start, _, bitmap_start, _, data_start, data_sectors = geometry(total_sectors)
+    (entries_start, _, bitmap_start, _, data_start, data_sectors,
+     journal_start, journal_sectors) = geometry(total_sectors)
     header = SUPER.pack(MAGIC, VERSION, SECTOR, total_sectors, MAX_ENTRIES,
                         ENTRY_SIZE, entries_start, bitmap_start, data_start,
-                        data_sectors)
+                        data_sectors, journal_start, journal_sectors)
     return header + b"\0" * (SECTOR - len(header))
 
 
@@ -91,6 +108,43 @@ def format_image(path, size_mib=DEFAULT_SIZE_MIB):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "wb") as f:
         f.write(data)
+
+
+def check_journal(data, journal_start, journal_sectors):
+    off = journal_start * SECTOR
+    header = data[off:off + SECTOR]
+    if not any(header):
+        return
+    if header[:8] != JOURNAL_MAGIC:
+        raise ValueError("journal header magic invalid")
+    version, count = struct.unpack_from("<II", header, 8)
+    checksum = struct.unpack_from("<Q", header, 16)[0]
+    if version != JOURNAL_VERSION:
+        raise ValueError("bad journal version")
+    if count == 0 or count > JOURNAL_MAX_ENTRIES:
+        raise ValueError("bad journal entry count")
+    if any(header[24:]):
+        raise ValueError("journal header reserved bytes nonzero")
+    if journal_sectors < 4 + count:
+        raise ValueError("journal too small for payload")
+    desc_off = (journal_start + 1) * SECTOR
+    targets = []
+    h = FNV_OFFSET
+    for i in range(count):
+        target = struct.unpack_from("<Q", data, desc_off + i * 8)[0]
+        if target == 0 or target >= journal_start:
+            raise ValueError("journal target out of range")
+        if target in targets:
+            raise ValueError("duplicate journal target")
+        targets.append(target)
+        for b in struct.pack("<Q", target):
+            h = ((h ^ b) * FNV_PRIME) & FNV_MASK
+        payload_off = (journal_start + 4 + i) * SECTOR
+        for b in data[payload_off:payload_off + SECTOR]:
+            h = ((h ^ b) * FNV_PRIME) & FNV_MASK
+    if h != checksum:
+        raise ValueError("journal checksum mismatch")
+    raise ValueError("journal not clean (recovery required)")
 
 
 def valid_path(raw):
@@ -117,8 +171,8 @@ def parse_and_check(path):
     if len(data) < SECTOR or len(data) % SECTOR != 0:
         raise ValueError("image size is not a positive multiple of 512")
     total_sectors = len(data) // SECTOR
-    magic, version, sector_size, sb_total, cap, esize, estart, bstart, dstart, dcount = \
-        SUPER.unpack_from(data, 0)
+    (magic, version, sector_size, sb_total, cap, esize, estart, bstart,
+     dstart, dcount, jstart, jcount) = SUPER.unpack_from(data, 0)
     if magic != MAGIC:
         raise ValueError("bad magic")
     if version != VERSION:
@@ -130,10 +184,12 @@ def parse_and_check(path):
     if cap != MAX_ENTRIES or esize != ENTRY_SIZE:
         raise ValueError("bad table geometry")
     exp = geometry(total_sectors)
-    if (estart, bstart, dstart, dcount) != (exp[0], exp[2], exp[4], exp[5]):
+    if (estart, bstart, dstart, dcount, jstart, jcount) != \
+            (exp[0], exp[2], exp[4], exp[5], exp[6], exp[7]):
         raise ValueError("bad area offsets")
-    if any(data[64:SECTOR]):
+    if any(data[80:SECTOR]):
         raise ValueError("superblock reserved bytes nonzero")
+    check_journal(data, jstart, jcount)
 
     entries = []
     records = {}
@@ -226,7 +282,7 @@ def parse_and_check(path):
                     raise ValueError(f"file {p or ('entry' + str(i))} empty extent metadata")
             else:
                 if extent_start < dstart or \
-                        extent_start + extent_sectors > total_sectors:
+                        extent_start + extent_sectors > jstart:
                     raise ValueError(f"file {p or ('entry' + str(i))} extent out of range")
                 label = p or ("entry" + str(i))
                 used_ranges.append((extent_start, extent_start + extent_sectors, label))

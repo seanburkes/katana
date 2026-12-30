@@ -511,7 +511,7 @@ proc fs2ToFsError(err: Fs2Error): FsError =
   of f2NoDevice, f2InitFailed: fsNoDataDisk
   of f2IoError, f2FlushFailed: fsIoError
   of f2BadSuperblock, f2BadGeometry, f2BadEntry, f2DuplicatePath,
-      f2BadBitmap, f2BadExtent, f2Overlap: fsBadWritable
+      f2BadBitmap, f2BadExtent, f2Overlap, f2BadJournal: fsBadWritable
   else: fsBadArgument
 
 proc writableNode(index: int): int {.inline.} =

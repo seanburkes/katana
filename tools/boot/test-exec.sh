@@ -50,7 +50,7 @@ else
     probe_size="$(stat -c %s build/elf-fixtures/execprobe.elf)"
     probe_blocks=$(( (probe_size + 511) / 512 ))
     used_blocks=$(( probe_blocks + 1 ))
-    free_blocks=$(( 32751 - used_blocks ))
+    free_blocks=$(( 32495 - used_blocks ))
     probe_sha="$(sha256sum build/elf-fixtures/execprobe.elf | cut -d' ' -f1)"
     data_sha="$(printf 'EXECDATA' | sha256sum | cut -d' ' -f1)"
 
