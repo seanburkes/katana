@@ -14,7 +14,7 @@
 .equ SYS_GETDENTS, 10
 
 .equ OFF_STAT, 0
-.equ OFF_FILE, 32
+.equ OFF_FILE, 64
 .equ OFF_DIR, 128
 .equ OFF_ARGV, 400
 

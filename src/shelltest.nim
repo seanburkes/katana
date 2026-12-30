@@ -304,6 +304,11 @@ proc runPositive() =
   let links = userAfter.links - userBefore.links
   let execs = userAfter.execs - userBefore.execs
   let execFaults = userAfter.execFaults - userBefore.execFaults
+  let chmods = userAfter.chmods - userBefore.chmods
+  let chowns = userAfter.chowns - userBefore.chowns
+  let utimes = userAfter.utimes - userBefore.utimes
+  let getuids = userAfter.getuids - userBefore.getuids
+  let getgids = userAfter.getgids - userBefore.getgids
 
   var probeNode = -1
   var probeStat: FsStat
@@ -313,7 +318,7 @@ proc runPositive() =
     fail("archive execprobe stat failed")
   let probeSize = probeStat.size
   let probeBlocks = (probeSize + 511'u64) div 512'u64
-  let expectedFileWrites = 1'u64 + (probeSize + 511'u64) div 512'u64
+  let expectedFileWrites = 2'u64 + (probeSize + 511'u64) div 512'u64
 
   if chdirs != 4'u64:
     fail("chdir audit mismatch")
@@ -327,7 +332,7 @@ proc runPositive() =
     fail("file write audit mismatch")
   if mkdirs != 2'u64:
     fail("mkdir audit mismatch")
-  if unlinks != 3'u64:
+  if unlinks != 4'u64:
     fail("unlink audit mismatch")
   if renames != 1'u64:
     fail("rename audit mismatch")
@@ -343,6 +348,10 @@ proc runPositive() =
     fail("exec success audit mismatch")
   if execFaults != 1'u64:
     fail("exec failure audit mismatch")
+  if chmods != 1'u64 or chowns != 1'u64 or utimes != 1'u64:
+    fail("metadata command audit mismatch")
+  if getuids != 1'u64 or getgids != 1'u64:
+    fail("credential query audit mismatch")
   if userAfter.consoleReads <= userBefore.consoleReads:
     fail("console read audit did not advance")
   if userAfter.getcwds <= userBefore.getcwds:
@@ -350,10 +359,12 @@ proc runPositive() =
   let f2a = fs2Audit()
   if f2a.usedBlocks != probeBlocks or f2a.liveEntries != 2:
     fail("fs2 shell state mismatch")
-  if f2a.writes != 17'u64 + probeSize or f2a.creates != 5'u64 or
-      f2a.unlinks != 3'u64 or f2a.renames != 1'u64 or
+  if f2a.writes != 34'u64 + probeSize or f2a.creates != 6'u64 or
+      f2a.unlinks != 4'u64 or f2a.renames != 1'u64 or
       f2a.rmdirs != 1'u64 or f2a.symlinks != 1'u64 or
-      f2a.hardlinks != 1'u64 or f2a.frees < 1'u64:
+      f2a.hardlinks != 1'u64 or f2a.chmods != 1'u64 or
+      f2a.chowns != 1'u64 or f2a.utimes != 1'u64 or
+      f2a.frees < 2'u64:
     fail("fs2 shell audit mismatch")
 
   discard serial.writeString("SHELL: model ok\n")

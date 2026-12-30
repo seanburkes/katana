@@ -42,6 +42,7 @@ import ./fs2test
 import ./nametest
 import ./linktest
 import ./hardlinktest
+import ./permtest
 import ./exectest
 import ./forktest
 import ./fdtest
@@ -220,6 +221,11 @@ proc kmain() {.exportc, cdecl.} =
   let hardlinkTest = hardlinkTestVariant()
   if hardlinkTest >= 0:
     runHardlinkTest(hardlinkTest)
+    katanaHalt()
+
+  let permTest = permTestVariant()
+  if permTest >= 0:
+    runPermTest(permTest)
     katanaHalt()
 
   let execTest = execTestVariant()

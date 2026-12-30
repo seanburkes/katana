@@ -334,6 +334,10 @@ test-symlink:
 test-hardlink:
     @tools/boot/test-hardlink.sh
 
+# Build and boot permissions/ownership/timestamp self-test (two boots, same disk).
+test-perm:
+    @tools/boot/test-perm.sh
+
 # Build and boot exec/writable-ELF self-test (two boots, same disk).
 test-exec:
     @tools/boot/test-exec.sh

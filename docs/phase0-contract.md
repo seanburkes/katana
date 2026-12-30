@@ -272,8 +272,8 @@ The flags are load-bearing:
   deterministic archive (`KATFS1` header, fixed 64-byte entry records, sorted
   NUL-padded relative paths, file data after the table) into
   `build/initramfs.img`, embedded in `.rodata` via `src/boot/initramfs.S`
-  (25 entries including `/bin/fs2probe`, `/bin/nameprobe`, `/bin/linkprobe`,
-  `/bin/hardlinkprobe`, `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
+  (26 entries including `/bin/fs2probe`, `/bin/nameprobe`, `/bin/linkprobe`,
+  `/bin/hardlinkprobe`, `/bin/permprobe`, `/bin/fdprobe`, `/bin/pipeprobe`, `/bin/ttyprobe`,
   `/bin/jobprobe`, `/bin/fullprobe`, `/bin/queryprobe`, and `/bin/utf8probe`;
   the validated
   archive cap is 256 KiB). `src/fs.nim` validates the whole image
@@ -602,17 +602,19 @@ The flags are load-bearing:
   `tools/boot/run-qemu.sh` attaches it as a second `virtio-blk` drive.
   `src/blockdev.nim` selects the data disk by capacity (32768 sectors) and
   capacity-probes PCI before `virtioBlkInit` in poll mode; storage is mounted
-  only on normal boot, the shell test, `KatanaFs2Test`, `KatanaExecTest`,
-  `KatanaForkTest`, `KatanaFdTest`, and `KatanaPipeTest`, after all compile-selected self-test
+  only on normal boot, the shell test, `KatanaFs2Test`, `KatanaPermTest`,
+  `KatanaExecTest`, `KatanaForkTest`, `KatanaFdTest`, and `KatanaPipeTest`,
+  after all compile-selected self-test
   branches so existing
   DMA-lease and queue baselines are untouched. KATFS2 geometry is fixed: sector 0 superblock (magic, version,
   sector size, total sectors, entry capacity/size, area offsets, data count),
   32 fixed 128-byte path entries (kind, pathLen, size, contiguous extent
-  start/count, path[40], linkCount, linkTarget, 48 reserved zero bytes), a
+  start/count, path[40], linkCount, linkTarget, mode, uid, gid,
+  atime/mtime/ctime with zero padding and reserved tail), a
   bit-per-data-sector allocation bitmap, and data extents; `src/fs2.nim`
   validates superblock, canonical paths, duplicates, link targets/counts,
-  extent ranges/overlaps, and exact bitmap consistency before publishing a
-  mount. Mutations persist entry-table and bitmap sectors
+  metadata mode/padding/reserved invariants, extent ranges/overlaps, and exact
+  bitmap consistency before publishing a mount. Mutations persist entry-table and bitmap sectors
   and issue `virtioBlkFlush`. `src/fs.nim` overlays writable entries over the
   read-only initramfs: writable wins on reads, directory listings merge direct
   children in lexical order, initramfs-only paths are read-only, and unlink
@@ -682,6 +684,36 @@ The flags are load-bearing:
   `ln` builtin accepts `ln <src> <dst>` alongside `ln -s <target> <link>`.
   Host `katfs2.py` validates the link fields and accepts
   `--expect-hardlink path=target` and `--expect-link-count path=N`.
+- **Permissions, ownership, and timestamps:** KATFS2 entry bytes 80..128 carry
+  `mode` (u16, 9 permission bits), `uid`/`gid` (u32), `atime`/`mtime`/`ctime`
+  (u64 monotonic nanoseconds), zero padding at 82/92, and an 8-byte zero
+  reserved tail. Validation rejects non-zero padding/reserved bytes, mode bits
+  above `0777`, any metadata on free or hardlink-alias slots, and accepts
+  zero-mode/zero-time records; host `katfs2.py` mirrors those invariants and
+  adds `--expect-mode`, `--expect-owner`, `--expect-atime`, and
+  `--expect-mtime` (hardlink paths resolve to canonical metadata). Per-task
+  `uid`/`gid` default to root `0:0`, inherit through spawn/fork, survive exec,
+  and reset on reap; `SYS_GETUID` (43), `SYS_GETGID` (44), `SYS_SETUID` (45),
+  and `SYS_SETGID` (46) read or change them (root any 32-bit id; non-root only
+  its current id, otherwise `EPERM`). `nodeAccessForIds` selects exactly one
+  owner/group/other `rwx` triad with root bypass; ancestor directories require
+  search, reads require `r`, writes/truncates require `w`, creates/removes/
+  renames/links require parent `w+x`, `chdir` requires directory `x`, and ELF
+  execution requires `x`. Archive entries synthesize root-owned `0555`
+  metadata and the root directory `0755`. `SYS_CHMOD` (40), `SYS_CHOWN` (41),
+  and `SYS_UTIME` (42) add fault-safe metadata updates with
+  `chmods`/`chowns`/`utimes` and `getuids`/`getgids`/`setuids`/`setgids`/
+  `credentialErrors` user audit counters; `chmod`/`chown`/`utime` follow final
+  symlinks, reject archive targets with `EROFS`, and validate mode bits,
+  root/owner rules, and the `u32`-max `chown` keep sentinel. Entry creation
+  initializes all three timestamps, write/truncate update `mtime` and `ctime`,
+  metadata/namespace changes update `ctime`, and `atime` changes only on
+  explicit `utime` (null times pointer means now). The stat wire grows to 64
+  bytes (`kind`, `size`, `mode`, `uid`, `gid`, `atime`, `mtime`, `ctime`). The
+  shell gains `chmod`, `chown`, `touch`, and `id`; `/bin/permprobe` plus
+  `src/permtest.nim` verify owner/group/other enforcement, credentials,
+  `EFAULT`, non-root ELF execute denial/allowance, hardlink metadata sharing,
+  and two-boot persistence.
 - **Freestanding runtime helpers:** `src/boot/mem.S` supplies `memcpy` and `memset`
   for compiler-emitted aggregate copies; no libc is linked.
 
@@ -938,6 +970,7 @@ Current targets, each backed by the exact commands recorded here.
 | `just test-namespace` | Build and boot the rename/rmdir namespace self-test twice on the same disposable data disk, asserting file/directory rename, open-handle survival across rename and atomic replacement, directory subtree path rewrites with cwd updates, error errnos, `rmdir` emptiness/busy/root checks, audit counters (`renames`/`rmdirs`), the `/bin/nameprobe` ring-3 syscall probe and EFAULT copies, cross-boot persistence, phase summaries, host-side KATFS2 metadata/content checks, and `KATANA: NAMESPACE OK` once on the second boot. |
 | `just test-symlink` | Build and boot the symbolic-link/path-resolution self-test twice on the same disposable data disk, asserting KATFS2 symlink target extents, relative/absolute/intermediate/chained/dangling/loop resolution, expansion-sensitive `..`, bounded expansion `ELOOP`, final follow/no-follow rules for open/stat/mkdir/unlink/rename/rmdir/readlink/lstat, canonical cwd updates, dirent kind 3, target-length and EFAULT errors, the `/bin/linkprobe` ring-3 probe and `symlinks`/`readlinks`/`lstats` audit deltas, two-boot persistence, host KATFS2 `links=`/`--expect-link` validation, and `KATANA: SYMLINK OK` once on the second boot. |
 | `just test-hardlink` | Build and boot the hard-link/link-count self-test twice on the same disposable data disk, asserting KATFS2 alias/link-count validation, shared reads/writes/truncation, canonical-unlink-with-alias and last-descriptor free timing, link-count and audit deltas, rename/replace/same-file no-op/directory rewrite/symlink-follow behavior, error errnos including `ENOSPC`, `EFAULT` copies, the `/bin/hardlinkprobe` ring-3 probe, two-boot persistence of both canonical-file and unlinked-canonical aliases, host KATFS2 `--expect-hardlink`/`--expect-link-count` validation, and `KATANA: HARDLINK OK` once on the second boot. |
+| `just test-perm` | Build and boot the permissions/ownership/timestamp self-test twice on the same disposable data disk, asserting KATFS2 metadata validation, owner/group/other read/write/search enforcement, root bypass, `chmod`/`chown`/`utime` rules and errors, credential inheritance and syscall rules, timestamp mutation policies, hardlink metadata sharing and symlink-follow behavior, the `/bin/permprobe` ring-3 probe including non-root execute denial/allowance and EFAULT copies, audit deltas, two-boot persistence of exact metadata, host KATFS2 `--expect-mode`/`--expect-owner`/`--expect-atime`/`--expect-mtime` validation, and `KATANA: PERM OK` once on the second boot. |
 | `just test-exec` | Build and boot the exec/writable-ELF self-test twice on the same disposable data disk, asserting file-backed loader/model and failed-exec error paths, `SYS_EXEC` fd/cwd/argv preservation, `SYS_SPAWN` from writable KATFS2, cross-boot persisted execution, phase summaries, host-side raw image/content hashes, and `KATANA: EXEC OK` once on the second boot. |
 | `just test-fork` | Build and boot the fork/COW self-test, asserting frame refcount/release checks, COW clone/break model addresses/flags/refcounts, shared open-file description offsets/unlinked lifetime, ring-3 `SYS_FORK` wait/reap, fork+exec, child faults, nested forks, task-slot exhaustion, audit summary, and `KATANA: FORK OK` once. |
 | `just test-fd` | Build and boot the descriptor-table model + `/bin/fdprobe` fixture, then drive the normal shell over COM1/monitor to verify builtin and forked/execed `>` redirection, file contents, terminal/framebuffer absence of redirected bytes, error recovery, and duplicate/dup2/close behavior; asserts `KATANA: FD OK` on the model variant and clean live transcript. |

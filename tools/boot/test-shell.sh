@@ -127,6 +127,18 @@ steps = [
     (b"rm link.txt\n", b"rm link.txt\nkatana:/work> "),
     (b"rm hard.txt\n", b"rm hard.txt\nkatana:/work> "),
     (b"ls\n", b"ls\nkatana:/work> "),
+    (b"cp /data/hello.txt perm.txt\n",
+     b"cp /data/hello.txt perm.txt\nkatana:/work> "),
+    (b"chmod 640 perm.txt\n",
+     b"chmod 640 perm.txt\nkatana:/work> "),
+    (b"chown 1000 200 perm.txt\n",
+     b"chown 1000 200 perm.txt\nkatana:/work> "),
+    (b"touch perm.txt\n",
+     b"touch perm.txt\nkatana:/work> "),
+    (b"id\n", b"id\nuid=0 gid=0\nkatana:/work> "),
+    (b"ls\n", b"ls\nperm.txt\nkatana:/work> "),
+    (b"rm perm.txt\n", b"rm perm.txt\nkatana:/work> "),
+    (b"ls\n", b"ls\nkatana:/work> "),
     (b"cd ..\n", b"cd ..\nkatana:/> "),
     (b"rm work\n",
      b"rm work\nrm: is a directory: work (errno 21)\nkatana:/> "),
@@ -177,7 +189,7 @@ PY
             bad "positive: model ok count != 1"
         else
             summary="$(grep -aoE 'SHELL: summary .*' "$out" | tail -n1 | tr -d '\r')"
-            expected='SHELL: summary rxBytes=532 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=532 chdirs=4 spawns=4 waits=4 fsErrors=2 execs=1 execFaults=1'
+            expected='SHELL: summary rxBytes=639 rxIrqs=[0-9]+ ringOverflows=0 waitBlocks=([1-9][0-9]*) wakeups=\1 consumed=639 chdirs=4 spawns=4 waits=4 fsErrors=2 execs=1 execFaults=1'
             if [[ -z "$summary" ]]; then
                 bad "positive: missing SHELL summary"
             elif ! grep -qE "^${expected}$" <<<"$summary"; then
@@ -191,6 +203,7 @@ PY
                     'run: exit status 42' \
                     'cd: no such file or directory: missing (errno 2)' \
                     'sh: unknown command: badcmd' \
+                    'uid=0 gid=0' \
                     'EXEC: probe argc=2 argv=plain,spawned cwd=/' \
                     'EXEC: probe argc=2 argv=plain,replaced cwd=/' \
                     'exec: no such file or directory: /work/missing (errno 2)' \

@@ -72,6 +72,13 @@ const
   SysReadlink* = 37'u64
   SysLstat* = 38'u64
   SysLink* = 39'u64
+  SysChmod* = 40'u64
+  SysChown* = 41'u64
+  SysUtime* = 42'u64
+  SysGetuid* = 43'u64
+  SysGetgid* = 44'u64
+  SysSetuid* = 45'u64
+  SysSetgid* = 46'u64
 
   SysErr* = 0xFFFFFFFFFFFFFFFF'u64
   SysErrNoMem* = 0xFFFFFFFFFFFFFFF4'u64 # -12
@@ -188,6 +195,14 @@ type
     readlinks*: uint64
     lstats*: uint64
     links*: uint64
+    chmods*: uint64
+    chowns*: uint64
+    utimes*: uint64
+    getuids*: uint64
+    getgids*: uint64
+    setuids*: uint64
+    setgids*: uint64
+    credentialErrors*: uint64
     userFaults*: uint64
     lastFaultVector*: uint64
     lastFaultRip*: uint64
@@ -294,6 +309,14 @@ var
   readlinkCountValue {.volatile.}: uint64 = 0
   lstatCountValue {.volatile.}: uint64 = 0
   linkCountValue {.volatile.}: uint64 = 0
+  chmodCountValue {.volatile.}: uint64 = 0
+  chownCountValue {.volatile.}: uint64 = 0
+  utimeCountValue {.volatile.}: uint64 = 0
+  getuidCountValue {.volatile.}: uint64 = 0
+  getgidCountValue {.volatile.}: uint64 = 0
+  setuidCountValue {.volatile.}: uint64 = 0
+  setgidCountValue {.volatile.}: uint64 = 0
+  credentialErrorCountValue {.volatile.}: uint64 = 0
   userFaultCountValue {.volatile.}: uint64 = 0
   lastFaultVectorValue {.volatile.}: uint64 = 0
   lastFaultRipValue {.volatile.}: uint64 = 0
@@ -434,6 +457,14 @@ proc userAuditSnapshot*(): UserAudit =
   result.readlinks = readlinkCountValue
   result.lstats = lstatCountValue
   result.links = linkCountValue
+  result.chmods = chmodCountValue
+  result.chowns = chownCountValue
+  result.utimes = utimeCountValue
+  result.getuids = getuidCountValue
+  result.getgids = getgidCountValue
+  result.setuids = setuidCountValue
+  result.setgids = setgidCountValue
+  result.credentialErrors = credentialErrorCountValue
   result.userFaults = userFaultCountValue
   result.lastFaultVector = lastFaultVectorValue
   result.lastFaultRip = lastFaultRipValue
@@ -587,9 +618,11 @@ proc encodeStatWire(stat: FsStat, wire: var array[StatSize, uint8]) =
   for i in 0 ..< StatSize:
     wire[i] = 0'u8
   let kindWire = fsKindWire(stat.kind)
-  for b in 0 ..< 8:
-    wire[b] = uint8((kindWire shr (b * 8)) and 0xFF'u64)
-    wire[8 + b] = uint8((stat.size shr (b * 8)) and 0xFF'u64)
+  let fields = [kindWire, stat.size, uint64(stat.mode), uint64(stat.uid),
+    uint64(stat.gid), stat.atime, stat.mtime, stat.ctime]
+  for f in 0 ..< fields.len:
+    for b in 0 ..< 8:
+      wire[f * 8 + b] = uint8((fields[f] shr (b * 8)) and 0xFF'u64)
 
 type
   FsImageCtx = object
@@ -642,6 +675,10 @@ proc loadElfPathForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
     return
   if stat.kind != fkFile:
     outError = SysErrIsDir
+    return
+  let accessErr = fsNodeAccessForTask(owner, node, FsPermExec)
+  if accessErr != fsOk:
+    outError = errnoForFs(accessErr)
     return
   result = loadElfNode(node, stat.size, args, argc)
   if result.error != elfOk:
@@ -1430,6 +1467,116 @@ proc userSyscallDispatch(frame: ptr ExceptionFrame) {.nimcall.} =
       frame.rax = errnoForFs(err)
       return
     linkCountValue = linkCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysChmod:
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(frame.rdi, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let err = fsChmodForTask(taskCurrentId(), addr pathBuf[0], pathLen,
+      frame.rsi)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    chmodCountValue = chmodCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysChown:
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(frame.rdi, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    let err = fsChownForTask(taskCurrentId(), addr pathBuf[0], pathLen,
+      frame.rsi, frame.rdx)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    chownCountValue = chownCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysUtime:
+    var pathBuf: array[MaxUserPathLen, uint8]
+    var pathLen = 0'u64
+    let pathErr = copyPathFromUser(frame.rdi, pathBuf, pathLen)
+    if pathErr != uaOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      if pathErr == uaFault:
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+      frame.rax = if pathErr == uaFault: SysErrFault else: SysErrInval
+      return
+    var haveTimes = false
+    var atime = 0'u64
+    var mtime = 0'u64
+    if frame.rsi != 0'u64:
+      var times: array[16, uint8]
+      if copyFromUser(addr times[0], frame.rsi, 16'u64) != uaOk:
+        fsErrorCountValue = fsErrorCountValue + 1'u64
+        badUserCopyCountValue = badUserCopyCountValue + 1'u64
+        frame.rax = SysErrFault
+        return
+      haveTimes = true
+      for b in 0 ..< 8:
+        atime = atime or (uint64(times[b]) shl (b * 8))
+        mtime = mtime or (uint64(times[8 + b]) shl (b * 8))
+    let err = fsUtimeForTask(taskCurrentId(), addr pathBuf[0], pathLen,
+      haveTimes, atime, mtime)
+    if err != fsOk:
+      fsErrorCountValue = fsErrorCountValue + 1'u64
+      frame.rax = errnoForFs(err)
+      return
+    utimeCountValue = utimeCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysGetuid:
+    getuidCountValue = getuidCountValue + 1'u64
+    frame.rax = uint64(taskUid(taskCurrentId()))
+  of SysGetgid:
+    getgidCountValue = getgidCountValue + 1'u64
+    frame.rax = uint64(taskGid(taskCurrentId()))
+  of SysSetuid:
+    let cur = taskCurrentId()
+    let newUid = frame.rdi
+    if newUid > uint64(high(uint32)):
+      credentialErrorCountValue = credentialErrorCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    let curUid = taskUid(cur)
+    if curUid != 0'u32 and uint32(newUid) != curUid:
+      credentialErrorCountValue = credentialErrorCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    if not taskSetUid(cur, uint32(newUid)):
+      credentialErrorCountValue = credentialErrorCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    setuidCountValue = setuidCountValue + 1'u64
+    frame.rax = 0'u64
+  of SysSetgid:
+    let cur = taskCurrentId()
+    let newGid = frame.rdi
+    if newGid > uint64(high(uint32)):
+      credentialErrorCountValue = credentialErrorCountValue + 1'u64
+      frame.rax = SysErrInval
+      return
+    let curGid = taskGid(cur)
+    if curGid != 0'u32 and uint32(newGid) != curGid:
+      credentialErrorCountValue = credentialErrorCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    if not taskSetGid(cur, uint32(newGid)):
+      credentialErrorCountValue = credentialErrorCountValue + 1'u64
+      frame.rax = SysErrPerm
+      return
+    setgidCountValue = setgidCountValue + 1'u64
     frame.rax = 0'u64
   of SysExec:
     let pathVa = frame.rdi

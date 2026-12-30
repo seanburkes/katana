@@ -50,6 +50,13 @@ typedef unsigned char u8;
 #define SYS_READLINK  37
 #define SYS_LSTAT     38
 #define SYS_LINK      39
+#define SYS_CHMOD     40
+#define SYS_CHOWN     41
+#define SYS_UTIME     42
+#define SYS_GETUID    43
+#define SYS_GETGID    44
+#define SYS_SETUID    45
+#define SYS_SETGID    46
 
 #define SIGINT   2
 #define SIGQUIT  3
@@ -791,6 +798,81 @@ static void cmd_readlink(int argc, char **argv) {
     write_char('\n');
 }
 
+static int parse_u64_base(const char *s, int base, u64 *out) {
+    u64 value = 0;
+    int digits = 0;
+    if (*s == '\0') return 0;
+    while (*s != '\0') {
+        int d;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (base == 16 && *s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+        else if (base == 16 && *s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+        else return 0;
+        if (d >= base) return 0;
+        value = value * (u64)base + (u64)d;
+        digits++;
+        s++;
+    }
+    if (digits == 0) return 0;
+    *out = value;
+    return 1;
+}
+
+static void cmd_chmod(int argc, char **argv) {
+    if (argc != 3) {
+        write_str("chmod: usage: chmod <mode> <path>\n");
+        return;
+    }
+    u64 mode = 0;
+    if (!parse_u64_base(argv[1], 8, &mode)) {
+        write_str("chmod: invalid mode: ");
+        write_str(argv[1]);
+        write_str("\n");
+        return;
+    }
+    i64 err = syscall3(SYS_CHMOD, (u64)argv[2], mode, 0);
+    if (err < 0) print_error("chmod", argv[2], err);
+}
+
+static void cmd_chown(int argc, char **argv) {
+    if (argc != 4) {
+        write_str("chown: usage: chown <uid> <gid> <path>\n");
+        return;
+    }
+    u64 uid = 0;
+    u64 gid = 0;
+    if (!parse_u64_base(argv[1], 10, &uid) ||
+        !parse_u64_base(argv[2], 10, &gid)) {
+        write_str("chown: invalid uid or gid\n");
+        return;
+    }
+    i64 err = syscall3(SYS_CHOWN, (u64)argv[3], uid, gid);
+    if (err < 0) print_error("chown", argv[3], err);
+}
+
+static void cmd_touch(int argc, char **argv) {
+    if (argc < 2) {
+        write_str("touch: usage: touch <path>...\n");
+        return;
+    }
+    for (int i = 1; i < argc; i++) {
+        i64 err = syscall3(SYS_UTIME, (u64)argv[i], 0, 0);
+        if (err < 0) print_error("touch", argv[i], err);
+    }
+}
+
+static void cmd_id(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    i64 uid = syscall3(SYS_GETUID, 0, 0, 0);
+    i64 gid = syscall3(SYS_GETGID, 0, 0, 0);
+    write_str("uid=");
+    write_u64((u64)uid);
+    write_str(" gid=");
+    write_u64((u64)gid);
+    write_str("\n");
+}
+
 static i64 write_all_stdout(const u8 *buf, u64 len) {
     u64 off = 0;
     while (off < len) {
@@ -838,7 +920,8 @@ static void cmd_clear(void) {
 static void cmd_help(void) {
     write_str("commands: pwd ls [path] cd <dir> mkdir <dir> cp <src> <dst> "
               "rm <path> mv <src> <dst> rmdir <dir> ln [-s] <target> <link> "
-              "readlink <path> cat [path] run <path> [args...] "
+              "readlink <path> chmod <mode> <path> chown <uid> <gid> <path> "
+              "touch <path>... id cat [path] run <path> [args...] "
               "exec <path> [args...] echo ... clear help exit "
               "jobs fg [id] bg [id]; "
               "< <path> input redirect, > <path> output redirect, "
@@ -866,6 +949,14 @@ static void run_builtin(int argc, char **argv) {
         cmd_ln(argc, argv);
     } else if (str_eq(argv[0], "readlink")) {
         cmd_readlink(argc, argv);
+    } else if (str_eq(argv[0], "chmod")) {
+        cmd_chmod(argc, argv);
+    } else if (str_eq(argv[0], "chown")) {
+        cmd_chown(argc, argv);
+    } else if (str_eq(argv[0], "touch")) {
+        cmd_touch(argc, argv);
+    } else if (str_eq(argv[0], "id")) {
+        cmd_id(argc, argv);
     } else if (str_eq(argv[0], "cat")) {
         cmd_cat(argc, argv);
     } else if (str_eq(argv[0], "echo")) {

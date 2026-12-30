@@ -151,8 +151,8 @@ static u64 get64(const u8 *p) {
 }
 
 void _start(void) {
-    u8 wire[16];
-    u8 wire2[16];
+    u8 wire[64];
+    u8 wire2[64];
     i64 fd;
     char longp[64];
     int lp = 0;

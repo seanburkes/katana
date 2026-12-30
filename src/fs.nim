@@ -14,6 +14,7 @@ import ./serial
 import ./fs2
 import ./tasks
 import ./tty
+import ./timer
 
 const
   MaxFsArchiveBytes* = 256'u64 * 1024'u64
@@ -39,7 +40,12 @@ const
   MaxFsPathChars* = 39
   MaxFsPathBuffer* = 40
   DirEntrySize* = 64
-  StatSize* = 16
+  StatSize* = 64
+  FsPermExec* = 1'u32
+  FsPermWrite* = 2'u32
+  FsPermRead* = 4'u32
+  FsPermWriteSearch* = FsPermWrite or FsPermExec
+  FsChownKeep* = 0xFFFFFFFF'u64
   MaxSymlinkExpansions = 8
   MaxResolveWork = 2048
   MaxFdsPerTask* = 8
@@ -108,6 +114,12 @@ type
   FsStat* = object
     kind*: FsKind
     size*: uint64
+    mode*: uint32
+    uid*: uint32
+    gid*: uint32
+    atime*: uint64
+    mtime*: uint64
+    ctime*: uint64
 
   FsFdKind* = enum
     fdkInvalid,
@@ -576,6 +588,73 @@ proc lookupExactOverlay(path: ptr uint8, pathLen: int,
     return fsOk
   fsNotFound
 
+proc nodeMeta(node: int, outMode: var uint32, outUid,
+    outGid: var uint32): bool =
+  if node == -1:
+    outMode = 0o755'u32
+    outUid = 0'u32
+    outGid = 0'u32
+    return true
+  if isWritableNode(node):
+    let idx = writableIndex(node)
+    if idx < 0 or idx >= Fs2MaxEntries or
+        fs2EntryKind(idx) == KindFree:
+      return false
+    outMode = fs2EntryMode(idx)
+    outUid = fs2EntryUid(idx)
+    outGid = fs2EntryGid(idx)
+    return true
+  if node >= 0 and node < entryCountValue:
+    outMode = 0o555'u32
+    outUid = 0'u32
+    outGid = 0'u32
+    return true
+  false
+
+proc nodeAccessForIds(node: int, uid, gid: uint32, need: uint32): FsError =
+  if uid == 0'u32:
+    return fsOk
+  var mode = 0'u32
+  var owner = 0'u32
+  var group = 0'u32
+  if not nodeMeta(node, mode, owner, group):
+    return fsNotFound
+  var bits = 0'u32
+  if owner == uid:
+    bits = (mode shr 6) and 7'u32
+  elif group == gid:
+    bits = (mode shr 3) and 7'u32
+  else:
+    bits = mode and 7'u32
+  if (bits and need) != need:
+    return fsPermission
+  fsOk
+
+proc fsNodeAccessForTask*(owner: TaskId, node: int, need: uint32): FsError =
+  nodeAccessForIds(node, taskUid(owner), taskGid(owner), need)
+
+proc checkParentAccessForTask(owner: TaskId, path: ptr uint8, pathLen: int,
+    need: uint32): FsError =
+  if path.isNil or pathLen <= 0:
+    return fsBadPath
+  var slash = pathLen - 1
+  while slash >= 0:
+    if byteAt(path, uint64(slash)) == uint8(ord('/')):
+      break
+    dec slash
+  let parentLen = if slash >= 0: slash else: 0
+  var parentNode = -1
+  let perr = lookupExactOverlay(path, parentLen, parentNode)
+  if perr != fsOk:
+    return perr
+  if not nodeIsDir(parentNode):
+    return fsNotDir
+  nodeAccessForIds(parentNode, taskUid(owner), taskGid(owner), need)
+
+proc checkParentWritableForTask(owner: TaskId, path: ptr uint8,
+    pathLen: int): FsError =
+  checkParentAccessForTask(owner, path, pathLen, FsPermWriteSearch)
+
 proc copyResolvedNorm(src: var array[MaxFsPathBuffer, uint8], srcLen: int,
     dst: var array[MaxFsPathBuffer, uint8], dstLen: var int) {.inline.} =
   dstLen = srcLen
@@ -629,6 +708,16 @@ proc resolvePathForTask(owner: TaskId, path: ptr uint8, pathLen: uint64,
       outNode = node
       copyResolvedNorm(resolved, resolvedLen, outNorm, outNormLen)
       return fsOk
+    var searchDir = -1
+    let serr = lookupExactOverlay(addr resolved[0], resolvedLen, searchDir)
+    if serr != fsOk:
+      return serr
+    if not nodeIsDir(searchDir):
+      return fsNotDir
+    let dirAccess = nodeAccessForIds(searchDir, taskUid(owner),
+      taskGid(owner), FsPermExec)
+    if dirAccess != fsOk:
+      return dirAccess
     let compStart = workPos
     while workPos < workLen and work[workPos] != uint8(ord('/')):
       inc workPos
@@ -824,6 +913,10 @@ proc fsChdirForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64): FsError =
     return serr
   if stat.kind != fkDir:
     return fsNotDir
+  let accessErr = nodeAccessForIds(node, taskUid(owner), taskGid(owner),
+    FsPermExec)
+  if accessErr != fsOk:
+    return accessErr
   cwdLens[idx] = normLen
   for k in 0 ..< MaxFsPathBuffer:
     cwdPaths[idx][k] = if k < normLen: norm[k] else: 0'u8
@@ -872,9 +965,11 @@ proc fsInheritCwdForTask*(child, parent: TaskId) =
 proc fsNodeStat*(node: int, outStat: var FsStat): FsError =
   if not fsReadyValue:
     return fsInvalidArchive
+  outStat = FsStat()
   if node == -1:
     outStat.kind = fkDir
     outStat.size = 0'u64
+    outStat.mode = 0o755'u32
     return fsOk
   if isWritableNode(node):
     let idx = writableIndex(node)
@@ -892,6 +987,12 @@ proc fsNodeStat*(node: int, outStat: var FsStat): FsError =
     else:
       outStat.kind = fkFile
       outStat.size = fs2EntrySize(idx)
+    outStat.mode = fs2EntryMode(idx)
+    outStat.uid = fs2EntryUid(idx)
+    outStat.gid = fs2EntryGid(idx)
+    outStat.atime = fs2EntryAtime(idx)
+    outStat.mtime = fs2EntryMtime(idx)
+    outStat.ctime = fs2EntryCtime(idx)
     return fsOk
   if node < 0 or node >= entryCountValue:
     return fsNotFound
@@ -901,6 +1002,7 @@ proc fsNodeStat*(node: int, outStat: var FsStat): FsError =
   else:
     outStat.kind = fkFile
     outStat.size = entryDataLen(archiveBase, node)
+  outStat.mode = 0o555'u32
   fsOk
 
 proc fsNodeData*(node: int, outPtr: var ptr uint8,
@@ -1135,33 +1237,46 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
   let descSlot = freeDescriptionIndex()
   if descSlot < 0:
     return fsTooManyFiles
+  let ownerUid = taskUid(owner)
+  let ownerGid = taskGid(owner)
   if exists:
     if normLen == 0:
       if access != 0'u64 or (flags and FsOpenTruncate) != 0'u64:
         return fsIsDir
       if (flags and FsOpenCreate) != 0'u64:
         return fsExists
+      let aerr = nodeAccessForIds(node, ownerUid, ownerGid, FsPermRead)
+      if aerr != fsOk:
+        return aerr
     else:
       if isWritableNode(node):
         let dataIdx = fs2DataIndex(writableIndex(node))
         if dataIdx >= 0:
           node = writableNode(dataIdx)
-      if (flags and FsOpenTruncate) != 0'u64:
-        if nodeIsDir(node):
-          return fsIsDir
-        if not isWritableNode(node):
-          return fsReadOnly
-        let terr = fs2TruncateEntry(writableIndex(node))
-        if terr != f2Ok:
-          return fs2ToFsError(terr)
+      let need =
+        if access == 0'u64: FsPermRead
+        elif access == 1'u64: FsPermWrite
+        else: FsPermRead or FsPermWrite
       if nodeIsDir(node):
-        if access != 0'u64:
+        if access != 0'u64 or (flags and FsOpenTruncate) != 0'u64:
           return fsIsDir
         if (flags and FsOpenCreate) != 0'u64:
           return fsExists
+        let aerr = nodeAccessForIds(node, ownerUid, ownerGid, FsPermRead)
+        if aerr != fsOk:
+          return aerr
       else:
         if access != 0'u64 and not isWritableNode(node):
           return fsReadOnly
+        let aerr = nodeAccessForIds(node, ownerUid, ownerGid, need)
+        if aerr != fsOk:
+          return aerr
+        if (flags and FsOpenTruncate) != 0'u64:
+          if not isWritableNode(node):
+            return fsReadOnly
+          let terr = fs2TruncateEntry(writableIndex(node))
+          if terr != f2Ok:
+            return fs2ToFsError(terr)
   else:
     if not create:
       return fsNotFound
@@ -1169,8 +1284,12 @@ proc fsOpenForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
       return fsExists
     if not fs2Mounted():
       return fsReadOnly
+    let perr = checkParentWritableForTask(owner, addr norm[0], normLen)
+    if perr != fsOk:
+      return perr
     var widx = -1
-    let cerr = fs2CreateEntry(addr norm[0], normLen, KindFile, widx)
+    let cerr = fs2CreateEntryWithMeta(addr norm[0], normLen, KindFile,
+      0o644'u32, ownerUid, ownerGid, widx)
     if cerr != f2Ok:
       return fs2ToFsError(cerr)
     node = writableNode(widx)
@@ -1575,8 +1694,12 @@ proc fsMkdirForTask*(owner: TaskId, path: ptr uint8,
     return fsExists
   if not fs2Mounted():
     return fsReadOnly
+  let perr = checkParentWritableForTask(owner, addr norm[0], normLen)
+  if perr != fsOk:
+    return perr
   var widx = -1
-  let cerr = fs2CreateEntry(addr norm[0], normLen, KindDir, widx)
+  let cerr = fs2CreateEntryWithMeta(addr norm[0], normLen, KindDir,
+    0o755'u32, taskUid(owner), taskGid(owner), widx)
   if cerr != f2Ok:
     return fs2ToFsError(cerr)
   fsOk
@@ -1605,9 +1728,12 @@ proc fsSymlinkForTask*(owner: TaskId, target: ptr uint8,
     return fsExists
   if not fs2Mounted():
     return fsReadOnly
+  let perr = checkParentWritableForTask(owner, addr norm[0], normLen)
+  if perr != fsOk:
+    return perr
   var widx = -1
   let cerr = fs2CreateSymlink(addr norm[0], normLen, target, int(targetLen),
-    widx)
+    widx, 0o777'u32, taskUid(owner), taskGid(owner))
   if cerr != f2Ok:
     return fs2ToFsError(cerr)
   fsOk
@@ -1644,6 +1770,9 @@ proc fsLinkForTask*(owner: TaskId, oldPath: ptr uint8, oldLen: uint64,
     return fsExists
   if not fs2Mounted():
     return fsReadOnly
+  let perr = checkParentWritableForTask(owner, addr newNorm[0], newNormLen)
+  if perr != fsOk:
+    return perr
   var widx = -1
   let cerr = fs2CreateHardlink(oldIdx, addr newNorm[0], newNormLen, widx)
   if cerr != f2Ok:
@@ -1681,6 +1810,79 @@ proc fsLstatForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
   if rerr != fsOk:
     return rerr
   fsNodeStat(node, outStat)
+
+proc resolveFollowedNode(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    outNode: var int): FsError =
+  var norm: array[MaxFsPathBuffer, uint8]
+  var normLen = 0
+  var missing = false
+  resolvePathForTask(owner, path, pathLen, true, false, outNode, missing,
+    norm, normLen)
+
+proc fsChmodForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    mode: uint64): FsError =
+  var node = -1
+  let rerr = resolveFollowedNode(owner, path, pathLen, node)
+  if rerr != fsOk:
+    return rerr
+  if node == -1:
+    return fsBadArgument
+  if (mode and not uint64(Fs2PermMask)) != 0'u64:
+    return fsBadArgument
+  if not isWritableNode(node):
+    return fsReadOnly
+  let idx = writableIndex(node)
+  let callerUid = taskUid(owner)
+  if callerUid != 0'u32 and callerUid != fs2EntryUid(idx):
+    return fsPermission
+  let err = fs2SetMode(idx, uint32(mode))
+  if err != f2Ok:
+    return fs2ToFsError(err)
+  fsOk
+
+proc fsChownForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    uid, gid: uint64): FsError =
+  var node = -1
+  let rerr = resolveFollowedNode(owner, path, pathLen, node)
+  if rerr != fsOk:
+    return rerr
+  if node == -1:
+    return fsBadArgument
+  if taskUid(owner) != 0'u32:
+    return fsPermission
+  if not isWritableNode(node):
+    return fsReadOnly
+  if (uid != FsChownKeep and uid > uint64(high(uint32))) or
+      (gid != FsChownKeep and gid > uint64(high(uint32))):
+    return fsBadArgument
+  let idx = writableIndex(node)
+  let newUid = if uid == FsChownKeep: fs2EntryUid(idx) else: uint32(uid)
+  let newGid = if gid == FsChownKeep: fs2EntryGid(idx) else: uint32(gid)
+  let err = fs2SetOwner(idx, newUid, newGid)
+  if err != f2Ok:
+    return fs2ToFsError(err)
+  fsOk
+
+proc fsUtimeForTask*(owner: TaskId, path: ptr uint8, pathLen: uint64,
+    haveTimes: bool, atime, mtime: uint64): FsError =
+  var node = -1
+  let rerr = resolveFollowedNode(owner, path, pathLen, node)
+  if rerr != fsOk:
+    return rerr
+  if node == -1:
+    return fsBadArgument
+  if not isWritableNode(node):
+    return fsReadOnly
+  let idx = writableIndex(node)
+  let callerUid = taskUid(owner)
+  if callerUid != 0'u32 and callerUid != fs2EntryUid(idx):
+    return fsPermission
+  let newAtime = if haveTimes: atime else: timer.uptimeNs()
+  let newMtime = if haveTimes: mtime else: timer.uptimeNs()
+  let err = fs2SetTimes(idx, newAtime, newMtime)
+  if err != f2Ok:
+    return fs2ToFsError(err)
+  fsOk
 
 proc cwdPathMatchesPrefix(ownerIdx: int, norm: ptr uint8,
     normLen: int, outDescendant: var bool): bool =
@@ -1780,6 +1982,14 @@ proc fsRenameForTask*(owner: TaskId, oldPath: ptr uint8, oldLen: uint64,
       addr newNorm[0], newNormLen)
     if cerr != fsOk:
       return cerr
+  let oldParentErr = checkParentWritableForTask(owner, addr oldNorm[0],
+    oldNormLen)
+  if oldParentErr != fsOk:
+    return oldParentErr
+  let newParentErr = checkParentWritableForTask(owner, addr newNorm[0],
+    newNormLen)
+  if newParentErr != fsOk:
+    return newParentErr
   let ferr = fs2RenamePath(addr oldNorm[0], oldNormLen,
     addr newNorm[0], newNormLen)
   if ferr != f2Ok:
@@ -1808,6 +2018,9 @@ proc fsRmdirForTask*(owner: TaskId, path: ptr uint8,
     return fsNotDir
   if cwdInsideOrAt(addr norm[0], normLen):
     return fsBusy
+  let perr = checkParentWritableForTask(owner, addr norm[0], normLen)
+  if perr != fsOk:
+    return perr
   let derr = fs2RemoveDirEntry(writableIndex(node))
   if derr != f2Ok:
     return fs2ToFsError(derr)
@@ -1829,6 +2042,9 @@ proc fsUnlinkForTask*(owner: TaskId, path: ptr uint8,
     return fsReadOnly
   if nodeIsDir(node):
     return fsIsDir
+  let perr = checkParentWritableForTask(owner, addr norm[0], normLen)
+  if perr != fsOk:
+    return perr
   let uerr = fs2UnlinkEntry(writableIndex(node))
   if uerr != f2Ok:
     return fs2ToFsError(uerr)

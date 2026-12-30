@@ -4,6 +4,7 @@
 
 import ./blockdev
 import ./virtioblk
+import ./timer
 
 const
   Fs2SectorSize* = 512
@@ -51,8 +52,17 @@ const
   EntPathOffset = 32
   EntLinkCountOffset = 72
   EntLinkTargetOffset = 76
-  EntReservedOffset = 80
-  EntReservedSize = 48
+  EntModeOffset = 80
+  EntPad1Offset = 82
+  EntUidOffset = 84
+  EntGidOffset = 88
+  EntPad2Offset = 92
+  EntAtimeOffset = 96
+  EntMtimeOffset = 104
+  EntCtimeOffset = 112
+  EntReservedOffset = 120
+  EntReservedSize = 8
+  Fs2PermMask* = 0x1FF'u32
 
 type
   Fs2Error* = enum
@@ -94,6 +104,9 @@ type
     rmdirs*: uint64
     symlinks*: uint64
     hardlinks*: uint64
+    chmods*: uint64
+    chowns*: uint64
+    utimes*: uint64
     truncates*: uint64
     allocs*: uint64
     frees*: uint64
@@ -126,6 +139,9 @@ var
   rmdirCountValue {.volatile.}: uint64 = 0
   symlinkCountValue {.volatile.}: uint64 = 0
   hardlinkCountValue {.volatile.}: uint64 = 0
+  chmodCountValue {.volatile.}: uint64 = 0
+  chownCountValue {.volatile.}: uint64 = 0
+  utimeCountValue {.volatile.}: uint64 = 0
   truncateCountValue {.volatile.}: uint64 = 0
   allocCountValue {.volatile.}: uint64 = 0
   freeCountValue {.volatile.}: uint64 = 0
@@ -138,6 +154,14 @@ proc byteAt(buf: ptr uint8, off: int): uint8 {.inline.} =
 
 proc setByteAt(buf: ptr uint8, off: int, value: uint8) {.inline.} =
   cast[ptr UncheckedArray[uint8]](buf)[off] = value
+
+proc rd16(buf: ptr uint8, off: uint64): uint16 {.inline.} =
+  uint16(byteAt(buf, int(off))) or
+    (uint16(byteAt(buf, int(off + 1'u64))) shl 8)
+
+proc wr16(buf: ptr uint8, off: uint64, value: uint16) =
+  setByteAt(buf, int(off), uint8(value and 0xFF'u16))
+  setByteAt(buf, int(off) + 1, uint8((value shr 8) and 0xFF'u16))
 
 proc rd32(buf: ptr uint8, off: uint64): uint32 {.inline.} =
   uint32(byteAt(buf, int(off))) or
@@ -182,6 +206,53 @@ proc entryLinkCountRaw(index: int): uint32 {.inline.} =
 
 proc entryLinkTargetRaw(index: int): uint32 {.inline.} =
   rd32(entryPtr(index), EntLinkTargetOffset)
+
+proc entryModeRaw(index: int): uint16 {.inline.} =
+  rd16(entryPtr(index), EntModeOffset)
+
+proc entryUidRaw(index: int): uint32 {.inline.} =
+  rd32(entryPtr(index), EntUidOffset)
+
+proc entryGidRaw(index: int): uint32 {.inline.} =
+  rd32(entryPtr(index), EntGidOffset)
+
+proc entryAtimeRaw(index: int): uint64 {.inline.} =
+  rd64(entryPtr(index), EntAtimeOffset)
+
+proc entryMtimeRaw(index: int): uint64 {.inline.} =
+  rd64(entryPtr(index), EntMtimeOffset)
+
+proc entryCtimeRaw(index: int): uint64 {.inline.} =
+  rd64(entryPtr(index), EntCtimeOffset)
+
+proc setEntryMode(index: int, value: uint16) {.inline.} =
+  wr16(entryPtr(index), EntModeOffset, value)
+
+proc setEntryUid(index: int, value: uint32) {.inline.} =
+  wr32(entryPtr(index), EntUidOffset, value)
+
+proc setEntryGid(index: int, value: uint32) {.inline.} =
+  wr32(entryPtr(index), EntGidOffset, value)
+
+proc setEntryAtime(index: int, value: uint64) {.inline.} =
+  wr64(entryPtr(index), EntAtimeOffset, value)
+
+proc setEntryMtime(index: int, value: uint64) {.inline.} =
+  wr64(entryPtr(index), EntMtimeOffset, value)
+
+proc setEntryCtime(index: int, value: uint64) {.inline.} =
+  wr64(entryPtr(index), EntCtimeOffset, value)
+
+proc nowNs(): uint64 {.inline.} =
+  timer.uptimeNs()
+
+proc setEntryMeta(index: int, mode, uid, gid: uint32, timestamp: uint64) =
+  setEntryMode(index, uint16(mode))
+  setEntryUid(index, uid)
+  setEntryGid(index, gid)
+  setEntryAtime(index, timestamp)
+  setEntryMtime(index, timestamp)
+  setEntryCtime(index, timestamp)
 
 proc setEntryPathLen(index: int, value: uint32) {.inline.} =
   wr32(entryPtr(index), EntPathLenOffset, value)
@@ -372,13 +443,26 @@ proc validateMetadataBytes*(superBytes, entriesBytes,
     let extSectors = rd64(e, EntExtentSectorsOffset)
     let linkCount = rd32(e, EntLinkCountOffset)
     let linkTarget = rd32(e, EntLinkTargetOffset)
+    let mode = rd16(e, EntModeOffset)
+    let uid = rd32(e, EntUidOffset)
+    let gid = rd32(e, EntGidOffset)
+    let atime = rd64(e, EntAtimeOffset)
+    let mtime = rd64(e, EntMtimeOffset)
+    let ctime = rd64(e, EntCtimeOffset)
+    if rd16(e, EntPad1Offset) != 0'u16 or
+        rd32(e, EntPad2Offset) != 0'u32:
+      return f2BadEntry
     for r in EntReservedOffset ..< EntReservedOffset + EntReservedSize:
       if byteAt(e, r) != 0'u8:
         return f2BadEntry
+    if (uint32(mode) and not Fs2PermMask) != 0'u32:
+      return f2BadEntry
     if kind == KindFree:
       if plen != 0 or size != 0'u64 or extStart != 0'u64 or
           extSectors != 0'u64 or linkCount != 0'u32 or
-          linkTarget != 0'u32:
+          linkTarget != 0'u32 or mode != 0'u16 or uid != 0'u32 or
+          gid != 0'u32 or atime != 0'u64 or mtime != 0'u64 or
+          ctime != 0'u64:
         return f2BadEntry
       for k in 0 ..< Fs2PathFieldSize:
         if byteAt(e, EntPathOffset + k) != 0'u8:
@@ -425,7 +509,9 @@ proc validateMetadataBytes*(superBytes, entriesBytes,
         return f2BadEntry
     elif kind == KindHardlink:
       if size != 0'u64 or extStart != 0'u64 or extSectors != 0'u64 or
-          linkCount != 0'u32:
+          linkCount != 0'u32 or mode != 0'u16 or uid != 0'u32 or
+          gid != 0'u32 or atime != 0'u64 or mtime != 0'u64 or
+          ctime != 0'u64:
         return f2BadEntry
       if int(linkTarget) >= Fs2MaxEntries:
         return f2BadEntry
@@ -639,6 +725,54 @@ proc fs2EntryLinkCount*(index: int): uint32 =
     return 0'u32
   entryLinkCountRaw(idx)
 
+proc fs2MetaIndex*(index: int): int =
+  ## Return the slot that owns mode/owner/timestamp metadata for an entry.
+  ## Hardlink aliases share the canonical data slot's metadata.
+  if index < 0 or index >= Fs2MaxEntries:
+    return -1
+  let k = entryKindRaw(index)
+  if k == KindFree:
+    return -1
+  if k == KindHardlink:
+    return fs2DataIndex(index)
+  index
+
+proc fs2EntryMode*(index: int): uint32 =
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return 0'u32
+  uint32(entryModeRaw(idx))
+
+proc fs2EntryUid*(index: int): uint32 =
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return 0'u32
+  entryUidRaw(idx)
+
+proc fs2EntryGid*(index: int): uint32 =
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return 0'u32
+  entryGidRaw(idx)
+
+proc fs2EntryAtime*(index: int): uint64 =
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return 0'u64
+  entryAtimeRaw(idx)
+
+proc fs2EntryMtime*(index: int): uint64 =
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return 0'u64
+  entryMtimeRaw(idx)
+
+proc fs2EntryCtime*(index: int): uint64 =
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return 0'u64
+  entryCtimeRaw(idx)
+
 proc fs2FindPath*(path: ptr uint8, pathLen: int, outIdx: var int): Fs2Error =
   outIdx = -1
   if not mountedValue:
@@ -748,12 +882,14 @@ proc freeEntryExtent(index: int): Fs2Error =
     setEntryExtent(index, 0'u64, 0'u64)
   f2Ok
 
-proc fs2CreateEntry*(path: ptr uint8, pathLen: int, kind: uint32,
-    outIdx: var int): Fs2Error =
+proc fs2CreateEntryWithMeta*(path: ptr uint8, pathLen: int, kind: uint32,
+    mode, uid, gid: uint32, outIdx: var int): Fs2Error =
   outIdx = -1
   if not mountedValue:
     return f2NotMounted
   if kind != KindFile and kind != KindDir:
+    return f2BadEntry
+  if (mode and not Fs2PermMask) != 0'u32:
     return f2BadEntry
   if path.isNil or not pathIsCanonical(path, pathLen):
     return f2BadPath
@@ -767,6 +903,7 @@ proc fs2CreateEntry*(path: ptr uint8, pathLen: int, kind: uint32,
       break
   if slot < 0:
     return f2NoSpace
+  backupMetadataState()
   zeroEntry(slot)
   let e = entryPtr(slot)
   wr32(e, EntKindOffset, kind)
@@ -775,15 +912,21 @@ proc fs2CreateEntry*(path: ptr uint8, pathLen: int, kind: uint32,
     setByteAt(e, EntPathOffset + k, byteAt(path, k))
   setEntrySize(slot, 0'u64)
   setEntryExtent(slot, 0'u64, 0'u64)
+  setEntryMeta(slot, mode, uid, gid, nowNs())
   if kind == KindFile:
     setEntryLinkCount(slot, 1'u32)
   let err = persistMetadata()
   if err != f2Ok:
-    zeroEntry(slot)
+    restoreMetadataState()
     return err
   outIdx = slot
   createCountValue = createCountValue + 1'u64
   f2Ok
+
+proc fs2CreateEntry*(path: ptr uint8, pathLen: int, kind: uint32,
+    outIdx: var int): Fs2Error =
+  let mode = if kind == KindDir: 0o755'u32 else: 0o644'u32
+  fs2CreateEntryWithMeta(path, pathLen, kind, mode, 0'u32, 0'u32, outIdx)
 
 proc fs2RetainEntry*(index: int) =
   if index < 0 or index >= Fs2MaxEntries:
@@ -863,6 +1006,9 @@ proc fs2WriteEntry*(index: int, offset: uint64, src: ptr uint8,
     written = written + chunk
   if endOff > entrySizeRaw(idx):
     setEntrySize(idx, endOff)
+  let writeTs = nowNs()
+  setEntryMtime(idx, writeTs)
+  setEntryCtime(idx, writeTs)
   let perr = persistMetadata()
   if perr != f2Ok:
     return perr
@@ -928,6 +1074,9 @@ proc fs2TruncateEntry*(index: int): Fs2Error =
   backupMetadataState()
   discard freeEntryExtent(idx)
   setEntrySize(idx, 0'u64)
+  let truncTs = nowNs()
+  setEntryMtime(idx, truncTs)
+  setEntryCtime(idx, truncTs)
   let err = persistMetadata()
   if err != f2Ok:
     restoreMetadataState()
@@ -973,6 +1122,7 @@ proc fs2CreateHardlink*(srcIndex: int, path: ptr uint8, pathLen: int,
   setEntryLinkCount(slot, 0'u32)
   setEntryLinkTarget(slot, uint32(canonical))
   setEntryLinkCount(canonical, links + 1'u32)
+  setEntryCtime(canonical, nowNs())
   let perr = persistMetadata()
   if perr != f2Ok:
     restoreMetadataState()
@@ -998,6 +1148,7 @@ proc removePathEntryInMemory(index: int): Fs2Error =
       zeroEntry(canonical)
     else:
       setEntryLinkCount(canonical, remaining)
+      setEntryCtime(canonical, nowNs())
     zeroEntry(index)
     return f2Ok
   if k == KindFile:
@@ -1014,6 +1165,7 @@ proc removePathEntryInMemory(index: int): Fs2Error =
       setEntryPathLen(index, 0'u32)
       for i in 0 ..< Fs2PathFieldSize:
         setByteAt(entryPtr(index), EntPathOffset + i, 0'u8)
+      setEntryCtime(index, nowNs())
     return f2Ok
   if k == KindSymlink:
     if refs[index] > 0'u32:
@@ -1022,6 +1174,7 @@ proc removePathEntryInMemory(index: int): Fs2Error =
       setEntryLinkCount(index, 0'u32)
       for i in 0 ..< Fs2PathFieldSize:
         setByteAt(entryPtr(index), EntPathOffset + i, 0'u8)
+      setEntryCtime(index, nowNs())
     else:
       discard freeEntryExtent(index)
       zeroEntry(index)
@@ -1152,6 +1305,9 @@ proc fs2RenamePath*(oldPath: ptr uint8, oldLen: int,
         setEntryPath(i, addr rewritten[0], outLen)
   else:
     setEntryPath(oldIdx, newPath, newLen)
+  let movedMeta = fs2MetaIndex(oldIdx)
+  if movedMeta >= 0:
+    setEntryCtime(movedMeta, nowNs())
   let perr = persistMetadata()
   if perr != f2Ok:
     restoreMetadataState()
@@ -1191,10 +1347,14 @@ proc fs2RemoveDirEntry*(index: int): Fs2Error =
   f2Ok
 
 proc fs2CreateSymlink*(path: ptr uint8, pathLen: int,
-    target: ptr uint8, targetLen: int, outIdx: var int): Fs2Error =
+    target: ptr uint8, targetLen: int, outIdx: var int,
+    mode: uint32 = 0o777'u32, uid: uint32 = 0'u32,
+    gid: uint32 = 0'u32): Fs2Error =
   outIdx = -1
   if not mountedValue:
     return f2NotMounted
+  if (mode and not Fs2PermMask) != 0'u32:
+    return f2BadEntry
   if path.isNil or not pathIsCanonical(path, pathLen):
     return f2BadPath
   if target.isNil or targetLen <= 0:
@@ -1223,6 +1383,7 @@ proc fs2CreateSymlink*(path: ptr uint8, pathLen: int,
   wr32(entryPtr(slot), EntKindOffset, KindSymlink)
   setEntrySize(slot, uint64(targetLen))
   setEntryExtent(slot, start, 1'u64)
+  setEntryMeta(slot, mode, uid, gid, nowNs())
   for i in 0 ..< Fs2SectorSize:
     ioBuf[i] = 0'u8
   for k in 0 ..< targetLen:
@@ -1290,6 +1451,58 @@ proc fs2ReleaseEntry*(index: int): Fs2Error =
       return perr
   f2Ok
 
+proc fs2SetMode*(index: int, mode: uint32): Fs2Error =
+  if not mountedValue:
+    return f2NotMounted
+  if (mode and not Fs2PermMask) != 0'u32:
+    return f2BadEntry
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return f2BadHandle
+  backupMetadataState()
+  setEntryMode(idx, uint16(mode))
+  setEntryCtime(idx, nowNs())
+  let err = persistMetadata()
+  if err != f2Ok:
+    restoreMetadataState()
+    return err
+  chmodCountValue = chmodCountValue + 1'u64
+  f2Ok
+
+proc fs2SetOwner*(index: int, uid, gid: uint32): Fs2Error =
+  if not mountedValue:
+    return f2NotMounted
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return f2BadHandle
+  backupMetadataState()
+  setEntryUid(idx, uid)
+  setEntryGid(idx, gid)
+  setEntryCtime(idx, nowNs())
+  let err = persistMetadata()
+  if err != f2Ok:
+    restoreMetadataState()
+    return err
+  chownCountValue = chownCountValue + 1'u64
+  f2Ok
+
+proc fs2SetTimes*(index: int, atime, mtime: uint64): Fs2Error =
+  if not mountedValue:
+    return f2NotMounted
+  let idx = fs2MetaIndex(index)
+  if idx < 0:
+    return f2BadHandle
+  backupMetadataState()
+  setEntryAtime(idx, atime)
+  setEntryMtime(idx, mtime)
+  setEntryCtime(idx, nowNs())
+  let err = persistMetadata()
+  if err != f2Ok:
+    restoreMetadataState()
+    return err
+  utimeCountValue = utimeCountValue + 1'u64
+  f2Ok
+
 proc fs2Audit*(): Fs2Audit =
   result.reads = readBytesValue
   result.readCalls = readCallsValue
@@ -1301,6 +1514,9 @@ proc fs2Audit*(): Fs2Audit =
   result.rmdirs = rmdirCountValue
   result.symlinks = symlinkCountValue
   result.hardlinks = hardlinkCountValue
+  result.chmods = chmodCountValue
+  result.chowns = chownCountValue
+  result.utimes = utimeCountValue
   result.truncates = truncateCountValue
   result.allocs = allocCountValue
   result.frees = freeCountValue

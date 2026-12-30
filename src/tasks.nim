@@ -74,6 +74,8 @@ type
     parentId: TaskId
     pgid: TaskId
     sid: TaskId
+    uid: uint32
+    gid: uint32
     exitStatus: uint64
     stopSignal: uint64
     stopReported: bool
@@ -332,6 +334,44 @@ proc taskAuditSnapshot*(): TaskAudit =
 proc taskCurrentId*(): TaskId {.inline.} =
   currentTaskIdValue
 
+proc taskUid*(id: TaskId): uint32 =
+  if id >= TaskId(MaxTasks):
+    return 0'u32
+  tasks[int(id)].uid
+
+proc taskGid*(id: TaskId): uint32 =
+  if id >= TaskId(MaxTasks):
+    return 0'u32
+  tasks[int(id)].gid
+
+proc taskSetUid*(id: TaskId, uid: uint32): bool =
+  if id >= TaskId(MaxTasks):
+    return false
+  var guard = irqLock()
+  if tasks[int(id)].state == tsFree or tasks[int(id)].state == tsDone:
+    irqUnlock(guard)
+    return false
+  tasks[int(id)].uid = uid
+  irqUnlock(guard)
+  true
+
+proc taskSetGid*(id: TaskId, gid: uint32): bool =
+  if id >= TaskId(MaxTasks):
+    return false
+  var guard = irqLock()
+  if tasks[int(id)].state == tsFree or tasks[int(id)].state == tsDone:
+    irqUnlock(guard)
+    return false
+  tasks[int(id)].gid = gid
+  irqUnlock(guard)
+  true
+
+proc taskSetCredentialsForTest*(id: TaskId, uid, gid: uint32) =
+  ## Seed credentials for a non-live task slot used by kernel model tests.
+  if id < TaskId(MaxTasks):
+    tasks[int(id)].uid = uid
+    tasks[int(id)].gid = gid
+
 proc taskResetCurrentFpuState*() =
   ## Reset the current ring-3 task's FPU image and live CPU state to the
   ## default x87/SSE template (used on a successful SYS_EXEC).
@@ -423,6 +463,8 @@ proc taskSpawnUser*(entry, initialRsp: uint64, aspace: AddressSpace,
       tasks[int(parentId)].isUser:
     tasks[slot].pgid = tasks[int(parentId)].pgid
     tasks[slot].sid = tasks[int(parentId)].sid
+    tasks[slot].uid = tasks[int(parentId)].uid
+    tasks[slot].gid = tasks[int(parentId)].gid
   tasks[slot].aspace = aspace
   hookInheritCwd(TaskId(slot), parentId)
   initTaskFpuState(slot)
@@ -491,6 +533,8 @@ proc taskForkCurrent*(frame: ptr ExceptionFrame, outChild: var TaskId):
   tasks[slot].parentId = TaskId(cur)
   tasks[slot].pgid = tasks[cur].pgid
   tasks[slot].sid = tasks[cur].sid
+  tasks[slot].uid = tasks[cur].uid
+  tasks[slot].gid = tasks[cur].gid
   tasks[slot].aspace = childAspace
   tasks[slot].state = tsReady
   fpuSave(fpuStatePtr(cur))

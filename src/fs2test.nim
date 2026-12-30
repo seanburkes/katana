@@ -21,7 +21,15 @@ const
   EntPath = 32
   EntLinkCount = 72
   EntLinkTarget = 76
-  EntReserved = 80
+  EntMode = 80
+  EntPad1 = 82
+  EntUid = 84
+  EntGid = 88
+  EntPad2 = 92
+  EntAtime = 96
+  EntMtime = 104
+  EntCtime = 112
+  EntReserved = 120
 
 var
   superCopy: array[Fs2SectorSize, uint8]
@@ -262,6 +270,45 @@ proc testMalformed() =
   resetMetaCopy(); clearEntryCopy(0)
   entriesCopy[EntReserved] = 1'u8
   expectMeta(f2BadEntry, "entry-reserved"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 2'u32)
+  setEntryPath(0, "dir")
+  put32At(0, EntMode, 0x200'u32)
+  expectMeta(f2BadEntry, "entry-mode-high"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 2'u32)
+  setEntryPath(0, "dir")
+  entriesCopy[EntPad1] = 1'u8
+  expectMeta(f2BadEntry, "entry-pad1"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 2'u32)
+  setEntryPath(0, "dir")
+  entriesCopy[EntPad2] = 1'u8
+  expectMeta(f2BadEntry, "entry-pad2"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  put32(EntOffset, 2'u32)
+  setEntryPath(0, "dir")
+  put32At(0, EntUid, 1000'u32)
+  put32At(0, EntGid, 100'u32)
+  put64(EntAtime, 11'u64)
+  put64(EntMtime, 22'u64)
+  put64(EntCtime, 33'u64)
+  expectMeta(f2Ok, "entry-metadata-valid"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0)
+  entriesCopy[EntMode] = 1'u8
+  expectMeta(f2BadEntry, "free-entry-mode"); inc cases
+
+  resetMetaCopy(); clearEntryCopy(0); clearEntryCopy(1)
+  put32(EntOffset, 2'u32); setEntryPath(0, "dir")
+  put32(Fs2EntrySize + EntOffset, 5'u32); setEntryPath(1, "hard")
+  put32At(1, EntLinkTarget, 0'u32)
+  put32At(1, EntMode, 0o644'u32)
+  expectMeta(f2BadEntry, "hardlink-metadata-nonzero"); inc cases
 
   resetMetaCopy(); clearEntryCopy(0)
   put32(EntOffset, 1'u32)

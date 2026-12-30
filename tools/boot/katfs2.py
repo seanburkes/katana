@@ -23,7 +23,15 @@ Layout (all little-endian, 512-byte sectors):
     32  path[40] NUL-padded
     72  linkCount u32 (canonical file/unlinked path references; else zero)
     76  linkTarget u32 (hardlink alias canonical slot; else zero)
-    80  reserved[48] zero
+    80  mode u16 (9 permission bits; zero for free/hardlink aliases)
+    82  padding u16 zero
+    84  uid u32
+    88  gid u32
+    92  padding u32 zero
+    96  atime u64 (monotonic nanoseconds)
+    104 mtime u64
+    112 ctime u64
+    120 reserved[8] zero
   bitmap: one bit per data sector starting at bitmapStartSector
   data: file extents starting at dataStartSector
 """
@@ -138,11 +146,18 @@ def parse_and_check(path):
             ENTRY.unpack_from(data, off)
         link_count = struct.unpack_from("<I", reserved, 0)[0]
         link_target = struct.unpack_from("<I", reserved, 4)[0]
-        if any(reserved[8:]):
-            raise ValueError(f"entry {i} reserved bytes nonzero")
+        mode, pad1 = struct.unpack_from("<HH", reserved, 8)
+        uid, gid = struct.unpack_from("<II", reserved, 12)
+        pad2 = struct.unpack_from("<I", reserved, 20)[0]
+        atime, mtime, ctime = struct.unpack_from("<QQQ", reserved, 24)
+        if pad1 or pad2 or any(reserved[48:]):
+            raise ValueError(f"entry {i} metadata padding nonzero")
+        if mode & ~0o777:
+            raise ValueError(f"entry {i} bad mode {mode:o}")
+        meta = (mode, uid, gid, atime, mtime, ctime)
         if kind == KIND_FREE:
             if plen or size or extent_start or extent_sectors or \
-                    link_count or link_target or any(name):
+                    link_count or link_target or any(name) or any(meta):
                 raise ValueError(f"free entry {i} not zero")
             continue
         if kind not in (KIND_FILE, KIND_DIR, KIND_UNLINKED,
@@ -169,6 +184,12 @@ def parse_and_check(path):
             "size": size,
             "link_count": link_count,
             "link_target": link_target,
+            "mode": mode,
+            "uid": uid,
+            "gid": gid,
+            "atime": atime,
+            "mtime": mtime,
+            "ctime": ctime,
         }
         if kind == KIND_DIR:
             if size or extent_start or extent_sectors:
@@ -177,8 +198,9 @@ def parse_and_check(path):
                 raise ValueError(f"dir {p} has link metadata")
             entries.append((kind, p, size, extent_start, extent_sectors))
         elif kind == KIND_HARDLINK:
-            if size or extent_start or extent_sectors or link_count:
-                raise ValueError(f"hardlink {p} has data or link count")
+            if size or extent_start or extent_sectors or link_count or \
+                    any(meta):
+                raise ValueError(f"hardlink {p} has data, link count, or metadata")
             if link_target >= MAX_ENTRIES:
                 raise ValueError(f"hardlink {p} bad target {link_target}")
             entries.append((kind, p, size, extent_start, extent_sectors))
@@ -337,6 +359,79 @@ def cmd_check(args):
             print(f"katfs2: link-count mismatch for {path}: "
                   f"{target['link_count']} != {count}", file=sys.stderr)
             return 1
+    def meta_record(path, label):
+        if path not in path_to_index:
+            print(f"katfs2: expected {label} path missing: {path}",
+                  file=sys.stderr)
+            return None
+        rec = records[path_to_index[path]]
+        if rec["kind"] == KIND_HARDLINK:
+            rec = records.get(rec["link_target"])
+        if rec is None:
+            print(f"katfs2: {label} path target missing: {path}",
+                  file=sys.stderr)
+            return None
+        return rec
+
+    for spec in args.expect_mode or []:
+        if "=" not in spec:
+            print(f"katfs2: bad --expect-mode {spec!r}", file=sys.stderr)
+            return 2
+        path, want = spec.split("=", 1)
+        rec = meta_record(path, "mode")
+        if rec is None:
+            return 1
+        try:
+            mode_want = int(want, 8)
+        except ValueError:
+            print(f"katfs2: bad --expect-mode {spec!r}", file=sys.stderr)
+            return 2
+        if rec["mode"] != mode_want:
+            print(f"katfs2: mode mismatch for {path}: "
+                  f"{rec['mode']:o} != {mode_want:o}", file=sys.stderr)
+            return 1
+    for spec in args.expect_owner or []:
+        if "=" not in spec:
+            print(f"katfs2: bad --expect-owner {spec!r}", file=sys.stderr)
+            return 2
+        path, want = spec.split("=", 1)
+        rec = meta_record(path, "owner")
+        if rec is None:
+            return 1
+        parts = want.split(":")
+        if len(parts) != 2:
+            print(f"katfs2: bad --expect-owner {spec!r}", file=sys.stderr)
+            return 2
+        try:
+            uid_want, gid_want = int(parts[0]), int(parts[1])
+        except ValueError:
+            print(f"katfs2: bad --expect-owner {spec!r}", file=sys.stderr)
+            return 2
+        if rec["uid"] != uid_want or rec["gid"] != gid_want:
+            print(f"katfs2: owner mismatch for {path}: "
+                  f"{rec['uid']}:{rec['gid']} != {uid_want}:{gid_want}",
+                  file=sys.stderr)
+            return 1
+    for flag, attr, err_flag in (
+            (args.expect_atime, "atime", "--expect-atime"),
+            (args.expect_mtime, "mtime", "--expect-mtime")):
+        for spec in flag or []:
+            if "=" not in spec:
+                print(f"katfs2: bad {err_flag} {spec!r}", file=sys.stderr)
+                return 2
+            path, want = spec.split("=", 1)
+            rec = meta_record(path, attr)
+            if rec is None:
+                return 1
+            try:
+                want_val = int(want, 10)
+            except ValueError:
+                print(f"katfs2: bad {err_flag} {spec!r}", file=sys.stderr)
+                return 2
+            if rec[attr] != want_val:
+                print(f"katfs2: {attr} mismatch for {path}: "
+                      f"{rec[attr]} != {want_val}", file=sys.stderr)
+                return 1
     for spec in args.expect_sha256 or []:
         if "=" not in spec:
             print(f"katfs2: bad --expect-sha256 {spec!r}", file=sys.stderr)
@@ -388,6 +483,10 @@ def main():
     p.add_argument("--expect-link", action="append")
     p.add_argument("--expect-hardlink", action="append")
     p.add_argument("--expect-link-count", action="append")
+    p.add_argument("--expect-mode", action="append")
+    p.add_argument("--expect-owner", action="append")
+    p.add_argument("--expect-atime", action="append")
+    p.add_argument("--expect-mtime", action="append")
     p.set_defaults(func=cmd_check)
     p = sub.add_parser("cat")
     p.add_argument("image")

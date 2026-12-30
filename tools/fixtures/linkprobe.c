@@ -145,7 +145,7 @@ static u64 get64(const u8 *p) {
 
 void _start(void) {
     u8 buf[160];
-    u8 wire[16];
+    u8 wire[64];
     i64 n;
 
     CHECK(mkdir1("/lp_dir") == 0, 1);
